@@ -1,12 +1,12 @@
-import { Button, CheckBox, Palette } from "std-widgets.slint";
+import { Button, CheckBox, Palette, ScrollView } from "std-widgets.slint";
 import { MutedText, SectionTitle } from "widgets.slint";
 
 export component ConfirmWindow inherits Window {
     title: root.heading;
     preferred-width: 520px;
-    preferred-height: 300px;
+    preferred-height: 340px;
     min-width: 420px;
-    min-height: 240px;
+    min-height: 280px;
     background: Palette.background;
 
     in-out property <int> theme-index: 0;
@@ -54,12 +54,23 @@ export component ConfirmWindow inherits Window {
                 font-size: 18px;
             }
 
-            MutedText {
-                text: root.body;
-            }
+            // Long disk lists scroll, so that the buttons stay visible.
+            ScrollView {
+                vertical-stretch: 1;
 
-            MutedText {
-                text: root.note;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 12px;
+                    padding-right: 12px;
+
+                    MutedText {
+                        text: root.body;
+                    }
+
+                    MutedText {
+                        text: root.note;
+                    }
+                }
             }
 
             if root.show-delete-storage: CheckBox {
@@ -70,8 +81,6 @@ export component ConfirmWindow inherits Window {
             MutedText {
                 text: "Press Escape to cancel. Confirmation is required before this action runs.";
             }
-
-            Rectangle { vertical-stretch: 1; }
 
             HorizontalLayout {
                 spacing: 8px;

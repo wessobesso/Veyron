@@ -205,7 +205,23 @@ Definitions that will be saved again are read with `VIR_DOMAIN_XML_SECURE`. With
 
 ### Export and import
 
-A complete export needs a powered-off VM. Each disk is copied as a standalone image, so data from a backing file is included. Package disk paths are relative, and import resolves them against the package directory. A converted disk gets the matching driver type in the definition. ISO files stay where they are on import. A cancelled or failed copy removes the files it created and defines nothing.
+A complete export needs a powered-off VM. Each disk is copied as a standalone image, so data from a backing file is included. Package disk paths are relative, and import resolves them against the package directory. A converted disk gets the matching driver type in the definition. A cancelled or failed copy removes the files and folders it created and defines nothing.
+
+A package never refers to a disk file of the original computer. A data disk that is left out is removed from the exported definition, left-out media leaves an empty drive, and both are listed in `metadata.json` and shown at import. Leaving out the boot disk is refused, as are disks that cannot be copied, such as block devices, network disks, and encrypted images. The definition is checked again before the package is finished. Import refuses a package that names a disk outside of itself when that file is missing. ISO files of a package are copied. The ISO of a plain domain XML stays where it is.
+
+Exporting only the domain definition copies no disks and still refers to the original files.
+
+### Cancelling copies
+
+Clone, export, and import copy disks with a `qemu-img` process that Veyron can stop at any point. A clone into storage that `qemu-img` cannot write directly is copied by libvirt, which can stop only after the current disk. Quitting Veyron cancels running copies and waits for their cleanup.
+
+### Feedback
+
+Every change is recorded in an in-memory operation log (`activity.rs`). Its newest entry is the notification in the main window, and View, Recent operations lists all of them. Confirmation dialogs remember what they asked about and refuse to act when the selection changed in the meantime. Storage, network, and settings windows act on the machine they display.
+
+### File dialogs
+
+Browse buttons use the XDG desktop portal, then `kdialog` or `zenity` when no portal answers.
 
 ### Connection locking
 

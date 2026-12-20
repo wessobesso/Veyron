@@ -151,9 +151,18 @@ pub fn start_network(
             request.name
         )));
     }
-    network
-        .create()
-        .map_err(|err| map_virt_error(err, "start virtual network"))?;
+    network.create().map_err(|err| {
+        let session = conn.uri().is_ok_and(|uri| uri.contains("session"));
+        match map_virt_error(err, "start virtual network") {
+            Error::PermissionDenied(_) if session => Error::PermissionDenied(
+                "qemu:///session cannot start virtual networks, because creating the bridge \
+                     needs administrator rights. Use a user-mode interface, or a network of \
+                     qemu:///system"
+                    .into(),
+            ),
+            other => other,
+        }
+    })?;
     get_network(conn, request.name.trim())
 }
 

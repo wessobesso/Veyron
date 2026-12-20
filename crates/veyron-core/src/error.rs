@@ -141,7 +141,7 @@ impl Error {
                 "Check that libvirt is installed, then reconnect. qemu:///session does not require administrator rights."
             }
             Self::PermissionDenied(_) => {
-                "Veyron does not elevate privileges. Use qemu:///session, or ask an administrator for libvirt access."
+                "Veyron does not raise its own privileges. An administrator can grant access to libvirt or to the file."
             }
             Self::NotFound(_) => {
                 "Refresh inventory. The virtual machine, disk, or network may have been removed outside Veyron."

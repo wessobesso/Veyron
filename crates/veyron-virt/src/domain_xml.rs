@@ -137,6 +137,10 @@ pub fn render_domain_xml(
         };
         if backend != "none" {
             xml.push_str(&format!("    <audio id='1' type='{backend}'/>\n"));
+            xml.push_str(&format!(
+                "    <sound model='{}'/>\n",
+                crate::xml::sound_model(config.chipset)
+            ));
         }
     }
     let adapter = match config.gpu.emulated_adapter {

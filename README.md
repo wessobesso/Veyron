@@ -20,6 +20,10 @@ Phases 1–13 provide the application/core/libvirt architecture, VM creation and
 - Live attachment of a VirtIO interface with QEMU user-mode networking is available for running Q35 guests with a free PCIe hotplug port; it is verified in live XML, saved XML, and QEMU itself
 - VirtIO-FS folders and SPICE guest integration channels are configurable while the VM is powered off; read-write and read-only mounts were verified inside a Linux guest
 - Details of a running VM include guest OS, hostname, addresses, and filesystems when `qemu-guest-agent` runs in the guest
+- Self-contained export packages with optional disk selection and conversion; import of packages, domain XML, and qcow2, raw, or VMDK images
+- Full and linked clones, with cancellation that removes partial copies
+- Templates with a configurable default disk size and unique names
+- Operation history, notifications, a system compatibility report, and keyboard help
 - Disconnected backend retained as a fallback (`VEYRON_DISCONNECTED=1`)
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - [docs/PRODUCT_DESIGN.md](docs/PRODUCT_DESIGN.md)

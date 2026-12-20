@@ -684,7 +684,7 @@ pub fn attachment_label(attachment: NetworkAttachment) -> &'static str {
         NetworkAttachment::Nat => "NAT",
         NetworkAttachment::Bridged => "bridged",
         NetworkAttachment::HostOnly => "host-only",
-        NetworkAttachment::Isolated => "isolated",
+        NetworkAttachment::Isolated => "user-mode",
         NetworkAttachment::Macvtap => "macvtap",
     }
 }

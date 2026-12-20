@@ -172,7 +172,7 @@ impl CreateDraft {
             (
                 "Network".into(),
                 match self.network_index {
-                    1 => "Isolated user networking".into(),
+                    1 => "User-mode networking".into(),
                     2 => format!("Bridged ({})", self.bridge),
                     _ => "NAT".into(),
                 },
@@ -187,7 +187,9 @@ impl CreateDraft {
             ),
             (
                 "Audio".into(),
-                if self.audio {
+                if self.audio && matches!(self.display_index, 1 | 2) {
+                    "None, only SPICE displays carry sound".into()
+                } else if self.audio {
                     "Enabled".into()
                 } else {
                     "Disabled".into()
@@ -202,7 +204,7 @@ impl CreateDraft {
                     self.pci_devices.clone()
                 },
             ),
-            ("Power state after create".into(), "Powered off".into()),
+            ("Initial power state".into(), "Powered off".into()),
         ]
     }
 }
@@ -292,6 +294,6 @@ mod tests {
         assert!(lines.iter().any(|(label, _)| label == "GPU assignment"));
         assert!(lines
             .iter()
-            .any(|(label, value)| label == "Power state after create" && value == "Powered off"));
+            .any(|(label, value)| label == "Initial power state" && value == "Powered off"));
     }
 }

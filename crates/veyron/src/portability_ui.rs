@@ -268,7 +268,15 @@ pub fn refresh_templates(window: &TemplatesWindow, state: &PortabilityState, the
             ),
             (
                 "Network".into(),
-                format!("{} {}", template.network_attachment, template.network_model),
+                format!(
+                    "{} {}",
+                    match template.network_attachment.as_str() {
+                        // The stored word is kept so that older files stay valid.
+                        "isolated" => "user-mode",
+                        other => other,
+                    },
+                    template.network_model
+                ),
             ),
             (
                 "GPU metadata".into(),

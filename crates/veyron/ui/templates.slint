@@ -103,13 +103,13 @@ export component TemplatesWindow inherits Window {
                     ListView {
                         for name[index] in root.template-names: Rectangle {
                             height: 28px;
-                            background: index == root.selected-index ? Palette.accent-background : transparent;
+                            background: index == root.selected-index ? Palette.selection-background : transparent;
                             TouchArea {
                                 clicked => { root.template-selected(index); }
                             }
                             Text {
                                 text: name;
-                                color: Palette.foreground;
+                                color: index == root.selected-index ? Palette.selection-foreground : Palette.foreground;
                                 vertical-alignment: center;
                                 x: 8px;
                             }
@@ -200,7 +200,7 @@ export component TemplatesWindow inherits Window {
                             }
                             Text { text: "Network"; color: Palette.foreground; }
                             ComboBox {
-                                model: ["NAT", "Bridged", "Host-only", "Isolated"];
+                                model: ["NAT", "Bridged", "Host-only", "User-mode"];
                                 current-index <=> root.network-attachment-index;
                                 enabled: !root.busy;
                             }

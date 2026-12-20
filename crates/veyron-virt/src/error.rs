@@ -49,10 +49,16 @@ fn classify_libvirt_code(code: ErrorNumber, message: &str) -> MappedKind {
         | ErrorNumber::NoNetwork => MappedKind::NotFound,
         ErrorNumber::OperationInvalid => MappedKind::InvalidState,
         ErrorNumber::StorageVolExist | ErrorNumber::NetworkExist => MappedKind::AlreadyExists,
-        ErrorNumber::NoConnect
-        | ErrorNumber::InvalidConn
-        | ErrorNumber::UnknownHost
-        | ErrorNumber::SystemError => MappedKind::ConnectionFailed,
+        ErrorNumber::NoConnect | ErrorNumber::InvalidConn | ErrorNumber::UnknownHost => {
+            MappedKind::ConnectionFailed
+        }
+        // Any failed system call, such as opening a disk or creating a bridge.
+        ErrorNumber::SystemError
+            if message.to_ascii_lowercase().contains("socket")
+                && !looks_like_permission(message) =>
+        {
+            MappedKind::ConnectionFailed
+        }
         _ if looks_like_permission(message) => MappedKind::PermissionDenied,
         _ if looks_like_connect_failure(message) => MappedKind::ConnectionFailed,
         _ => MappedKind::Hypervisor,
@@ -112,6 +118,19 @@ mod tests {
         assert_eq!(
             classify_libvirt_code(ErrorNumber::InternalError, "Failed to connect socket"),
             MappedKind::ConnectionFailed
+        );
+    }
+
+    #[test]
+    fn failed_system_calls_are_not_connection_problems() {
+        let kind = |message| classify_libvirt_code(ErrorNumber::SystemError, message);
+        assert_eq!(
+            kind("error creating bridge interface virbr1: Operation not permitted"),
+            MappedKind::PermissionDenied
+        );
+        assert_eq!(
+            kind("cannot write '/pool/a.qcow2': No space left on device"),
+            MappedKind::Hypervisor
         );
     }
 

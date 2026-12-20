@@ -70,7 +70,8 @@ Toolbar and Machine menu actions follow familiar desktop hypervisor workflows:
 | Pause / Resume | Freezes or continues a running VM |
 | Stop | ACPI shutdown request, with force-off as a confirmed fallback |
 | Discard saved state | Drops a saved runtime state |
-| Clone | Creates a full or linked copy of a powered-off VM; linked copies need qcow2 disks |
+| Clone | Creates a full or linked copy of a powered-off VM, can be cancelled; linked copies need qcow2 disks |
+| Export / Import | Writes or reads a self-contained package; a definition or a disk image can be imported too |
 | Remove | Unregisters a VM, with a separate choice to delete storage |
 | Show console | Opens the configured console path |
 
@@ -108,7 +109,7 @@ Settings uses a category list on the left and a form on the right. Categories ar
 | System | Motherboard/chipset, firmware, boot order, CPU count and topology, acceleration, memory, pointing device |
 | Display | Emulated adapter, VRAM, 3D acceleration, console channel (SPICE, VNC, none), optional Looking Glass later, GPU assignment mode |
 | Storage | Controllers, disks, optical drives, ISO attach/detach |
-| Audio | Enablement and backend model |
+| Audio | Sound card and host backend; only SPICE displays carry sound by default |
 | Network | Adapter count, attachment mode, model, MAC, cable connected |
 | Serial ports | Optional later |
 | USB | Controller generation and device filters later |
@@ -131,9 +132,9 @@ Application preferences are separate from VM settings:
 
 | Category | Contents |
 |---|---|
-| General | Default machine folder, default libvirt connection |
+| General | Default libvirt connection |
 | Input | Host key later |
-| Display | Default console behavior, window scaling later |
+| Display | Color theme, compact toolbar, larger inventory text |
 | Network | Awareness of host networks; no hidden network daemon in Veyron itself |
 | GPU | Read-only host GPU summary later; DynamicGPU availability |
 | Language | Later |

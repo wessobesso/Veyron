@@ -18,11 +18,13 @@ use crate::domain_xml::escape;
 use crate::firmware::{existing_nvram_path, resolve_firmware, FirmwareFiles};
 use crate::usb::parse_assigned_usb;
 use crate::xml::ParsedDomain;
+use crate::xml::{audio_enabled, sound_model};
 
 /// Parse typed settings from inactive domain XML.
 pub fn parse_settings(xml: &str, id: VmId) -> Result<VmSettings> {
     require_domain_xml(xml)?;
     let parsed = ParsedDomain::parse(xml);
+    let audio_present = audio_enabled(&parsed.audio);
     let uuid = if parsed.uuid.is_empty() {
         id.as_str().to_string()
     } else {
@@ -78,8 +80,8 @@ pub fn parse_settings(xml: &str, id: VmId) -> Result<VmSettings> {
         display: parse_display_settings(xml, parsed.display, &parsed.video),
         storage: StorageSettings { disks, iso_path },
         audio: AudioSettings {
-            enabled: parsed.audio != "None",
-            backend: if parsed.audio == "None" {
+            enabled: audio_present,
+            backend: if !audio_present {
                 default_audio_backend(parsed.display)
             } else {
                 parsed.audio.clone()
@@ -1606,24 +1608,36 @@ fn set_display_channel(devices: &str, channel: DisplayChannel) -> Result<String>
     }
 }
 
+/// Switch sound on or off. The backend only connects the guest to the host;
+/// without a sound card the guest has no audio device at all.
 fn set_audio(devices: &str, edited: &VmSettings) -> Result<String> {
-    let existing = first_element(devices, "audio").map(str::to_string);
-    match (existing, edited.audio.enabled) {
-        (Some(block), false) => Ok(devices.replacen(&block, "", 1)),
-        (Some(block), true) => Ok(devices.replacen(
-            &block,
-            &set_attr_on_open(&block, "type", edited.audio.backend.trim()),
-            1,
-        )),
-        (None, false) => Ok(devices.to_string()),
-        (None, true) => insert_into_devices(
-            devices,
-            &format!(
-                "    <audio id='1' type='{}'/>\n",
-                escape(edited.audio.backend.trim())
-            ),
-        ),
+    let mut updated = devices.to_string();
+    if !edited.audio.enabled {
+        for tag in ["sound", "audio"] {
+            while let Some(block) = first_element(&updated, tag).map(str::to_string) {
+                updated = updated.replacen(&block, "", 1);
+            }
+        }
+        return Ok(updated);
     }
+    let backend = edited.audio.backend.trim();
+    updated = match first_element(&updated, "audio").map(str::to_string) {
+        Some(block) => updated.replacen(&block, &set_attr_on_open(&block, "type", backend), 1),
+        None => insert_into_devices(
+            &updated,
+            &format!("    <audio id='1' type='{}'/>\n", escape(backend)),
+        )?,
+    };
+    if first_element(&updated, "sound").is_none() {
+        updated = insert_into_devices(
+            &updated,
+            &format!(
+                "    <sound model='{}'/>\n",
+                sound_model(edited.system.chipset)
+            ),
+        )?;
+    }
+    Ok(updated)
 }
 
 fn set_usb_devices(
@@ -2214,6 +2228,26 @@ mod tests {
             .unsupported
             .iter()
             .any(|item| item.value.contains("/tmp/demo.qcow2")));
+    }
+
+    #[test]
+    fn enabling_audio_gives_the_guest_a_sound_card() {
+        let id = VmId::new("11111111-1111-1111-1111-111111111111");
+        // libvirt adds an audio backend even to guests without a sound card.
+        let silent = GUEST;
+        let original = parse_settings(silent, id.clone()).unwrap();
+        assert!(!original.audio.enabled);
+        let mut edited = original.clone();
+        edited.audio.enabled = true;
+        let loud = apply_settings(silent, &original, &edited, None, None, true).unwrap();
+        assert!(loud.contains("<sound model='ich9'/>"), "{loud}");
+        assert!(loud.contains("<audio id='1' type='spice'/>"), "{loud}");
+
+        let original = parse_settings(&loud, id).unwrap();
+        let mut edited = original.clone();
+        edited.audio.enabled = false;
+        let muted = apply_settings(&loud, &original, &edited, None, None, true).unwrap();
+        assert!(!muted.contains("<sound") && !muted.contains("<audio"));
     }
 
     #[test]

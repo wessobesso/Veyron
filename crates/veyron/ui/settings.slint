@@ -376,7 +376,7 @@ export component SettingsWindow inherits Window {
                                 spacing: 10px;
                                 Text { text: "Attachment"; color: Palette.foreground; }
                                 ComboBox {
-                                    model: ["Isolated", "NAT", "Bridged", "Host-only"];
+                                    model: ["User-mode", "NAT", "Bridged", "Host-only"];
                                     current-index <=> root.network-attachment-index;
                                     enabled: root.editable && !root.busy;
                                     selected => { root.draft-changed(); }

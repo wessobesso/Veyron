@@ -578,7 +578,13 @@ mod tests {
 "#;
 
     fn share_dir() -> String {
-        let path = std::env::temp_dir().join(format!("veyron-share-xml-{}", std::process::id()));
+        // Tests run in parallel, and each one deletes its folder.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "veyron-share-xml-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::create_dir_all(&path).unwrap();
         path.display().to_string()
     }

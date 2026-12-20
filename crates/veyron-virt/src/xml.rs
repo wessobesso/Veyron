@@ -178,7 +178,7 @@ impl ParsedDomain {
             .collect();
         config.display = self.display;
         config.usb = self.usb;
-        config.audio = self.audio != "None";
+        config.audio = audio_enabled(&self.audio);
         config.tpm = self.tpm;
         config.host_pci_devices = self.host_pci_devices.clone();
         config.gpu = stored_gpu_assignment(&self.gpu_mode, &self.host_pci_devices);
@@ -244,7 +244,7 @@ fn format_networks(networks: &[NetworkSummary]) -> String {
                 NetworkAttachment::Nat => "NAT",
                 NetworkAttachment::Bridged => "bridged",
                 NetworkAttachment::HostOnly => "host-only",
-                NetworkAttachment::Isolated => "isolated",
+                NetworkAttachment::Isolated => "user-mode",
                 NetworkAttachment::Macvtap => "macvtap",
             };
             if net.source.is_empty() {
@@ -453,10 +453,31 @@ fn parse_video(xml: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Whether an audio backend type produces sound. libvirt lists a backend of
+/// type `none` for guests without audio.
+pub(crate) fn audio_enabled(backend: &str) -> bool {
+    !backend.eq_ignore_ascii_case("none")
+}
+
+/// The sound card that suits a machine type.
+pub(crate) fn sound_model(chipset: Chipset) -> &'static str {
+    match chipset {
+        Chipset::Q35 => "ich9",
+        Chipset::I440fx => "ich6",
+    }
+}
+
+/// The audio backend of a guest with a sound card. libvirt adds a backend to
+/// every guest with a SPICE display, so the backend alone says nothing.
 fn parse_audio(xml: &str) -> String {
-    first_element(xml, "audio")
-        .and_then(|audio| attr_of(audio, "type"))
-        .unwrap_or_else(|| "None".to_string())
+    if first_element(xml, "sound").is_none() {
+        return "None".into();
+    }
+    match first_element(xml, "audio").and_then(|audio| attr_of(audio, "type")) {
+        Some(backend) if !audio_enabled(&backend) => "None".into(),
+        Some(backend) => backend,
+        None => "default".into(),
+    }
 }
 
 fn parse_usb(xml: &str) -> UsbController {

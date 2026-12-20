@@ -123,6 +123,7 @@ export component CreateWindow inherits Window {
                         vertical-stretch: 1;
 
                         VerticalLayout {
+                            alignment: start;
                             spacing: 12px;
                             padding-right: 8px;
 
@@ -225,7 +226,7 @@ export component CreateWindow inherits Window {
                                 spacing: 10px;
                                 Text { text: "Network attachment"; color: Palette.foreground; }
                                 ComboBox {
-                                    model: ["NAT", "Isolated", "Bridged"];
+                                    model: ["NAT", "User-mode", "Bridged"];
                                     current-index <=> root.network-index;
                                     selected(value) => { root.draft-changed(); }
                                 }

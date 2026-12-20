@@ -3002,7 +3002,7 @@ fn request_vm_removal_preview(
                 confirm.set_show_delete_storage(eligible > 0);
                 confirm.set_delete_storage(false);
                 confirm.set_delete_storage_label(
-                    format!("Also delete the {eligible} verified Veyron-owned disk volume(s) listed above").into(),
+                    format!("Also delete {eligible} eligible disk(s) created by Veyron").into(),
                 );
                 confirm.set_confirm_label("Unregister VM".into());
                 lock_state(&state_for_ui).ask_to_confirm(ConfirmKind::RemoveVm);

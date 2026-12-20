@@ -304,12 +304,12 @@ export component NetworkWindow inherits Window {
                         }
                         Button {
                             text: "Start";
-                            enabled: !root.busy && root.selected-network >= 0;
+                            enabled: !root.busy && root.selected-network >= 0 && root.network-editable;
                             clicked => { root.start-network(); }
                         }
                         Button {
                             text: "Stop";
-                            enabled: !root.busy && root.selected-network >= 0;
+                            enabled: !root.busy && root.selected-network >= 0 && !root.network-editable;
                             clicked => { root.stop-network(); }
                         }
                         Button {
@@ -328,7 +328,7 @@ export component NetworkWindow inherits Window {
                     spacing: 6px;
                     SectionTitle { text: "Interface editor"; }
                     ComboBox {
-                        model: ["NAT", "Isolated", "Bridged", "Host-only"];
+                        model: ["NAT", "User-mode", "Bridged", "Host-only"];
                         current-index <=> root.nic-attachment-index;
                         enabled: root.editable && !root.busy;
                         selected => { root.nic-attachment-changed(self.current-index); }

@@ -263,6 +263,12 @@ impl VmSettings {
         if !self.storage.iso_path.trim().is_empty() {
             validate_iso_path(&self.storage.iso_path)?;
         }
+        if self.audio.enabled && self.audio.backend.trim().eq_ignore_ascii_case("none") {
+            return Err(Error::InvalidConfig(
+                "the audio backend \"none\" is silent; choose another backend or turn audio off"
+                    .into(),
+            ));
+        }
         if self.audio.enabled && self.audio.backend.trim().is_empty() {
             return Err(Error::InvalidConfig(
                 "audio backend must not be empty when audio is enabled".into(),
@@ -875,7 +881,7 @@ fn interface_label(interface: &NetworkInterfaceSettings) -> String {
         NetworkAttachment::Nat => "NAT",
         NetworkAttachment::Bridged => "bridged",
         NetworkAttachment::HostOnly => "host-only",
-        NetworkAttachment::Isolated => "isolated",
+        NetworkAttachment::Isolated => "user-mode",
         NetworkAttachment::Macvtap => "macvtap",
     };
     let model = match interface.model {
