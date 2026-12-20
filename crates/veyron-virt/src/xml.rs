@@ -638,11 +638,11 @@ mod tests {
     use veyron_core::ids::VmId;
     use veyron_core::vm::VmPowerState;
 
-    const WIN11: &str = r#"
+    const WINDOWS_GUEST: &str = r#"
 <domain type='kvm'>
-  <name>dynamicgpu-win11</name>
-  <uuid>7c302224-f6a9-4288-a710-4e9dcc729363</uuid>
-  <title>DynamicGPU Windows 11</title>
+  <name>example-windows</name>
+  <uuid>11111111-2222-4333-8444-555555555555</uuid>
+  <title>Example Windows 11</title>
   <description>Windows 11 guest with exclusive GPU passthrough.</description>
   <memory unit='KiB'>8388608</memory>
   <vcpu placement='static'>8</vcpu>
@@ -653,12 +653,12 @@ mod tests {
   <devices>
     <disk type='file' device='disk'>
       <driver name='qemu' type='qcow2'/>
-      <source file='/var/lib/libvirt/images/dynamicgpu-win11/dynamicgpu-win11.qcow2'/>
+      <source file='/var/lib/libvirt/images/example-windows/example-windows.qcow2'/>
       <target dev='vda' bus='virtio'/>
     </disk>
     <disk type='file' device='cdrom'>
       <driver name='qemu' type='raw'/>
-      <source file='/var/lib/libvirt/images/dynamicgpu-win11/Windows11.iso'/>
+      <source file='/var/lib/libvirt/images/example-windows/Windows11.iso'/>
       <target dev='sda' bus='sata'/>
       <readonly/>
     </disk>
@@ -673,12 +673,12 @@ mod tests {
     <video><model type='vga' vram='16384'/></video>
     <hostdev mode='subsystem' type='pci' managed='yes'>
       <source>
-        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
       </source>
     </hostdev>
     <hostdev mode='subsystem' type='pci' managed='yes'>
       <source>
-        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
       </source>
     </hostdev>
   </devices>
@@ -687,9 +687,9 @@ mod tests {
 
     #[test]
     fn parses_registered_windows_guest_xml() {
-        let parsed = ParsedDomain::parse(WIN11);
-        assert_eq!(parsed.name, "dynamicgpu-win11");
-        assert_eq!(parsed.uuid, "7c302224-f6a9-4288-a710-4e9dcc729363");
+        let parsed = ParsedDomain::parse(WINDOWS_GUEST);
+        assert_eq!(parsed.name, "example-windows");
+        assert_eq!(parsed.uuid, "11111111-2222-4333-8444-555555555555");
         assert_eq!(parsed.memory_mib, 8192);
         assert_eq!(parsed.vcpus, 8);
         assert_eq!(parsed.chipset, Chipset::Q35);
@@ -702,12 +702,12 @@ mod tests {
         assert!(parsed.tpm);
         assert_eq!(parsed.usb, UsbController::Usb3);
         assert_eq!(parsed.host_pci_devices.len(), 2);
-        assert_eq!(parsed.host_pci_devices[0].to_string(), "0000:02:00.0");
+        assert_eq!(parsed.host_pci_devices[0].to_string(), "0000:01:00.0");
         assert!(parsed.gpu_mode.is_empty());
 
         let details = parsed.details(VmId::new(parsed.uuid.clone()), VmPowerState::ShutOff);
-        assert!(details.storage.contains("dynamicgpu-win11.qcow2"));
-        assert!(details.gpu_assignment.contains("0000:02:00.0"));
+        assert!(details.storage.contains("example-windows.qcow2"));
+        assert!(details.gpu_assignment.contains("0000:01:00.0"));
         assert_eq!(details.tpm, "Present");
         parsed
             .config(VmId::new(parsed.uuid.clone()))

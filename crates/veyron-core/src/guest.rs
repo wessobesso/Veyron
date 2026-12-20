@@ -677,17 +677,6 @@ pub fn require_running_guest(state: VmPowerState, action: &str) -> Result<()> {
     }
 }
 
-pub fn require_offline_guest_integration(state: VmPowerState) -> Result<()> {
-    if matches!(state, VmPowerState::ShutOff) {
-        Ok(())
-    } else {
-        Err(Error::InvalidState(
-            "guest integration settings can be changed only while the virtual machine is powered off"
-                .into(),
-        ))
-    }
-}
-
 pub fn next_shared_folder_id(existing: &[SharedFolderMapping]) -> String {
     let mut index = existing.len() + 1;
     loop {

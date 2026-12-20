@@ -57,20 +57,6 @@ impl VideoAdapterKind {
         }
     }
 
-    pub fn combo_index(value: &str) -> i32 {
-        match Self::parse(value) {
-            Some(Self::Virtio) => 0,
-            Some(Self::Vga) => 1,
-            Some(Self::Qxl) => 2,
-            Some(Self::Vmvga) => 3,
-            Some(Self::Cirrus) => 4,
-            Some(Self::Bochs) => 5,
-            Some(Self::Ramfb) => 6,
-            Some(Self::None) => 7,
-            None => 0,
-        }
-    }
-
     pub fn from_combo_index(index: i32) -> Self {
         match index {
             1 => Self::Vga,

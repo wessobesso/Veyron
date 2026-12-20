@@ -28,6 +28,8 @@ secrets*
 *.local
 *.local.*
 /.cargo/
+.envrc
+.direnv/
 
 # Logs, dumps, and editor files
 *.log
@@ -38,6 +40,8 @@ perf.data*
 .vscode/
 *.swp
 *~
+*.orig
+*.rej
 .DS_Store
 
 # Claude Code local state

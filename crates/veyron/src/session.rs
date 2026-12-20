@@ -328,8 +328,8 @@ mod tests {
     #[test]
     fn details_entries_include_uuid_and_power_related_fields() {
         let details = VmDetails {
-            id: VmId::new("7c302224-f6a9-4288-a710-4e9dcc729363"),
-            name: "dynamicgpu-win11".into(),
+            id: VmId::new("11111111-2222-4333-8444-555555555555"),
+            name: "example-windows".into(),
             title: "Windows 11".into(),
             description: String::new(),
             state: VmPowerState::ShutOff,
@@ -341,7 +341,7 @@ mod tests {
             storage: "disk.qcow2".into(),
             network: "NAT virtio (default)".into(),
             display: "SPICE · vga".into(),
-            gpu_assignment: "Host PCI passthrough: 0000:02:00.0".into(),
+            gpu_assignment: "Host PCI passthrough: 0000:01:00.0".into(),
             audio: "spice".into(),
             usb: "USB 3".into(),
             tpm: "Present".into(),
@@ -349,7 +349,7 @@ mod tests {
         let entries = details_entries(&details);
         assert!(entries
             .iter()
-            .any(|(label, value)| label == "UUID" && value.contains("7c302224")));
+            .any(|(label, value)| label == "UUID" && value.contains("11111111-2222")));
         assert!(entries
             .iter()
             .any(|(label, value)| label == "Memory" && value.contains("8192")));

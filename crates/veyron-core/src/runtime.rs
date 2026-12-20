@@ -157,15 +157,6 @@ impl AppRuntime {
         self.vms.get_settings(id)
     }
 
-    pub fn review_settings(
-        &self,
-        original: &crate::vm::VmSettings,
-        edited: &crate::vm::VmSettings,
-    ) -> Result<crate::vm::SettingsReview> {
-        edited.validate()?;
-        Ok(original.review_against(edited))
-    }
-
     /// Save inactive domain settings after confirmation.
     ///
     /// Running guests are refused. Disk volumes are never created, overwritten,

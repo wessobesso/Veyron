@@ -2,25 +2,21 @@
 
 This document describes how Veyron uses DynamicGPU to move a GPU between the host and a virtual machine.
 
-**Status.** DynamicGPU transfers the GPU of its target laptop in both directions without a restart. That was done repeatedly on 18 and 19 December 2026, and Windows 11 used the GPU in between. Veyron runs the same scripts. A transfer that Veyron itself started has been tested only with simulated scripts and hardware.
+**Status.** DynamicGPU transfers the GPU of the computer that it is made for in both directions without a restart. That was done repeatedly, and a Windows 11 guest used the GPU in between. Veyron runs the same scripts. A transfer that Veyron itself started has been tested only with simulated scripts and hardware.
 
 ## The implementation in DynamicGPU
-
-As of commit `c65730b`:
 
 | Part | What it does |
 |---|---|
 | `reports/r0/_run_nvidia_to_vfio_once.sh` | Moves the GPU and its audio function from the host drivers to `vfio-pci` |
 | `reports/r0/_run_vfio_to_nvidia_once.sh` | Moves both back to `nvidia` and `snd_hda_intel` |
-| `nvpcf-proxy` (a systemd service) | Gives `dynamicgpu-win11` the power data that its NVIDIA driver needs. Starts only while both functions are on `vfio-pci`. |
+| `nvpcf-proxy` (a systemd service) | Gives the Windows guest of DynamicGPU the power data that its NVIDIA driver needs. Starts only while both functions are on `vfio-pci`. |
 | The `dynamicgpu` program | Inspection, and the guarded reset test. Its commands `switch-to-vm` and `switch-to-host` are not connected to the scripts and exit with code 2. |
-
-The first version of this document looked at the program only and concluded that DynamicGPU cannot transfer a GPU. That was wrong. Some documents in DynamicGPU still say the same, because they were written before the successful runs.
 
 Both scripts:
 
 - need root, and the name of the desktop user;
-- are made for one GPU (`0000:02:00.0` and `0000:02:00.1`) and one desktop (KWin on the Intel GPU);
+- are made for one computer: they contain the PCI addresses of one GPU and its audio function, and expect KWin on an integrated Intel GPU;
 - check the desktop, sound, drivers, IOMMU group, and programs that hold the GPU before the first change, and refuse while any virtual machine runs;
 - verify drivers, devices, sound, and desktop afterwards;
 - write a log and a status file to `/var/tmp/dynamicgpu`, and refuse to run again while the status file of the last run is there.
@@ -31,13 +27,13 @@ A failure in the audio step returns the audio function to the host. Once the GPU
 
 From the status files and logs of the scripts, and independently from the system journal. All of it happened without a restart, and KWin and Xwayland kept running.
 
-| Operation | Successful runs (`EXIT=0`) |
+| Operation | Result (`EXIT=0`) |
 |---|---|
-| Host to `vfio-pci` | 18 December 10:39, 11:05, 18:47 |
-| `vfio-pci` to host, `nvidia-smi` lists the GPU afterwards | 18 December 10:39, 18:39; 19 December 09:11 |
-| `dynamicgpu-win11` ran with the GPU | 18 December 11:09 to 18:39; 18 December 18:48 to 19 December 09:10 |
+| Host to `vfio-pci` | Three successful runs |
+| `vfio-pci` to host, `nvidia-smi` lists the GPU afterwards | Three successful runs |
+| The Windows 11 guest ran with the GPU | Two sessions of more than seven hours each |
 | Reset of both functions by the kernel when the machine started and stopped | In the journal for both sessions |
-| Benchmarks in the guest | Reported by the owner of the computer; no record was found |
+| Benchmarks in the guest | Reported, but not recorded |
 
 ## Boundary
 
@@ -72,7 +68,7 @@ GPUs window ── AppRuntime (veyron-core::gpu::handoff)
 2. stops if DynamicGPU ran again since the review;
 3. moves the status file and log of the last run to `/var/tmp/dynamicgpu/archive-veyron-…`;
 4. runs the reviewed text of the script, with `HOST_USER` set to the desktop user, and in a session without a terminal;
-5. after a successful transfer to the guest, starts `nvpcf-proxy.service` if it is installed, and waits up to five seconds until it accepts connections. If it does not, the message says so. `dynamicgpu-win11` then does not start, because QEMU cannot connect, and the GPU returns to the host.
+5. after a successful transfer to the guest, starts `nvpcf-proxy.service` if it is installed, and waits up to five seconds until it accepts connections. If it does not, the message says so. A guest that uses the proxy then does not start, because QEMU cannot connect, and the GPU returns to the host.
 
 Step 3 replaces what was done by hand between the successful runs. It keeps the purpose of DynamicGPU's lock: it happens only if the last run succeeded or stopped before its first change. After any other run somebody has to review the files and move them away.
 
@@ -105,7 +101,7 @@ The two directions also depend on each other. The GPU does not leave the host wh
 6. Start the virtual machine.
 7. If libvirt refuses the start, return the GPU to the host at once and verify that.
 
-This also works for a machine that was not set up by Veyron, such as `dynamicgpu-win11`. Veyron does not change its definition. `managed='yes'` is accepted here, and only here, because the GPU is already on `vfio-pci` when libvirt starts the machine. Several machines may contain the GPU as long as the others are powered off.
+This also works for a machine that was not set up by Veyron. Veyron does not change its definition. `managed='yes'` is accepted here, and only here, because the GPU is already on `vfio-pci` when libvirt starts the machine. Several machines may contain the GPU as long as the others are powered off.
 
 ### Return to the host
 
@@ -168,7 +164,7 @@ Not verified yet:
 - the scripts started through `pkexec` instead of `sudo`, with the password dialog;
 - the start of `nvpcf-proxy.service` by Veyron;
 - a physical GPU session that Veyron controls from start to return;
-- Veyron itself under Wayland. The session of the target laptop sets `__EGL_VENDOR_LIBRARY_FILENAMES` and `VK_DRIVER_FILES` to Mesa and Intel, so graphics programs do not load the NVIDIA libraries, and none had an NVIDIA file open. Under X11 Veyron opens only the Intel GPU. If it did open the NVIDIA GPU, both checks would refuse the transfer.
+- Veyron itself under Wayland. The desktop session of the tested computer sets `__EGL_VENDOR_LIBRARY_FILENAMES` and `VK_DRIVER_FILES` to Mesa and Intel, so graphics programs do not load the NVIDIA libraries, and none had an NVIDIA file open. Under X11 Veyron opens only the Intel GPU. If it did open the NVIDIA GPU, both checks would refuse the transfer.
 
 ## Try it without hardware
 

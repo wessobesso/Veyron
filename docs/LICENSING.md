@@ -1,6 +1,6 @@
 # Veyron licensing
 
-This document records the licensing arrangement selected for Veyron before later implementation work. It is a project policy note, not legal advice.
+This document records the licensing arrangement of Veyron. It is a project policy note, not legal advice.
 
 ## Selected arrangement
 
@@ -66,7 +66,7 @@ When binaries are distributed:
 - Include the GPL text.
 - Provide a GUI About box that states the copyright, absence of warranty, and that the program is free software under the GPL.
 
-The current Phase 1/2 desktop shell does not yet include that About box. It is required before binary distribution, and it is part of the product design.
+Help, About in Veyron is that box.
 
 No `AboutSlint` widget or Slint badge is required under the GPLv3 path. Optional credit is allowed.
 
@@ -79,10 +79,10 @@ Rules:
 - Do not copy DynamicGPU source, scripts, or assets into Veyron.
 - Do not add `dynamicgpu-*` crates as Veyron dependencies.
 - Do not vendor DynamicGPU binaries into Veyron packages.
-- Integrate only through a published DynamicGPU interface, after that interface exists.
+- Run DynamicGPU only as a separate program, as described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 - Keep the integration at a process or service boundary so Veyron and DynamicGPU remain separate programs.
 
-GPL permits a GPL program to communicate with a separate proprietary program through a documented interface. Linking proprietary DynamicGPU code into the Veyron binary would be a different and currently rejected arrangement.
+GPL permits a GPL program to communicate with a separate proprietary program at such a boundary. Linking proprietary DynamicGPU code into the Veyron binary would be a different and currently rejected arrangement.
 
 If DynamicGPU is absent, Veyron continues to operate as a VM manager. Dynamic GPU handoff is simply unavailable.
 
@@ -101,7 +101,7 @@ These licenses are compatible with a GPL application when used in the planned wa
 | SPICE / VNC clients | Various free-software licenses | External guest console viewers that Veyron can launch |
 | Looking Glass | GPL | Optional guest console, later |
 
-Veyron will invoke or link these as separate system components. Their licenses do not relicense Veyron, and Veyron’s GPL does not relicense DynamicGPU.
+Veyron invokes or links these as separate system components. Their licenses do not relicense Veyron, and Veyron’s GPL does not relicense DynamicGPU.
 
 ## Manifest status
 
@@ -113,6 +113,6 @@ After this licensing review:
 
 ## Still to confirm
 
-1. Copyright holder name for notices and the future About box.
-2. Whether source files should receive SPDX headers in the next implementation phase.
+1. Copyright holder name for notices and the About box, which now says "Veyron contributors".
+2. Whether source files should receive SPDX headers.
 3. Packaging policy for corresponding source when binary packages are produced.

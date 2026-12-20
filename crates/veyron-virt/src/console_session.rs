@@ -18,7 +18,7 @@ pub enum ConsoleSession {
 }
 
 impl ConsoleSession {
-    /// Open an embedded console using Phase 7 endpoint discovery details.
+    /// Open an embedded console at the endpoint that libvirt reported.
     pub fn connect(endpoint: &ConsoleEndpoint) -> Result<Self> {
         Self::connect_with_password(endpoint, None)
     }

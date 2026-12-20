@@ -49,14 +49,6 @@ pub struct CloneVmOutcome {
     pub kind: CloneKind,
 }
 
-/// Disk names suggested for a clone destination.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CloneDiskSuggestion {
-    pub source_path: String,
-    pub source_name: String,
-    pub suggested_name: String,
-}
-
 /// Progress reported while a clone copies disks and defines the new guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneProgress {

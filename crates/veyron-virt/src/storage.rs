@@ -35,8 +35,6 @@ static STORAGE_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct CreatedVolume {
     pub path: String,
-    #[allow(dead_code)]
-    name: String,
 }
 
 pub fn ensure_disk_volume(
@@ -79,10 +77,7 @@ pub fn ensure_disk_volume(
     let path = volume
         .path()
         .map_err(|err| map_virt_error(err, "read volume path"))?;
-    Ok(CreatedVolume {
-        path,
-        name: volume_name.to_string(),
-    })
+    Ok(CreatedVolume { path })
 }
 
 pub fn resolve_pool_by_name(conn: &Connect, uri: &str, name: &str) -> Result<StoragePool> {

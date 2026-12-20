@@ -51,10 +51,6 @@ impl ImageFormat {
     pub fn importable(self) -> bool {
         matches!(self, Self::Qcow2 | Self::Raw | Self::Vmdk)
     }
-
-    pub fn qemu_name(self) -> &'static str {
-        self.label()
-    }
 }
 
 /// Where an import source was discovered.

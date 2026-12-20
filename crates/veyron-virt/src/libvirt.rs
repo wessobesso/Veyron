@@ -2012,8 +2012,15 @@ mod tests {
         }
     }
 
+    fn skip_integration() -> bool {
+        std::env::var("VEYRON_SKIP_LIBVIRT").ok().as_deref() == Some("1")
+    }
+
+    /// Every integration test starts here, or with `skip_integration`. Their
+    /// names begin with the connection: `session_` tests create disposable
+    /// guests, and `system_` tests leave existing guests alone.
     fn live(uri: &str) -> Option<Live> {
-        if std::env::var("VEYRON_SKIP_LIBVIRT").ok().as_deref() == Some("1") {
+        if skip_integration() {
             return None;
         }
         let turn = (uri == "qemu:///session").then(session_test_turn);
@@ -2144,7 +2151,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_from_session_to_system_reloads_connection() {
+    fn session_to_system_switch_reloads_connection() {
         let Some(backend) = live("qemu:///session") else {
             return;
         };
@@ -3457,6 +3464,9 @@ mod tests {
     /// A start would take a GPU from the host if the check were broken.
     #[test]
     fn system_gpu_guests_are_refused_before_start() {
+        if skip_integration() {
+            return;
+        }
         let Ok(conn) = Connect::open_read_only(Some("qemu:///system")) else {
             return;
         };
@@ -3932,7 +3942,7 @@ mod tests {
     }
 
     #[test]
-    fn firmware_nvram_is_preserved_when_settings_change() {
+    fn session_firmware_nvram_is_preserved_when_settings_change() {
         let Some(backend) = live("qemu:///session") else {
             return;
         };
@@ -4178,38 +4188,72 @@ mod tests {
     }
 
     #[test]
+    fn guest_images_report_capacity() {
+        let folder = std::env::temp_dir().join(format!("veyron-images-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let disk_path = folder.join("example.img").display().to_string();
+        let iso_path = folder.join("example.iso").display().to_string();
+        let (disk_size, iso_size) = (3 * 1024 * 1024, 1024 * 1024);
+        std::fs::write(&disk_path, vec![1; disk_size]).unwrap();
+        std::fs::write(&iso_path, vec![1; iso_size]).unwrap();
+
+        // libvirt's own simulation, so no hypervisor or existing guest matters.
+        let (conn, _) = crate::report::simulated();
+        let uuid = "11111111-2222-4333-8444-666666666666";
+        let domain = conn
+            .define_domain_xml(&format!(
+                "<domain type='test'>
+  <name>example-images</name>
+  <uuid>{uuid}</uuid>
+  <memory>1024</memory>
+  <os><type>hvm</type></os>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='raw'/>
+      <source file='{disk_path}'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='{iso_path}'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+    </disk>
+  </devices>
+</domain>"
+            ))
+            .unwrap();
+        let storage = LibvirtHypervisor::storage_inventory(&conn, &VmId::new(uuid));
+        domain.undefine().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        let storage = storage.expect("storage of the simulated guest");
+        assert_eq!((storage.disks.len(), storage.optical.len()), (1, 1));
+        let (disk, iso) = (&storage.disks[0], &storage.optical[0]);
+        assert_eq!((&disk.path, &iso.path), (&disk_path, &iso_path));
+        assert_eq!(disk.capacity_bytes, disk_size as u64);
+        assert_eq!(iso.capacity_bytes, iso_size as u64);
+        assert!(disk.allocation_bytes > 0);
+        assert!(iso.allocation_bytes > 0);
+    }
+
+    /// Reads whatever guests this computer has, and changes none of them.
+    #[test]
     fn system_guest_images_report_capacity_when_readable() {
-        let path =
-            "/var/lib/libvirt/images/dynamicgpu-win11/Windows11_Client_x64_en-us_26300_9457.iso";
-        if !std::path::Path::new(path).is_file() {
-            return;
-        }
         let Some(backend) = live("qemu:///system") else {
             return;
         };
-        let vms = backend.list_vms().expect("system inventory");
-        let Some(win11) = vms.iter().find(|vm| vm.name == "dynamicgpu-win11") else {
-            return;
-        };
-        let storage = backend.vm_storage(&win11.id).expect("win11 storage");
-        let iso = storage
-            .optical
-            .iter()
-            .find(|disk| disk.path == path)
-            .expect("windows iso attached");
-        assert!(
-            iso.capacity_bytes > 0,
-            "iso capacity {}",
-            iso.capacity_bytes
-        );
-        assert!(
-            iso.allocation_bytes > 0,
-            "iso allocation {}",
-            iso.allocation_bytes
-        );
-        let disk = storage.disks.first().expect("win11 disk");
-        assert!(disk.capacity_bytes > 0);
-        assert!(disk.allocation_bytes > 0);
+        for vm in backend.list_vms().expect("system inventory") {
+            let storage = backend.vm_storage(&vm.id).expect("guest storage");
+            for disk in storage.disks.iter().chain(&storage.optical) {
+                let readable = std::fs::metadata(&disk.path)
+                    .is_ok_and(|image| image.is_file() && image.len() > 0);
+                if readable {
+                    assert!(disk.capacity_bytes > 0, "capacity of {}", disk.device);
+                    assert!(disk.allocation_bytes > 0, "allocation of {}", disk.device);
+                }
+            }
+        }
     }
 
     #[test]
@@ -4262,7 +4306,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_network_maps_to_not_found() {
+    fn session_missing_network_maps_to_not_found() {
         let Some(backend) = live("qemu:///session") else {
             return;
         };
@@ -4273,7 +4317,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_bridge_is_refused() {
+    fn session_unavailable_bridge_is_refused() {
         let Some(backend) = live("qemu:///session") else {
             return;
         };

@@ -1,6 +1,6 @@
 # Veyron architecture
 
-Veyron is an open-source Linux desktop virtualization manager using QEMU/KVM through libvirt. Phases 1–13 implement the application architecture, VM lifecycle and configuration, storage and networking, hardware settings, safe removal, and virtual NVMe storage. Phase 14 supports limited, verified live VirtIO disk and network interface attachment; Phase 15 adds offline VirtIO-FS shared-folder settings and guest agent reporting. Phase 16 adds GPU inventory and permanent GPU assignment. Phase 17 adds runtime switching through DynamicGPU, described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
+Veyron is an open-source Linux desktop virtualization manager using QEMU/KVM through libvirt. It covers VM lifecycle and configuration, storage and networking, hardware settings, safe removal, virtual NVMe disks, limited live attachment of VirtIO disks and network interfaces, offline VirtIO-FS shared-folder settings, guest agent reporting, GPU inventory, and permanent GPU assignment. Runtime switching through DynamicGPU is described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 
 Related documents:
 
@@ -60,8 +60,6 @@ Related documents:
 DynamicGPU remains a separate repository and licensing domain. Veyron talks to it only through the `DynamicGpuIntegration` port. The adapter is `DynamicGpuProgram`, which runs the transfer scripts and reads their milestones.
 
 ## Crate boundaries
-
-The Phase 1 crate split stays in place.
 
 ### `veyron-core`
 
@@ -169,17 +167,23 @@ Storage lifecycle is also Veyron’s:
 - attach and eject installation media
 - keep disk files in a per-user or administrator-chosen machine folder
 
-Phase 6 starts, pauses, resumes, shuts down, and force-stops existing virtual machines. ACPI shutdown never falls through to force stop. Force stop requires explicit confirmation and uses libvirt domain destroy, not `virsh`. Start refuses guests whose host GPU is not ready or that need a transfer first.
+**Lifecycle** — Veyron starts, pauses, resumes, shuts down, and force-stops existing virtual machines. ACPI shutdown never falls through to force stop. Force stop requires explicit confirmation and uses libvirt domain destroy, not `virsh`. Start refuses guests whose host GPU is not ready or that need a transfer first.
 
-Phase 8 edits inactive domain definitions. Settings load from `VIR_DOMAIN_XML_INACTIVE`. Supported fields are applied surgically so unknown XML, metadata, PCI host devices, and existing disk volume paths stay intact. Saves require confirmation, refuse running guests, and use libvirt define with validation. Existing disk volumes are never created, overwritten, or deleted by the settings path.
+**Settings** — Veyron edits inactive domain definitions. Settings load from `VIR_DOMAIN_XML_INACTIVE`. Supported fields are applied surgically so unknown XML, metadata, PCI host devices, and existing disk volume paths stay intact. Saves require confirmation, refuse running guests, and use libvirt define with validation. Existing disk volumes are never created, overwritten, or deleted by the settings path.
 
-Phase 9 manages storage through `veyron-virt`. Pools and volumes are listed for both `qemu:///session` and `qemu:///system`. New volumes are qcow2 or raw and never overwrite an existing name or path. Disks can be attached or detached on powered-off guests. Detach leaves the volume in place. Resize refuses any size that does not grow virtual capacity. Delete requires confirmation, warns when the volume contains data, and refuses attached volumes. CD/DVD drives can be added or removed, and ISO images can be attached or ejected. PCI host devices, GPU metadata, and remaining disk identities stay intact.
+**Storage** — Managed through `veyron-virt`. Pools and volumes are listed for both `qemu:///session` and `qemu:///system`. New volumes are qcow2 or raw and never overwrite an existing name or path. Disks can be attached or detached on powered-off guests. Detach leaves the volume in place. Resize refuses any size that does not grow virtual capacity. Delete requires confirmation, warns when the volume contains data, and refuses attached volumes. CD/DVD drives can be added or removed, and ISO images can be attached or ejected. PCI host devices, GPU metadata, and remaining disk identities stay intact.
 
-Phase 10 manages virtual networks through `veyron-virt`. Networks are listed for both libvirt URIs with name, UUID, state, mode, bridge, addressing, DHCP, DNS, and connected guests. New networks never overwrite an existing name. Bridged networks use only discovered host bridges. Inactive definitions can be edited. Start and stop operate on libvirt networks. Delete requires confirmation and refuses networks that still have connected guests. VM interfaces are attached, detached, and edited while the guest is powered off, after review; the one live exception is described under Phase 14. Host bridges, routes, and firewall rules stay unchanged. PCI host devices, GPU metadata, and disk identities stay intact.
+**Networks** — Virtual networks are managed through `veyron-virt`. Networks are listed for both libvirt URIs with name, UUID, state, mode, bridge, addressing, DHCP, DNS, and connected guests. New networks never overwrite an existing name. Bridged networks use only discovered host bridges. Inactive definitions can be edited. Start and stop operate on libvirt networks. Delete requires confirmation and refuses networks that still have connected guests. VM interfaces are attached, detached, and edited while the guest is powered off, after review; the one live exception is described below. Host bridges, routes, and firewall rules stay unchanged. PCI host devices, GPU metadata, and disk identities stay intact.
 
-Phase 11 extends the VM Settings editor. Host USB devices are discovered without changing physical USB configuration. USB 2.0 and 3.0 controllers and host-device assignments can be edited on powered-off guests. Conflicting assignments are refused and devices are never detached from other guests or applications. Emulator-backed TPM 2.0 can be enabled with chipset and firmware validation. Existing TPM storage paths and UEFI NVRAM files are preserved and never recreated or overwritten. CPU topology and model, pinning, NUMA, ballooning, controllers, input, serial and parallel ports, watchdog, RNG, and clock timers are edited surgically. Unsupported hardware is listed on Review. Running guests keep hardware configurations unchanged.
+**Hardware** — Host USB devices are discovered without changing physical USB configuration. USB 2.0 and 3.0 controllers and host-device assignments can be edited on powered-off guests. Conflicting assignments are refused and devices are never detached from other guests or applications. Emulator-backed TPM 2.0 can be enabled with chipset and firmware validation. Existing TPM storage paths and UEFI NVRAM files are preserved and never recreated or overwritten. CPU topology and model, pinning, NUMA, ballooning, controllers, input, serial and parallel ports, watchdog, RNG, and clock timers are edited surgically. Unsupported hardware is listed on Review. Running guests keep hardware configurations unchanged.
 
-Phase 12 adds confirmed saved-state discard and VM unregister. Removal requires a powered-off VM, preserves storage by default, and only deletes explicitly selected storage after ownership/usage checks. Phase 13 adds virtual NVMe disks backed by regular virtual disk images; it does not provide physical NVMe passthrough. Phase 14 supports live attachment of an existing regular-file VirtIO disk only on tested running i440fx guests, updating and verifying both live and persistent XML. Live disk detach is refused because libvirt reported success without the running device actually disappearing in the tested environment. Live USB, CPU, and memory changes remain unavailable. Phase 15 exposes offline VirtIO-FS shared-folder mappings and SPICE guest-agent/clipboard channel configuration. Host paths are validated and included in settings review; the guest still needs the appropriate guest-side driver/service and mounting configuration.
+**Removal** — A saved state can be discarded and a VM unregistered, after confirmation. Removal requires a powered-off VM, preserves storage by default, and only deletes explicitly selected storage after ownership/usage checks.
+
+**Virtual NVMe** — These disks are backed by regular virtual disk images. Physical NVMe passthrough is not implemented.
+
+**Live disk attachment** — Veyron supports live attachment of an existing regular-file VirtIO disk only on tested running i440fx guests, updating and verifying both live and persistent XML. Live disk detach is refused because libvirt reported success without the running device actually disappearing in the tested environment. Live USB, CPU, and memory changes remain unavailable.
+
+**Shared folders and agent channels** — Veyron exposes offline VirtIO-FS shared-folder mappings and SPICE guest-agent/clipboard channel configuration. Host paths are validated and included in settings review; the guest still needs the appropriate guest-side driver/service and mounting configuration.
 
 ### Live network interface attachment
 
@@ -329,7 +333,7 @@ Integration rules:
 - Unknown scripts and incomplete results are refused.
 - DynamicGPU is not linked into the Veyron binary.
 
-DynamicGPU today: working transfer scripts for one laptop, and a program for discovery and reset diagnostics.
+DynamicGPU today: working transfer scripts for one computer, and a program for discovery and reset diagnostics.
 
 ## Guest display and console plan
 
@@ -372,6 +376,11 @@ Current runtime dependencies:
 - `slint` / `slint-build` in the desktop crate
 - `thiserror` in core
 - `virt` 0.5.0 in `veyron-virt`, linking the system libvirt library
+- `libc`, `rand`, `rsa`, and `sha1` in `veyron-virt`, for the SPICE and VNC clients
+- `uuid` in core
+- `serde` and `serde_json` for stored and exchanged data
+- `zbus` in the desktop crate, for the file dialog of the desktop portal
+- `wayland-client` and `wayland-protocols` in the desktop crate, for the desktop shortcuts in a console
 
 No async runtime, HTTP stack, or database is required for the manager core.
 
@@ -394,20 +403,15 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU remains 
 
 1. Default libvirt URI on first launch: `qemu:///session` is the safer desktop default; `qemu:///system` is more convenient for passthrough.
 2. Copyright holder name for GPL notices and the About box.
-3. First-run packaging: continue with `cargo run`, or add a `.desktop` file in the next UI milestone.
-4. Whether Looking Glass is launched by Veyron or only documented as an external viewer in the first console milestone.
+3. First-run packaging: continue with `cargo run`, or add a `.desktop` file.
+4. Whether Looking Glass is launched by Veyron or only documented as an external viewer.
 5. Whether DynamicGPU gets a command for transfers and a separate preflight, which would replace reading the output of its scripts.
 6. Whether a privileged helper will be needed for system libvirt or VFIO checks on the target distributions.
 
-## Remaining implementation milestones
+## Remaining work
 
-These milestones start after this design phase. They keep the current crate boundaries.
-
-1. **Connection and inventory** — session/system libvirt and domain inventory are implemented in Phase 4.
-2. **Lifecycle and removal** — lifecycle is implemented in Phase 6; safe VM removal and saved-state discard in Phase 12.
-3. **Storage and wizard** — VM creation in Phase 5; storage in Phase 9; virtual networks in Phase 10; virtual NVMe disks in Phase 13.
-4. **Settings and hardware** — offline settings in Phase 8; USB/TPM/Secure Boot in Phase 11; shared folders in Phase 15. Phase 14 live changes remain limited to verified VirtIO disk and user-mode NIC attachment.
-5. **Console and guest integration** — the SPICE/VNC client has a window; connect clipboard sharing and guest resizing to it, and test them with Windows and Wayland guests.
-6. **General usability** — address concrete gaps in VM workflows and operation feedback, based on the current UI/backend audit; retain unavailable states for unverified functionality.
-7. **GPU management** — inventory and permanent assignment in Phase 16. A guest start with a physical GPU still has to be tested on suitable hardware.
-8. **DynamicGPU integration** — Phase 17. Veyron runs the scripts that transferred the physical GPU. Such a transfer still has to be tested from within Veyron.
+1. **Live changes** — limited to verified VirtIO disk and user-mode NIC attachment. Live removal, USB, CPU, and memory changes are not available.
+2. **Console and guest integration** — connect clipboard sharing and guest resizing to the console window, and test them with Windows and Wayland guests. `veyron-virt` contains guest agent commands that change a guest; they stay unused until they have a reviewed workflow.
+3. **General usability** — address concrete gaps in VM workflows and operation feedback; retain unavailable states for unverified functionality.
+4. **GPU management** — a guest start with a permanently assigned physical GPU still has to be tested on suitable hardware.
+5. **DynamicGPU integration** — Veyron runs the scripts that transferred the physical GPU. Such a transfer still has to be tested from within Veyron.
