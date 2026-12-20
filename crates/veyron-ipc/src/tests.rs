@@ -283,3 +283,86 @@ fn the_output_of_real_runs_is_a_success() {
         ));
     }
 }
+
+#[test]
+fn a_hang_or_a_blocked_return_stops_the_other_direction() {
+    let blocked = |simulation: &Simulation, direction| {
+        let preflight = simulation.program.preflight(&request(direction)).unwrap();
+        assert_eq!(preflight.token, None);
+        preflight
+            .checks
+            .into_iter()
+            .find(|check| check.result == PreflightResult::Failed)
+            .unwrap()
+            .detail
+    };
+    // The script has ended, but its driver change has not.
+    let simulation = Simulation::new("audio-hangs");
+    simulation.run(ToGuest);
+    assert!(blocked(&simulation, ToHost).contains("restart the computer"));
+
+    // Killed, or started by hand and still running.
+    let simulation = Simulation::new("killed");
+    simulation.run(ToGuest);
+    assert!(blocked(&simulation, ToHost).contains("still runs or was interrupted"));
+
+    // The scripts ended properly, so the host may get the GPU back.
+    let simulation = Simulation::new("desktop-fails");
+    simulation.run(ToGuest);
+    let preflight = simulation.program.preflight(&request(ToHost)).unwrap();
+    assert!(preflight.token.is_some());
+
+    // A GPU that could not return must not leave again.
+    let simulation = Simulation::new("return-fails");
+    simulation.run(ToHost);
+    assert!(blocked(&simulation, ToGuest).contains("did not finish correctly"));
+}
+
+/// Runs the launcher with a fake `systemctl`.
+#[test]
+fn the_proxy_counts_only_when_it_is_ready() {
+    for (systemctl, ready, expected) in [
+        ("exit 0", true, false),
+        ("exit 0", false, true),
+        ("[ $1 != start ]", true, true),
+        ("[ $1 != is-active ]", true, true),
+        // Not installed.
+        ("[ $1 != cat ]", false, false),
+    ] {
+        let simulation = Simulation::new("");
+        simulation.program.probe();
+        let script = simulation.program.scripts().unwrap().to_guest;
+        let tools = simulation.folder.join("tools");
+        fs::create_dir(&tools).unwrap();
+        let program = tools.join("systemctl");
+        fs::write(&program, format!("#!/bin/bash\n{systemctl}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = simulation.folder.join("ready");
+        if ready {
+            fs::write(&marker, "ready").unwrap();
+        }
+        let token = simulation.program.token(&script).unwrap();
+        let (script_sum, status_sum) = token.split_once('-').unwrap();
+        let output = simulation
+            .program
+            .command(Path::new("/usr/bin/bash"))
+            .env("PATH", format!("{}:/usr/bin", tools.display()))
+            .args(["-c", LAUNCHER, "veyron-transfer"])
+            .arg(&script.path)
+            .arg(script_sum)
+            .arg(&script.status)
+            .args([status_sum, PROXY_UNIT])
+            .arg(&marker)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("TO_VFIO_PASS"));
+        assert_eq!(
+            text.contains("VEYRON_PROXY_FAILED"),
+            expected,
+            "{systemctl} {ready}: {text}"
+        );
+    }
+}

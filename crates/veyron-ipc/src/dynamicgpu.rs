@@ -30,6 +30,8 @@ const LOCATION_VARIABLE: &str = "VEYRON_DYNAMICGPU";
 const SIMULATED: &str = "SIMULATED";
 /// The virtual machine of DynamicGPU talks to this service when it starts.
 const PROXY_UNIT: &str = "nvpcf-proxy.service";
+/// Written by the service once a virtual machine can connect. Only root sees it.
+const PROXY_READY: &str = "/run/dynamicgpu/nvpcf.sock.ready";
 /// More than any valid answer. Protects against a program that never stops.
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -40,9 +42,11 @@ const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 ///
 /// The script has to stay a child of this shell. `pkexec` lets the kernel end
 /// this shell when the calling thread of Veyron ends, but not its children.
+/// Its own session keeps the terminal of Veyron away from it: the script calls
+/// `sudo`, which would otherwise run as a background job of that terminal.
 const LAUNCHER: &str = r#"
 set -u
-script=$1 script_sum=$2 status=$3 status_sum=$4 unit=$5
+script=$1 script_sum=$2 status=$3 status_sum=$4 unit=$5 ready=$6
 refuse() { echo "VEYRON_REFUSED $*"; exit 98; }
 code=$(cat -- "$script" && printf x) || refuse "the transfer script could not be read"
 code=${code%x}
@@ -59,10 +63,21 @@ if [ "$sum" != none ]; then
 fi
 HOST_USER=$(id -nu "${PKEXEC_UID:-$(id -u)}") || refuse "the desktop user is not known"
 export HOST_USER
-bash -c "$code" "$script"
+setsid --wait bash -c "$code" "$script"
 rc=$?
 if [ "$rc" -eq 0 ] && [ -n "$unit" ] && systemctl cat "$unit" >/dev/null 2>&1; then
-    systemctl start "$unit" || echo "VEYRON_PROXY_FAILED"
+    # systemd reports this service as started before it listens.
+    proxy=failed
+    if systemctl start "$unit"; then
+        for _ in {1..25}; do
+            if [ -e "$ready" ] && systemctl is-active --quiet "$unit"; then
+                proxy=ready
+                break
+            fi
+            sleep 0.2
+        done
+    fi
+    [ "$proxy" = ready ] || echo "VEYRON_PROXY_FAILED"
 fi
 exit "$rc"
 "#;
@@ -163,6 +178,27 @@ impl Script {
             )),
         }
     }
+
+    /// Refuse while a driver change of this script may still be pending. The
+    /// lock does not show that: the script ends without its blocked writer,
+    /// and it may have been started without Veyron.
+    fn require_ended(&self) -> std::result::Result<String, String> {
+        let status = self.status.display();
+        let text = match fs::read_to_string(&self.status) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::from("EXIT=0"),
+            Err(error) => return Err(format!("{status}: {error}")),
+        };
+        match text.lines().find_map(|line| line.strip_prefix("EXIT=")) {
+            Some("2") => Err(format!(
+                "A driver change hangs ({status}). Save your work and restart the computer; another attempt cannot help."
+            )),
+            None => Err(format!(
+                "The transfer to the machine still runs or was interrupted ({status}). If it does not run any more, review it, then move that file and its log away as root."
+            )),
+            Some(_) => Ok(String::new()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +206,15 @@ struct Scripts {
     to_guest: Script,
     to_host: Script,
     simulated: bool,
+}
+
+impl Scripts {
+    fn of(&self, direction: TransferDirection) -> &Script {
+        match direction {
+            TransferDirection::ToGuest => &self.to_guest,
+            TransferDirection::ToHost => &self.to_host,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -285,18 +330,12 @@ impl DynamicGpuProgram {
         })
     }
 
-    fn script(&self, direction: TransferDirection) -> Result<(Script, bool)> {
+    fn scripts(&self) -> Result<Scripts> {
         let state = self.state();
-        match &state.scripts {
-            Some(scripts) => Ok((
-                match direction {
-                    TransferDirection::ToGuest => scripts.to_guest.clone(),
-                    TransferDirection::ToHost => scripts.to_host.clone(),
-                },
-                scripts.simulated,
-            )),
-            None => Err(Error::DynamicGpuUnavailable(state.availability.describe())),
-        }
+        state
+            .scripts
+            .clone()
+            .ok_or_else(|| Error::DynamicGpuUnavailable(state.availability.describe()))
     }
 
     fn hash(&self, path: &Path) -> Result<String> {
@@ -504,14 +543,22 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
     /// Most checks of DynamicGPU need root and run at the start of the
     /// transfer. This reports what can be known before that.
     fn preflight(&self, request: &TransferRequest) -> Result<TransferPreflight> {
-        let (script, _) = self.script(request.direction)?;
+        let scripts = self.scripts()?;
+        let script = scripts.of(request.direction);
         let check = |title: &str, result, detail: String| PreflightCheck {
             title: title.into(),
             result,
             detail,
         };
         let same = same_devices(&script.devices, &request.devices);
-        let last = script.last_run(request.direction);
+        let last = script.last_run(request.direction).and_then(|detail| {
+            match request.direction {
+                // A GPU that cannot come back must not leave.
+                TransferDirection::ToGuest => scripts.to_host.last_run(TransferDirection::ToHost),
+                TransferDirection::ToHost => scripts.to_guest.require_ended(),
+            }
+            .map(|_| detail)
+        });
         let allowed = same && last.is_ok();
         let checks = vec![
             check(
@@ -542,7 +589,7 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
             ),
         ];
         let token = if allowed {
-            Some(self.token(&script)?)
+            Some(self.token(script)?)
         } else {
             None
         };
@@ -557,10 +604,12 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
         progress: &mut dyn FnMut(String),
     ) -> TransferEnd {
         let not_started = |detail: String| TransferEnd::NotStarted { detail };
-        let (script, simulated) = match self.script(request.direction) {
-            Ok(script) => script,
+        let scripts = match self.scripts() {
+            Ok(scripts) => scripts,
             Err(error) => return not_started(error.to_string()),
         };
+        let script = scripts.of(request.direction);
+        let simulated = scripts.simulated;
         if !same_devices(&script.devices, &request.devices) {
             return not_started("the script is made for another GPU".into());
         }
@@ -595,7 +644,7 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
             .arg(&script.path)
             .arg(script_sum)
             .arg(&script.status)
-            .args([status_sum, unit])
+            .args([status_sum, unit, PROXY_READY])
             .stdin(Stdio::from(held))
             .stdout(Stdio::from(output))
             .stderr(Stdio::from(errors));
@@ -715,7 +764,7 @@ impl Report {
             return if self.passed.iter().any(|word| word == contract.passed) {
                 TransferEnd::Completed {
                     detail: if self.proxy_failed {
-                        format!("DynamicGPU verified the GPU and the desktop, but {PROXY_UNIT} did not start")
+                        format!("DynamicGPU verified the GPU and the desktop, but {PROXY_UNIT} is not ready")
                     } else {
                         "DynamicGPU verified the GPU and the desktop".into()
                     },

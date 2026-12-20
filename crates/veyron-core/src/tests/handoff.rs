@@ -137,6 +137,7 @@ enum Fault {
     Hangs,
     BlanksDisplay,
     ReturnFails,
+    OtherScript,
     /// The password dialog for the return was cancelled.
     ReturnCancelled,
 }
@@ -182,7 +183,11 @@ impl DynamicGpuIntegration for Transfers {
                 },
                 detail: "driver in use".into(),
             }],
-            token: (!failed).then(|| "token".into()),
+            token: match *self.fault.lock().unwrap() {
+                Fault::PreflightFails => None,
+                Fault::OtherScript => Some("other".into()),
+                _ => Some("token".into()),
+            },
         })
     }
 
@@ -409,6 +414,15 @@ fn a_change_after_the_review_is_noticed() {
         .start_with_gpu(&review, &mut |_| {})
         .unwrap_err();
     assert!(refused.to_string().contains("nothing was changed"));
+    assert_eq!(test.transfers(), 0);
+
+    // The script of DynamicGPU is not the one that was reviewed.
+    *test.fault.lock().unwrap() = Fault::OtherScript;
+    let refused = test
+        .runtime
+        .start_with_gpu(&review, &mut |_| {})
+        .unwrap_err();
+    assert!(refused.to_string().contains("changed since the review"));
     assert_eq!(test.transfers(), 0);
 }
 

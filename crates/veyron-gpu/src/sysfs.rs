@@ -203,6 +203,16 @@ impl SysfsGpuManager {
                 .and_then(|value| value.trim().parse::<u32>().ok())
         }) {
             nodes.push(format!("/dev/nvidia{minor}"));
+            // Shared by all NVIDIA GPUs. Who has them open can use this one.
+            nodes.extend(
+                [
+                    "nvidiactl",
+                    "nvidia-modeset",
+                    "nvidia-uvm",
+                    "nvidia-uvm-tools",
+                ]
+                .map(|name| format!("/dev/{name}")),
+            );
         }
         nodes
     }
@@ -789,6 +799,7 @@ mod tests {
             (10, "kwin_wayland", "/dev/dri/card1"),
             (11, "game", "/dev/nvidia0"),
             (12, "editor", "/dev/null"),
+            (15, "compute", "/dev/nvidia-uvm"),
         ] {
             host.write(&format!("proc/{pid}/comm"), name);
             host.write(&format!("proc/{pid}/cmdline"), name);
@@ -801,8 +812,12 @@ mod tests {
         let found = host.inventory();
         assert_eq!(found.hidden_processes, 1);
         assert_eq!(found.gpus[0].processes[0].name, "kwin_wayland");
-        assert_eq!(found.gpus[1].processes.len(), 1);
-        assert_eq!(found.gpus[1].processes[0].pid, 11);
+        let users: Vec<u32> = found.gpus[1]
+            .processes
+            .iter()
+            .map(|process| process.pid)
+            .collect();
+        assert_eq!(users, [11, 15]);
     }
 
     #[test]

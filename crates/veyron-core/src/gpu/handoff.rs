@@ -395,7 +395,10 @@ impl AppRuntime {
         let Some(token) = review.token.clone() else {
             return Err(review.blocker());
         };
-        if review.devices != reviewed.devices || !reviewed.allowed() {
+        if review.devices != reviewed.devices
+            || review.token != reviewed.token
+            || !reviewed.allowed()
+        {
             return Err(outdated());
         }
         let before = self.gpu_manager().inventory()?;
@@ -411,17 +414,17 @@ impl AppRuntime {
             detail: String::new(),
         };
         journal.store(&record)?;
-        self.run_transfer(&review, &token, &before, &mut record, &lock, progress)?;
+        let verified = self.run_transfer(&review, &token, &before, &mut record, &lock, progress)?;
 
         record.stage = TransferStage::WithGuest;
         journal.store(&record)?;
         progress(format!("Starting {}", review.vm_name));
         match self.start_transferred(&review) {
             Ok(()) => Ok(format!(
-                "GPU {} was transferred and {} is running. Whether the guest can use the GPU is not known.",
+                "GPU {} was transferred and {} is running. {verified}. Whether the guest can use the GPU is not known.",
                 review.gpu, review.vm_name
             )),
-            Err(error) => Err(self.undo_start(error, record, &lock, progress)),
+            Err(error) => Err(self.undo_start(error, &verified, record, &lock, progress)),
         }
     }
 
@@ -442,6 +445,7 @@ impl AppRuntime {
     fn undo_start(
         &self,
         error: Error,
+        verified: &str,
         mut record: TransferRecord,
         lock: &TransferLock,
         progress: &mut dyn FnMut(String),
@@ -453,7 +457,7 @@ impl AppRuntime {
             .is_ok_and(|state| state == VmPowerState::ShutOff);
         if !off {
             return Error::GpuTransfer(format!(
-                "{} did not start normally ({error}), and it is not known to be powered off; the GPU was left as it is",
+                "{} did not start normally ({error}; {verified}), and it is not known to be powered off; the GPU was left as it is",
                 record.vm_name
             ));
         }
@@ -463,11 +467,11 @@ impl AppRuntime {
         ));
         match self.give_back(&mut record, lock, progress) {
             Ok(_) => Error::GpuTransfer(format!(
-                "{} did not start: {error}. The GPU is back with the host",
+                "{} did not start: {error}. {verified}. The GPU is back with the host",
                 record.vm_name
             )),
             Err(second) => Error::GpuTransfer(format!(
-                "{} did not start: {error}. The GPU could not be returned either: {second}",
+                "{} did not start: {error}. {verified}. The GPU could not be returned either: {second}",
                 record.vm_name
             )),
         }
@@ -505,7 +509,8 @@ impl AppRuntime {
     }
 
     /// Run one transfer and prove its result. On an error the record is either
-    /// deleted, because the host verifiably has the GPU, or marked.
+    /// deleted, because the host verifiably has the GPU, or marked. Returns what
+    /// DynamicGPU reported.
     fn run_transfer(
         &self,
         review: &HandoffReview,
@@ -514,7 +519,7 @@ impl AppRuntime {
         record: &mut TransferRecord,
         lock: &TransferLock,
         progress: &mut dyn FnMut(String),
-    ) -> Result<()> {
+    ) -> Result<String> {
         let request = TransferRequest {
             operation: record.operation.clone(),
             direction: review.direction,
@@ -545,7 +550,7 @@ impl AppRuntime {
                         lost.join(", ")
                     )
                 } else {
-                    return Ok(());
+                    return Ok(detail.clone());
                 }
             }
             (TransferEnd::RolledBack { detail }, Ok(after))

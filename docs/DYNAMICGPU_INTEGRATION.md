@@ -68,13 +68,17 @@ GPUs window ── AppRuntime (veyron-core::gpu::handoff)
 
 **Running it.** `pkexec` asks for an administrator password for each direction. The launcher that then runs as root:
 
-1. reads the script and stops if its checksum differs from the reviewed one;
+1. reads the script and stops if its checksum differs from the checked one (a start also needs the checksum that the review showed);
 2. stops if DynamicGPU ran again since the review;
 3. moves the status file and log of the last run to `/var/tmp/dynamicgpu/archive-veyron-…`;
-4. runs the reviewed text of the script, with `HOST_USER` set to the desktop user;
-5. after a successful transfer to the guest, starts `nvpcf-proxy.service` if it is installed.
+4. runs the reviewed text of the script, with `HOST_USER` set to the desktop user, and in a session without a terminal;
+5. after a successful transfer to the guest, starts `nvpcf-proxy.service` if it is installed, and waits up to five seconds until it accepts connections. If it does not, the message says so. `dynamicgpu-win11` then does not start, because QEMU cannot connect, and the GPU returns to the host.
 
 Step 3 replaces what was done by hand between the successful runs. It keeps the purpose of DynamicGPU's lock: it happens only if the last run succeeded or stopped before its first change. After any other run somebody has to review the files and move them away.
+
+The two directions also depend on each other. The GPU does not leave the host while the last return still needs a review. It does not return while the transfer to the machine hangs or has no exit code, because another driver change could then block as well.
+
+**Open device files.** Veyron refuses a start while a program of the user has a device file of the GPU open. The script then checks `/dev/nvidia0`, `/dev/nvidiactl`, and the DRM nodes of the GPU for all users, as root. About three seconds pass between that check and the release of the GPU. A program that opens the GPU in this time can make the driver change hang. Do not start programs during a transfer.
 
 **Understanding the result.**
 
@@ -164,7 +168,7 @@ Not verified yet:
 - the scripts started through `pkexec` instead of `sudo`, with the password dialog;
 - the start of `nvpcf-proxy.service` by Veyron;
 - a physical GPU session that Veyron controls from start to return;
-- Veyron on Wayland keeping the NVIDIA device files closed. Under X11 it opens only the Intel GPU.
+- Veyron itself under Wayland. The session of the target laptop sets `__EGL_VENDOR_LIBRARY_FILENAMES` and `VK_DRIVER_FILES` to Mesa and Intel, so graphics programs do not load the NVIDIA libraries, and none had an NVIDIA file open. Under X11 Veyron opens only the Intel GPU. If it did open the NVIDIA GPU, both checks would refuse the transfer.
 
 ## Try it without hardware
 
