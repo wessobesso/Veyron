@@ -213,13 +213,13 @@ export component PreferencesWindow inherits Window {
                             toggled => { root.appearance-changed(); }
                         }
                         Text {
-                            text: "Key that captures and releases the keyboard";
+                            text: "Shortcut that captures and releases keyboard and mouse";
                             color: Palette.foreground;
                         }
                         ComboBox {
-                            model: ["Right Ctrl", "Ctrl+Alt", "Ctrl+Shift+Alt", "Pause"];
+                            model: ["Right Alt+Enter", "Right Ctrl", "Ctrl+Alt", "Ctrl+Shift+Alt", "Pause"];
                             current-index <=> root.console-key-index;
-                            accessible-label: "Key that captures and releases the keyboard";
+                            accessible-label: "Shortcut that captures and releases keyboard and mouse";
                             selected => { root.appearance-changed(); }
                         }
                         MutedText {

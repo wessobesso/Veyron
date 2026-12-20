@@ -4,15 +4,20 @@
 //! the endpoint, connects, sends input, and reports frames. It only uses the
 //! graphical console. Nothing here changes the state of a machine.
 
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use veyron_core::error::{Error, Result};
 use veyron_core::vm::console::missing_console;
-use veyron_core::vm::{reconnect_delay_ms, ConsoleConnectionState, ConsoleEndpoint, ConsoleInput};
+use veyron_core::vm::{
+    reconnect_delay_ms, ConsoleConnectionState, ConsoleEndpoint, ConsoleInput, GuestCursor,
+};
 use veyron_virt::{is_temporary_console_error, ConsoleSession};
 
 use crate::session::error_message;
@@ -26,6 +31,52 @@ pub enum Command {
     Disconnect,
     Input(ConsoleInput),
     Close,
+}
+
+/// How long the worker sleeps at most. Anything that happens wakes it.
+const IDLE: Duration = Duration::from_millis(250);
+
+/// Sends commands, and wakes the worker while it waits for the server.
+pub struct Commands {
+    sender: Sender<Command>,
+    bell: UnixStream,
+}
+
+pub struct CommandReceiver {
+    receiver: Receiver<Command>,
+    bell: UnixStream,
+}
+
+pub fn commands() -> std::io::Result<(Commands, CommandReceiver)> {
+    let (sender, receiver) = channel();
+    let (near, far) = UnixStream::pair()?;
+    near.set_nonblocking(true)?;
+    far.set_nonblocking(true)?;
+    let receiver = CommandReceiver {
+        receiver,
+        bell: far,
+    };
+    Ok((Commands { sender, bell: near }, receiver))
+}
+
+impl Commands {
+    pub fn send(&self, command: Command) {
+        // A worker that has ended has nothing left to do.
+        let _ = self.sender.send(command);
+        self.wake();
+    }
+
+    pub fn wake(&self) {
+        // If the buffer is full, the worker is about to wake anyway.
+        let _ = (&self.bell).write(&[0]);
+    }
+}
+
+impl CommandReceiver {
+    fn quiet(&self) {
+        let mut bytes = [0; 256];
+        while (&self.bell).read(&mut bytes).is_ok_and(|read| read > 0) {}
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -43,6 +94,10 @@ pub enum Event {
     Pointer {
         absolute: bool,
     },
+    Cursor(GuestCursor),
+    /// Where the guest has its pointer. Only known with some servers, and only
+    /// sent while the guest does not accept positions.
+    CursorPosition(i32, i32),
 }
 
 #[derive(Clone, Copy)]
@@ -67,7 +122,7 @@ impl Default for Timing {
 
 pub struct Worker {
     pub lookup: Lookup,
-    pub commands: Receiver<Command>,
+    pub commands: CommandReceiver,
     pub emit: Box<dyn Fn(Event) + Send>,
     /// Set while the window has not shown the last frame yet.
     pub frame_pending: Arc<AtomicBool>,
@@ -126,7 +181,7 @@ impl Worker {
             (self.emit)(Event::State(state, status));
             again = false;
             loop {
-                match self.commands.recv() {
+                match self.commands.receiver.recv() {
                     Ok(Command::Connect(new)) => {
                         password = new.or(password);
                         break;
@@ -198,7 +253,7 @@ impl Worker {
             attempt += 1;
             loop {
                 let left = retry.saturating_duration_since(Instant::now());
-                match self.commands.recv_timeout(left) {
+                match self.commands.receiver.recv_timeout(left) {
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) | Ok(Command::Close) => {
                         return Attempt::Closed
@@ -219,10 +274,15 @@ impl Worker {
         let mut dirty = false;
         // What the window expects from a new connection.
         let mut absolute = true;
+        let mut cursor = None;
+        let mut position = None;
         loop {
+            session.wait(self.commands.bell.as_fd(), IDLE);
+            // Before the commands are read, so that none can be missed.
+            self.commands.quiet();
             let mut inputs = Vec::new();
             loop {
-                match self.commands.try_recv() {
+                match self.commands.receiver.try_recv() {
                     Ok(Command::Input(input)) => inputs.push(input),
                     Ok(Command::Disconnect) => return End::Disconnected,
                     Ok(Command::Connect(new)) => {
@@ -246,6 +306,16 @@ impl Worker {
                 absolute = !absolute;
                 (self.emit)(Event::Pointer { absolute });
             }
+            let (number, shape) = session.cursor();
+            if cursor != Some(number) {
+                cursor = Some(number);
+                (self.emit)(Event::Cursor(shape));
+            }
+            let now = session.cursor_position();
+            if let Some((x, y)) = now.filter(|_| now != position) {
+                (self.emit)(Event::CursorPosition(x, y));
+            }
+            position = now;
             // A slow window gets the newest frame later instead of a queue.
             if dirty && !self.frame_pending.swap(true, Ordering::AcqRel) {
                 let frame = session.frame();

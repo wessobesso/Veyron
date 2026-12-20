@@ -5,6 +5,7 @@
 //! send raw bitmaps that decode into an RGBA framebuffer.
 
 use std::collections::HashMap;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::time::Duration;
 
 use rand::rngs::OsRng;
@@ -13,7 +14,7 @@ use rsa::{Oaep, RsaPublicKey};
 use sha1::Sha1;
 use veyron_core::error::{Error, Result};
 use veyron_core::vm::console::ConsoleEndpoint;
-use veyron_core::vm::display::{ConsoleFrame, ConsoleInput};
+use veyron_core::vm::display::{ConsoleFrame, ConsoleInput, CursorShape, GuestCursor};
 
 use crate::console_io::{read_exact_deadline, set_timeouts, write_all, ConsoleStream};
 use crate::spice_agent::AgentLink;
@@ -24,6 +25,7 @@ const MINOR: u32 = 2;
 const CHANNEL_MAIN: u8 = 1;
 const CHANNEL_DISPLAY: u8 = 2;
 const CHANNEL_INPUTS: u8 = 3;
+const CHANNEL_CURSOR: u8 = 4;
 const CAP_AUTH_SELECTION: u32 = 1 << 0;
 const CAP_AUTH_SPICE: u32 = 1 << 1;
 const CAP_MINI_HEADER: u32 = 1 << 3;
@@ -65,6 +67,20 @@ const MSG_DISPLAY_SURFACE_CREATE: u16 = 314;
 const MSGC_DISPLAY_INIT: u16 = 101;
 const MSGC_DISPLAY_PREFERRED_COMPRESSION: u16 = 103;
 const IMAGE_COMPRESSION_OFF: u8 = 1;
+const MSG_CURSOR_INIT: u16 = 101;
+const MSG_CURSOR_RESET: u16 = 102;
+const MSG_CURSOR_SET: u16 = 103;
+const MSG_CURSOR_MOVE: u16 = 104;
+const MSG_CURSOR_HIDE: u16 = 105;
+const MSG_CURSOR_INVAL_ONE: u16 = 107;
+const MSG_CURSOR_INVAL_ALL: u16 = 108;
+const CURSOR_FLAG_NONE: u16 = 1 << 0;
+const CURSOR_FLAG_CACHE_ME: u16 = 1 << 1;
+const CURSOR_FLAG_FROM_CACHE: u16 = 1 << 2;
+const CURSOR_TYPE_ALPHA: u8 = 0;
+const CURSOR_TYPE_MONO: u8 = 1;
+const CURSOR_TYPE_COLOR32: u8 = 6;
+const MAX_CURSOR_SIDE: usize = 1024;
 const MSG_INPUTS_MOUSE_MOTION_ACK: u16 = 111;
 const MSGC_INPUTS_KEY_DOWN: u16 = 101;
 const MSGC_INPUTS_KEY_UP: u16 = 102;
@@ -91,14 +107,15 @@ const MAX_PENDING_MOTION: u32 = 8;
 const PIXMAP_CACHE_PIXELS: i64 = 4 * 1024 * 1024;
 const MAX_SURFACE_SIDE: u32 = 16384;
 
-/// The channels are read in turn, and input is sent after each round.
-const POLL_WAIT: Duration = Duration::from_millis(1);
+/// Only used when data is already there.
+const READ_WAIT: Duration = Duration::from_secs(5);
 /// Uncompressed frames are sent whole; this covers an 8K 32-bit update.
 const MAX_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
 const LINK_MESS_BYTES: usize = 18;
 const LINK_REPLY_BYTES: usize = 178;
 const MAX_LINK_REPLY_BYTES: usize = 64 * 1024;
-const DISPLAY_BUDGET: Duration = Duration::from_millis(50);
+/// Input waits while the picture is read, so that must not take long.
+const DISPLAY_BUDGET: Duration = Duration::from_millis(8);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Live SPICE console session.
@@ -106,6 +123,8 @@ pub struct SpiceClient {
     main: SpiceChannel,
     display: Option<SpiceChannel>,
     inputs: Option<SpiceChannel>,
+    cursor: Option<SpiceChannel>,
+    pointer: PointerState,
     frame: ConsoleFrame,
     cache: HashMap<u64, CachedImage>,
     mouse_mode: u32,
@@ -118,6 +137,143 @@ pub struct SpiceClient {
     clipboard: Option<String>,
     dirty: bool,
     closed: bool,
+}
+
+/// The pointer of a guest whose graphics card draws it, not the guest.
+#[derive(Default)]
+struct PointerState {
+    /// `None` as long as the guest has not defined one.
+    shape: Option<GuestCursor>,
+    visible: bool,
+    position: (i32, i32),
+    cache: HashMap<u64, GuestCursor>,
+    changes: u64,
+}
+
+impl PointerState {
+    fn cursor(&self) -> GuestCursor {
+        match &self.shape {
+            None => GuestCursor::InPicture,
+            Some(_) if !self.visible => GuestCursor::Hidden,
+            Some(shape) => shape.clone(),
+        }
+    }
+
+    fn handle(&mut self, msg_type: u16, body: &[u8]) {
+        let before = (self.visible, self.shape.is_some());
+        match msg_type {
+            MSG_CURSOR_INIT => {
+                self.cache.clear();
+                self.place(body);
+                self.define(body, 8);
+            }
+            MSG_CURSOR_SET => {
+                self.place(body);
+                self.define(body, 4);
+            }
+            MSG_CURSOR_MOVE => {
+                self.place(body);
+                self.visible = true;
+            }
+            MSG_CURSOR_HIDE => self.visible = false,
+            MSG_CURSOR_RESET => self.shape = None,
+            MSG_CURSOR_INVAL_ONE if body.len() >= 8 => {
+                self.cache.remove(&u64_le(&body[..8]));
+            }
+            MSG_CURSOR_INVAL_ALL => self.cache.clear(),
+            _ => {}
+        }
+        if before != (self.visible, self.shape.is_some()) {
+            self.changes += 1;
+        }
+    }
+
+    fn place(&mut self, body: &[u8]) {
+        if let (Some(x), Some(y)) = (read_u16(body, 0), read_u16(body, 2)) {
+            self.position = (i32::from(x as i16), i32::from(y as i16));
+        }
+    }
+
+    /// `visible: u8`, then `flags: u16`, `unique: u64`, `type: u8`, the size
+    /// and the hot spot as 16-bit numbers, and the pixels.
+    fn define(&mut self, body: &[u8], offset: usize) {
+        self.changes += 1;
+        self.visible = body.get(offset).is_some_and(|visible| *visible != 0);
+        let body = body.get(offset + 1..).unwrap_or_default();
+        let flags = read_u16(body, 0).unwrap_or(CURSOR_FLAG_NONE);
+        if flags & CURSOR_FLAG_NONE != 0 || body.len() < 19 {
+            self.shape = None;
+            return;
+        }
+        let id = u64_le(&body[2..10]);
+        if flags & CURSOR_FLAG_FROM_CACHE != 0 {
+            let cached = self.cache.get(&id).cloned();
+            self.shape = Some(cached.unwrap_or(GuestCursor::Unknown));
+            return;
+        }
+        let shape = decode_cursor(&body[10..]).map_or(GuestCursor::Unknown, GuestCursor::Shape);
+        if flags & CURSOR_FLAG_CACHE_ME != 0 {
+            self.cache.insert(id, shape.clone());
+        }
+        self.shape = Some(shape);
+    }
+}
+
+fn decode_cursor(body: &[u8]) -> Option<CursorShape> {
+    let field = |offset| read_u16(body, offset).map(usize::from);
+    let (width, height) = (field(1)?, field(3)?);
+    let (hot_x, hot_y) = (field(5)?, field(7)?);
+    let data = body.get(9..)?;
+    if !(1..=MAX_CURSOR_SIDE).contains(&width) || !(1..=MAX_CURSOR_SIDE).contains(&height) {
+        return None;
+    }
+    let pixels = width * height;
+    // One bit for each pixel, in rows of whole bytes.
+    let stride = width.div_ceil(8);
+    let bit = |mask: &[u8], index: usize| {
+        mask[index / width * stride + index % width / 8] & (0x80 >> (index % width % 8)) != 0
+    };
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    match body[0] {
+        CURSOR_TYPE_ALPHA => {
+            for pixel in data.get(..pixels * 4)?.as_chunks::<4>().0 {
+                rgba.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
+        }
+        // Colours, then a mask of the transparent pixels.
+        CURSOR_TYPE_COLOR32 => {
+            let (colours, mask) = data
+                .get(..pixels * 4 + stride * height)?
+                .split_at(pixels * 4);
+            for (index, pixel) in colours.as_chunks::<4>().0.iter().enumerate() {
+                if bit(mask, index) {
+                    rgba.extend([0; 4]);
+                } else {
+                    rgba.extend([pixel[2], pixel[1], pixel[0], 255]);
+                }
+            }
+        }
+        // Two masks: what stays of the screen, and what is inverted after that.
+        CURSOR_TYPE_MONO => {
+            let (and, xor) = data.get(..stride * height * 2)?.split_at(stride * height);
+            for index in 0..pixels {
+                rgba.extend(match (bit(and, index), bit(xor, index)) {
+                    (true, false) => [0; 4],
+                    (false, true) => [255; 4],
+                    // Inverting the screen is not possible here. Black is seen.
+                    _ => [0, 0, 0, 255],
+                });
+            }
+        }
+        _ => return None,
+    }
+    Some(CursorShape {
+        width: width as u32,
+        height: height as u32,
+        hot_x: hot_x as u32,
+        hot_y: hot_y as u32,
+        rgba: rgba.into(),
+    })
 }
 
 struct SpiceChannel {
@@ -163,6 +319,8 @@ impl SpiceClient {
             main,
             display: None,
             inputs: None,
+            cursor: None,
+            pointer: PointerState::default(),
             frame: ConsoleFrame::new(1024, 768),
             cache: HashMap::new(),
             mouse_mode: init.current_mouse_mode,
@@ -225,6 +383,13 @@ impl SpiceClient {
             SpiceChannel::connect(endpoint, session_id, CHANNEL_INPUTS, inputs_id, password)?;
         display.stream.set_nonblocking_poll();
         inputs.stream.set_nonblocking_poll();
+        // Without it the window keeps the pointer of the host.
+        self.cursor = find(CHANNEL_CURSOR).and_then(|id| {
+            let channel =
+                SpiceChannel::connect(endpoint, session_id, CHANNEL_CURSOR, id, password).ok()?;
+            channel.stream.set_nonblocking_poll();
+            Some(channel)
+        });
         self.display = Some(display);
         self.inputs = Some(inputs);
         Ok(())
@@ -253,6 +418,7 @@ impl SpiceClient {
         self.poll_main()?;
         self.poll_display()?;
         self.poll_inputs()?;
+        self.poll_cursor();
         let dirty = self.dirty;
         self.dirty = false;
         Ok(dirty)
@@ -381,8 +547,10 @@ impl SpiceClient {
     }
 
     fn poll_main(&mut self) -> Result<()> {
-        while let Some((msg_type, body)) = self.main.read_message(POLL_WAIT)? {
-            self.handle_main(msg_type, &body)?;
+        while self.main.stream.has_data() {
+            if let Some((msg_type, body)) = self.main.read_message(READ_WAIT)? {
+                self.handle_main(msg_type, &body)?;
+            }
         }
         Ok(())
     }
@@ -438,7 +606,10 @@ impl SpiceClient {
                 let Some(display) = self.display.as_mut() else {
                     return Ok(());
                 };
-                display.read_message(POLL_WAIT)?
+                if !display.stream.has_data() {
+                    break;
+                }
+                display.read_message(READ_WAIT)?
             };
             let Some((msg_type, body)) = message else {
                 break;
@@ -491,7 +662,10 @@ impl SpiceClient {
             return Ok(());
         };
         let mut acknowledged = false;
-        while let Some((msg_type, body)) = inputs.read_message(POLL_WAIT)? {
+        while inputs.stream.has_data() {
+            let Some((msg_type, body)) = inputs.read_message(READ_WAIT)? else {
+                break;
+            };
             match msg_type {
                 MSG_SET_ACK => inputs.handle_set_ack(&body)?,
                 MSG_PING => inputs.pong(&body)?,
@@ -512,6 +686,55 @@ impl SpiceClient {
             self.flush_motion()?;
         }
         Ok(())
+    }
+
+    /// The picture and the input work without this channel.
+    fn poll_cursor(&mut self) {
+        if self.read_cursor().is_err() {
+            self.cursor = None;
+            self.pointer.changes += 1;
+        }
+    }
+
+    fn read_cursor(&mut self) -> Result<()> {
+        let Some(cursor) = self.cursor.as_mut() else {
+            return Ok(());
+        };
+        while cursor.stream.has_data() {
+            let Some((msg_type, body)) = cursor.read_message(READ_WAIT)? else {
+                break;
+            };
+            match msg_type {
+                MSG_SET_ACK => cursor.handle_set_ack(&body)?,
+                MSG_PING => cursor.pong(&body)?,
+                _ => self.pointer.handle(msg_type, &body),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cursor(&self) -> (u64, GuestCursor) {
+        let cursor = if self.cursor.is_none() {
+            GuestCursor::Unknown
+        } else {
+            self.pointer.cursor()
+        };
+        (self.pointer.changes, cursor)
+    }
+
+    /// Where the guest has its pointer. Only useful for relative movement, as
+    /// otherwise the host decides.
+    pub fn cursor_position(&self) -> Option<(i32, i32)> {
+        (!self.absolute_pointer()).then_some(self.pointer.position)
+    }
+
+    pub fn files(&self) -> Vec<BorrowedFd<'_>> {
+        [&self.display, &self.inputs, &self.cursor]
+            .into_iter()
+            .flatten()
+            .chain([&self.main])
+            .map(|channel| channel.stream.as_fd())
+            .collect()
     }
 
     fn resize_frame(&mut self, width: u32, height: u32) -> Result<()> {
@@ -1214,6 +1437,11 @@ fn u32_le(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4]))
 }
 
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    Some(u16::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let end = offset.checked_add(4)?;
     Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
@@ -1487,6 +1715,8 @@ mod tests {
             main,
             display: None,
             inputs: Some(inputs),
+            cursor: None,
+            pointer: PointerState::default(),
             frame: ConsoleFrame::new(64, 64),
             cache: HashMap::new(),
             mouse_mode: 1,
@@ -1603,5 +1833,66 @@ mod tests {
         client.poll().unwrap();
         assert_eq!(receive(&mut inputs), 1);
         assert_eq!(total, (300, -100));
+    }
+
+    #[test]
+    fn the_pointer_follows_the_cursor_channel() {
+        let mut pointer = PointerState::default();
+        let set = |visible: u8, flags: u16, id: u64, kind: u8, data: &[u8]| {
+            let mut body = vec![7, 0, 9, 0, visible];
+            body.extend(flags.to_le_bytes());
+            body.extend(id.to_le_bytes());
+            body.push(kind);
+            // Two pixels with the hot spot on the second one.
+            body.extend([2, 0, 1, 0, 1, 0, 0, 0]);
+            body.extend(data);
+            body
+        };
+        let pixels = |pointer: &PointerState| match pointer.cursor() {
+            GuestCursor::Shape(shape) => {
+                assert_eq!((shape.width, shape.height, shape.hot_x), (2, 1, 1));
+                shape.rgba.to_vec()
+            }
+            other => panic!("{other:?}"),
+        };
+        // A plain VGA guest draws its own, whatever the server says first.
+        pointer.handle(MSG_CURSOR_INIT, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0]);
+        assert_eq!(pointer.cursor(), GuestCursor::InPicture);
+        pointer.handle(MSG_CURSOR_HIDE, &[]);
+        assert_eq!(pointer.cursor(), GuestCursor::InPicture);
+
+        let data = [1, 2, 3, 4, 5, 6, 7, 8];
+        let body = set(1, CURSOR_FLAG_CACHE_ME, 5, CURSOR_TYPE_ALPHA, &data);
+        pointer.handle(MSG_CURSOR_SET, &body);
+        assert_eq!(pixels(&pointer), [3, 2, 1, 4, 7, 6, 5, 8]);
+        assert_eq!(pointer.position, (7, 9));
+        let changes = pointer.changes;
+        pointer.handle(MSG_CURSOR_MOVE, &[0xff, 0xff, 3, 0]);
+        assert_eq!((pointer.position, pointer.changes), ((-1, 3), changes));
+        pointer.handle(MSG_CURSOR_HIDE, &[]);
+        assert_eq!(pointer.cursor(), GuestCursor::Hidden);
+        assert!(pointer.changes > changes);
+
+        // White and transparent, then the first pixel transparent.
+        let mono = set(1, 0, 6, CURSOR_TYPE_MONO, &[0x40, 0x80]);
+        pointer.handle(MSG_CURSOR_SET, &mono);
+        assert_eq!(pixels(&pointer), [255, 255, 255, 255, 0, 0, 0, 0]);
+        let colour = [1, 2, 3, 0, 4, 5, 6, 0, 0x80];
+        pointer.handle(MSG_CURSOR_SET, &set(1, 0, 7, CURSOR_TYPE_COLOR32, &colour));
+        assert_eq!(pixels(&pointer), [0, 0, 0, 0, 6, 5, 4, 255]);
+
+        pointer.handle(MSG_CURSOR_SET, &set(1, CURSOR_FLAG_FROM_CACHE, 5, 0, &[]));
+        assert_eq!(pixels(&pointer), [3, 2, 1, 4, 7, 6, 5, 8]);
+        // Not decoded, too short, or forgotten: never a wrong picture.
+        for body in [
+            set(1, 0, 8, 2, &data),
+            set(1, 0, 8, CURSOR_TYPE_ALPHA, &data[..3]),
+            set(1, CURSOR_FLAG_FROM_CACHE, 99, 0, &[]),
+        ] {
+            pointer.handle(MSG_CURSOR_SET, &body);
+            assert_eq!(pointer.cursor(), GuestCursor::Unknown);
+        }
+        pointer.handle(MSG_CURSOR_RESET, &[]);
+        assert_eq!(pointer.cursor(), GuestCursor::InPicture);
     }
 }

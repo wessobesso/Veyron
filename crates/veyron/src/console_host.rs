@@ -39,6 +39,34 @@ pub enum HostEvent {
         repeated: bool,
     },
     Focus(bool),
+    /// The pointer left the window, perhaps to its title bar.
+    Left {
+        through_top: bool,
+    },
+    /// The window was moved or resized while the pointer was outside.
+    Arranged,
+}
+
+/// Whether a pointer that moved from `before` to `last`, both inside, and then
+/// left a window of this size did so through the top edge. A fast pointer is
+/// last seen far from the edge, so its direction counts.
+fn left_through_top(before: (f64, f64), last: (f64, f64), size: (f64, f64)) -> bool {
+    let (dx, dy) = (last.0 - before.0, last.1 - before.1);
+    // Steps of this size until an edge is reached.
+    let steps = |position: f64, delta: f64, size: f64| {
+        if delta < 0.0 {
+            position / -delta
+        } else if delta > 0.0 {
+            (size - position) / delta
+        } else {
+            f64::INFINITY
+        }
+    };
+    if (dx, dy) == (0.0, 0.0) {
+        let (x, y) = last;
+        return y <= x.min(size.0 - x).min(size.1 - y);
+    }
+    dy < 0.0 && steps(last.1, dy, size.1) <= steps(last.0, dx, size.0)
 }
 
 /// Holds the shortcuts of the desktop until it is dropped.
@@ -53,6 +81,8 @@ pub trait Host: Send + Sync {
     /// Hide the pointer and keep it in place. Returns whether that worked.
     fn lock_pointer(&self, window: &ConsoleWindow) -> bool;
     fn unlock_pointer(&self, window: &ConsoleWindow);
+    /// The toolkit only does this when the pointer moves the next time.
+    fn show_pointer(&self, window: &ConsoleWindow, visible: bool);
     fn has_focus(&self, window: &ConsoleWindow) -> bool;
 }
 
@@ -97,9 +127,42 @@ pub fn on_motion(receive: impl Fn(f64, f64) + 'static) {
 /// Receive keys before the window toolkit does. `receive` returns whether the
 /// key belongs to the virtual machine.
 pub fn on_input(window: &ConsoleWindow, receive: impl Fn(HostEvent) -> bool + 'static) {
+    // The last two positions of the pointer, and whether it is outside.
+    let mut before = (0.0, 0.0);
+    let mut last = (0.0, 0.0);
+    let mut outside = false;
     window
         .window()
-        .on_winit_window_event(move |_, event| match event {
+        .on_winit_window_event(move |window, event| match event {
+            WindowEvent::CursorEntered { .. } => {
+                outside = false;
+                EventResult::Propagate
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                before = if outside {
+                    (position.x, position.y)
+                } else {
+                    last
+                };
+                last = (position.x, position.y);
+                outside = false;
+                EventResult::Propagate
+            }
+            WindowEvent::CursorLeft { .. } => {
+                outside = true;
+                let size = window.size();
+                let size = (f64::from(size.width), f64::from(size.height));
+                receive(HostEvent::Left {
+                    through_top: left_through_top(before, last, size),
+                });
+                EventResult::Propagate
+            }
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                if outside {
+                    receive(HostEvent::Arranged);
+                }
+                EventResult::Propagate
+            }
             WindowEvent::Focused(focused) => {
                 receive(HostEvent::Focus(*focused));
                 EventResult::Propagate
@@ -173,6 +236,12 @@ impl Host for Desktop {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             window.set_cursor_visible(true);
         });
+    }
+
+    fn show_pointer(&self, window: &ConsoleWindow, visible: bool) {
+        window
+            .window()
+            .with_winit_window(|window| window.set_cursor_visible(visible));
     }
 
     fn has_focus(&self, window: &ConsoleWindow) -> bool {
@@ -329,3 +398,23 @@ impl Dispatch<Inhibitor, ()> for Grab {
 
 delegate_noop!(Grab: Manager);
 delegate_noop!(Grab: ignore wl_seat::WlSeat);
+
+#[cfg(test)]
+mod tests {
+    use super::left_through_top;
+
+    #[test]
+    fn the_way_to_the_title_bar_is_recognised() {
+        let size = (1000.0, 800.0);
+        // Slowly, and so fast that it was last seen in the picture.
+        assert!(left_through_top((500.0, 5.0), (500.0, 1.0), size));
+        assert!(left_through_top((500.0, 500.0), (510.0, 250.0), size));
+        // To the other sides, also from a place near the top.
+        assert!(!left_through_top((20.0, 12.0), (2.0, 10.0), size));
+        assert!(!left_through_top((980.0, 10.0), (999.0, 9.0), size));
+        assert!(!left_through_top((500.0, 780.0), (500.0, 799.0), size));
+        // Without a direction the nearest edge counts.
+        assert!(left_through_top((500.0, 3.0), (500.0, 3.0), size));
+        assert!(!left_through_top((3.0, 300.0), (3.0, 300.0), size));
+    }
+}

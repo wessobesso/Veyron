@@ -120,9 +120,10 @@ impl DisplayScaleMode {
     }
 }
 
-/// Host shortcut that releases captured keyboard and mouse input.
+/// Shortcut that captures keyboard and mouse for the guest, and releases them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleHostKey {
+    RightAltEnter,
     RightControl,
     ControlAlt,
     ControlShiftAlt,
@@ -130,8 +131,18 @@ pub enum ConsoleHostKey {
 }
 
 impl ConsoleHostKey {
+    /// In the order of the preferences window. The first one is the default.
+    const ALL: [Self; 5] = [
+        Self::RightAltEnter,
+        Self::RightControl,
+        Self::ControlAlt,
+        Self::ControlShiftAlt,
+        Self::Pause,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
+            Self::RightAltEnter => "Right Alt+Enter",
             Self::RightControl => "Right Ctrl",
             Self::ControlAlt => "Ctrl+Alt",
             Self::ControlShiftAlt => "Ctrl+Shift+Alt",
@@ -140,40 +151,102 @@ impl ConsoleHostKey {
     }
 
     pub fn from_index(index: i32) -> Self {
-        match index {
-            1 => Self::ControlAlt,
-            2 => Self::ControlShiftAlt,
-            3 => Self::Pause,
-            _ => Self::RightControl,
-        }
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| Self::ALL.get(index).copied())
+            .unwrap_or(Self::RightAltEnter)
     }
 
     pub fn index(self) -> i32 {
-        match self {
-            Self::RightControl => 0,
-            Self::ControlAlt => 1,
-            Self::ControlShiftAlt => 2,
-            Self::Pause => 3,
-        }
+        Self::ALL
+            .iter()
+            .position(|key| *key == self)
+            .unwrap_or_default() as i32
     }
 
+    /// Anything unknown is the default. That includes "right-ctrl", which older
+    /// versions stored as their default before it could be chosen.
     pub fn parse(value: &str) -> Self {
-        match value.trim() {
-            "ctrl-alt" => Self::ControlAlt,
-            "ctrl-shift-alt" => Self::ControlShiftAlt,
-            "pause" => Self::Pause,
-            _ => Self::RightControl,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|key| key.as_str() == value.trim())
+            .unwrap_or(Self::RightAltEnter)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::RightControl => "right-ctrl",
+            Self::RightAltEnter => "right-alt-enter",
+            Self::RightControl => "right-control",
             Self::ControlAlt => "ctrl-alt",
             Self::ControlShiftAlt => "ctrl-shift-alt",
             Self::Pause => "pause",
         }
     }
+
+    /// The scancodes of each part. Any one of a part is enough.
+    fn parts(self) -> &'static [&'static [u32]] {
+        match self {
+            Self::RightAltEnter => &[&[0xe038], &[0x1c, 0xe01c]],
+            Self::RightControl => &[&[0xe01d]],
+            Self::ControlAlt => &[&[0x1d, 0xe01d], &[0x38]],
+            Self::ControlShiftAlt => &[&[0x1d, 0xe01d], &[0x2a, 0x36], &[0x38]],
+            Self::Pause => &[&[0xe046]],
+        }
+    }
+
+    pub fn contains(self, scancode: u32) -> bool {
+        self.parts().iter().any(|part| part.contains(&scancode))
+    }
+
+    /// Whether this key only starts the shortcut. The guest must not see it
+    /// before it is clear that something else was meant.
+    pub fn may_begin_with(self, scancode: u32) -> bool {
+        self.parts().len() > 1 && is_modifier(scancode) && self.contains(scancode)
+    }
+
+    /// Whether pressing this key completes the shortcut. `held` includes it.
+    pub fn completed_by(self, scancode: u32, held: &[u32]) -> bool {
+        let modifiers_only = self.parts().iter().all(|part| is_modifier(part[0]));
+        self.contains(scancode)
+            && (modifiers_only || !is_modifier(scancode) || self.parts().len() == 1)
+            && self
+                .parts()
+                .iter()
+                .all(|part| part.iter().any(|code| held.contains(code)))
+            // Otherwise Ctrl+Alt would be part of Ctrl+Shift+Alt.
+            && (self.parts().len() == 1
+                || held
+                    .iter()
+                    .all(|code| !matches!(code, 0x2a | 0x36) || self.contains(*code)))
+    }
+}
+
+fn is_modifier(scancode: u32) -> bool {
+    matches!(scancode, 0x1d | 0xe01d | 0x38 | 0xe038 | 0x2a | 0x36)
+}
+
+/// How the guest shows its mouse pointer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GuestCursor {
+    /// The guest draws it into the picture.
+    #[default]
+    InPicture,
+    /// The guest shows none at the moment.
+    Hidden,
+    /// It is not in the picture, and the client has to draw it.
+    Shape(CursorShape),
+    /// The guest has one that cannot be shown.
+    Unknown,
+}
+
+/// RGBA pixels, premultiplied with their alpha.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorShape {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub rgba: std::sync::Arc<[u8]>,
 }
 
 /// Console connection lifecycle shown in the desktop.
@@ -307,47 +380,6 @@ pub fn map_pointer_to_guest(
         .clamp(0.0, guest_height.saturating_sub(1) as f32);
     // A guest pixel covers the whole area up to the next one.
     (local_x.floor() as u16, local_y.floor() as u16)
-}
-
-/// True when the configured host key should release captured input.
-pub fn host_key_matches(
-    host_key: ConsoleHostKey,
-    key_name: &str,
-    control: bool,
-    alt: bool,
-    shift: bool,
-) -> bool {
-    let name = key_name.trim();
-    match host_key {
-        ConsoleHostKey::RightControl => {
-            name.eq_ignore_ascii_case("Control")
-                || name.eq_ignore_ascii_case("ControlRight")
-                || name.eq_ignore_ascii_case("RightControl")
-        }
-        ConsoleHostKey::ControlAlt => control && alt && !shift && is_modifier_name(name),
-        ConsoleHostKey::ControlShiftAlt => control && alt && shift && is_modifier_name(name),
-        ConsoleHostKey::Pause => {
-            name.eq_ignore_ascii_case("Pause") || name.eq_ignore_ascii_case("Cancel")
-        }
-    }
-}
-
-fn is_modifier_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Control"
-            | "Alt"
-            | "Shift"
-            | "ControlLeft"
-            | "AltLeft"
-            | "ShiftLeft"
-            | "ControlRight"
-            | "AltRight"
-            | "ShiftRight"
-            | "RightControl"
-    ) || name.eq_ignore_ascii_case("control")
-        || name.eq_ignore_ascii_case("alt")
-        || name.eq_ignore_ascii_case("shift")
 }
 
 /// Map a Slint-style key name or character to an X11/RFB keysym and XT scancode.
@@ -781,21 +813,38 @@ mod tests {
     }
 
     #[test]
-    fn host_key_releases_right_control() {
-        assert!(host_key_matches(
-            ConsoleHostKey::RightControl,
-            "ControlRight",
-            true,
-            false,
-            false
-        ));
-        assert!(!host_key_matches(
-            ConsoleHostKey::Pause,
-            "ControlRight",
-            true,
-            false,
-            false
-        ));
+    fn shortcuts_are_recognised_by_their_keys() {
+        use ConsoleHostKey::*;
+        // Right Alt first, then either Enter key.
+        assert!(RightAltEnter.completed_by(0x1c, &[0xe038, 0x1c]));
+        assert!(RightAltEnter.completed_by(0xe01c, &[0xe038, 0xe01c]));
+        assert!(!RightAltEnter.completed_by(0xe038, &[0x1c, 0xe038]));
+        // Enter alone, and with the left Alt key.
+        assert!(!RightAltEnter.completed_by(0x1c, &[0x1c]));
+        assert!(!RightAltEnter.completed_by(0x1c, &[0x38, 0x1c]));
+        assert!(RightAltEnter.may_begin_with(0xe038));
+        assert!(!RightAltEnter.may_begin_with(0x1c));
+        assert!(!RightAltEnter.may_begin_with(0x38));
+
+        assert!(RightControl.completed_by(0xe01d, &[0xe01d]));
+        assert!(!RightControl.may_begin_with(0xe01d));
+        assert!(ControlAlt.completed_by(0x38, &[0x1d, 0x38]));
+        assert!(ControlAlt.completed_by(0x1d, &[0x38, 0x1d]));
+        assert!(!ControlAlt.completed_by(0x38, &[0x1d, 0x2a, 0x38]));
+        assert!(ControlShiftAlt.completed_by(0x2a, &[0x1d, 0x38, 0x2a]));
+        assert!(Pause.completed_by(0xe046, &[0xe046]));
+    }
+
+    #[test]
+    fn shortcuts_survive_being_stored() {
+        for key in ConsoleHostKey::ALL {
+            assert_eq!(ConsoleHostKey::parse(key.as_str()), key);
+            assert_eq!(ConsoleHostKey::from_index(key.index()), key);
+        }
+        // The old default, which nobody chose.
+        let old = ConsoleHostKey::parse("right-ctrl");
+        assert_eq!(old, ConsoleHostKey::RightAltEnter);
+        assert_eq!(old.index(), 0);
     }
 
     #[test]

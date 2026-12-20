@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::vm::ConsoleHostKey;
 
 /// Appearance and connection preferences stored by the desktop manager.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,7 +28,7 @@ pub struct AppPreferences {
 }
 
 fn default_console_host_key() -> String {
-    "right-ctrl".into()
+    "right-alt-enter".into()
 }
 
 fn default_console_scale() -> String {
@@ -45,7 +46,7 @@ impl Default for AppPreferences {
             connection: "session".into(),
             compact_ui: false,
             large_text: false,
-            console_host_key: "right-ctrl".into(),
+            console_host_key: "right-alt-enter".into(),
             console_scale: "fit".into(),
             open_console: true,
             dynamicgpu_path: String::new(),
@@ -61,12 +62,9 @@ impl AppPreferences {
         if !matches!(self.connection.as_str(), "session" | "system") {
             self.connection = "session".into();
         }
-        if !matches!(
-            self.console_host_key.as_str(),
-            "right-ctrl" | "ctrl-alt" | "ctrl-shift-alt" | "pause"
-        ) {
-            self.console_host_key = "right-ctrl".into();
-        }
+        self.console_host_key = ConsoleHostKey::parse(&self.console_host_key)
+            .as_str()
+            .into();
         if !matches!(self.console_scale.as_str(), "fit" | "native") {
             self.console_scale = "fit".into();
         }
@@ -157,7 +155,7 @@ pub(crate) mod tests {
                 connection: "system".into(),
                 compact_ui: true,
                 large_text: true,
-                console_host_key: "right-ctrl".into(),
+                console_host_key: "right-alt-enter".into(),
                 console_scale: "fit".into(),
                 open_console: false,
                 dynamicgpu_path: "/opt/DynamicGPU".into(),
@@ -170,10 +168,15 @@ pub(crate) mod tests {
     #[test]
     fn preferences_of_older_versions_are_kept() {
         let prefs: AppPreferences = serde_json::from_str(
-            r#"{"theme":"dark","connection":"system","compact_ui":true,"large_text":false}"#,
+            r#"{"theme":"dark","connection":"system","compact_ui":true,"large_text":false,"console_host_key":"right-ctrl"}"#,
         )
         .unwrap();
         assert_eq!(prefs.theme, "dark");
+        // That was only the default, which has changed since.
+        assert_eq!(
+            prefs.clone().normalized().console_host_key,
+            "right-alt-enter"
+        );
         assert_eq!(prefs.dynamicgpu_path, "");
         assert!(prefs.open_console);
     }

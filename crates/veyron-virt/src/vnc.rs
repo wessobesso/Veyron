@@ -3,11 +3,12 @@
 //! The client requests Raw and CopyRect encodings so QEMU can always answer,
 //! and it keeps clipboard and desktop-size messages on the same connection.
 
+use std::os::fd::{AsFd, BorrowedFd};
 use std::time::Duration;
 
 use veyron_core::error::{Error, Result};
 use veyron_core::vm::console::ConsoleEndpoint;
-use veyron_core::vm::display::{ConsoleFrame, ConsoleInput};
+use veyron_core::vm::display::{ConsoleFrame, ConsoleInput, CursorShape, GuestCursor};
 
 use crate::console_io::{read_exact_deadline, set_timeouts, write_all, ConsoleStream};
 
@@ -18,6 +19,8 @@ const ENC_RAW: i32 = 0;
 const ENC_COPY_RECT: i32 = 1;
 const ENC_DESKTOP_SIZE: i32 = -223;
 const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
+/// The shape of a pointer that is not part of the picture.
+const ENC_CURSOR: i32 = -239;
 /// QEMU: the guest changed between absolute and relative pointing.
 const ENC_POINTER_TYPE: i32 = -257;
 /// QEMU: keys may be sent with their scancodes.
@@ -51,6 +54,8 @@ pub struct VncClient {
     dirty: bool,
     absolute: bool,
     extended_keys: bool,
+    cursor: GuestCursor,
+    cursor_changes: u64,
 }
 
 impl VncClient {
@@ -89,11 +94,21 @@ impl VncClient {
             // Servers that never say anything else only know positions.
             absolute: true,
             extended_keys: false,
+            cursor: GuestCursor::InPicture,
+            cursor_changes: 0,
         })
     }
 
     pub fn frame(&self) -> &ConsoleFrame {
         &self.frame
+    }
+
+    pub fn cursor(&self) -> (u64, GuestCursor) {
+        (self.cursor_changes, self.cursor.clone())
+    }
+
+    pub fn file(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
     }
 
     pub fn absolute_pointer(&self) -> bool {
@@ -111,19 +126,21 @@ impl VncClient {
             ));
         }
         let mut progressed = false;
-        loop {
+        while self.stream.has_data() {
             let mut kind = [0u8; 1];
-            match read_exact_deadline(&mut self.stream, &mut kind, Duration::from_millis(5)) {
-                Ok(()) => {}
-                Err(Error::Interrupted(_)) => break,
-                Err(error) => {
-                    self.closed = true;
-                    return Err(error);
-                }
+            if let Err(error) =
+                read_exact_deadline(&mut self.stream, &mut kind, Duration::from_secs(5))
+            {
+                self.closed = true;
+                return Err(error);
             }
             progressed = true;
             match kind[0] {
-                MSG_FRAMEBUFFER_UPDATE => self.read_framebuffer_update()?,
+                MSG_FRAMEBUFFER_UPDATE => {
+                    self.read_framebuffer_update()?;
+                    // Show it and send waiting input before reading on.
+                    break;
+                }
                 MSG_SET_COLOUR_MAP => self.skip_colour_map()?,
                 MSG_BELL => {}
                 MSG_SERVER_CUT_TEXT => self.read_server_cut_text()?,
@@ -255,6 +272,7 @@ impl VncClient {
                         request_update(&mut self.stream, false, 0, 0, width, height)?;
                     }
                 }
+                ENC_CURSOR => self.read_cursor(x, y, width, height)?,
                 ENC_POINTER_TYPE => self.absolute = x != 0,
                 ENC_EXTENDED_KEY => self.extended_keys = true,
                 other => {
@@ -295,6 +313,37 @@ impl VncClient {
         let src_y = u16::from_be_bytes([src[2], src[3]]);
         copy_rect(&mut self.frame, src_x, src_y, x, y, width, height);
         self.dirty = true;
+        Ok(())
+    }
+
+    /// Pixels in the format of the picture, then one bit for each that is set.
+    fn read_cursor(&mut self, hot_x: u16, hot_y: u16, width: u16, height: u16) -> Result<()> {
+        let (columns, rows) = (usize::from(width), usize::from(height));
+        let stride = columns.div_ceil(8);
+        let mut data = vec![0u8; columns * rows * self.bytes_per_pixel + stride * rows];
+        read_exact_deadline(&mut self.stream, &mut data, Duration::from_secs(5))?;
+        let (pixels, mask) = data.split_at(columns * rows * self.bytes_per_pixel);
+        self.cursor_changes += 1;
+        self.cursor = if pixels.is_empty() {
+            GuestCursor::Hidden
+        } else {
+            let mut rgba = Vec::with_capacity(columns * rows * 4);
+            for (index, pixel) in pixels.chunks_exact(self.bytes_per_pixel).enumerate() {
+                let (x, y) = (index % columns, index / columns);
+                if mask[y * stride + x / 8] & (0x80 >> (x % 8)) != 0 {
+                    rgba.extend([pixel[2], pixel[1], pixel[0], 255]);
+                } else {
+                    rgba.extend([0; 4]);
+                }
+            }
+            GuestCursor::Shape(CursorShape {
+                width: width.into(),
+                height: height.into(),
+                hot_x: hot_x.into(),
+                hot_y: hot_y.into(),
+                rgba: rgba.into(),
+            })
+        };
         Ok(())
     }
 
@@ -440,6 +489,7 @@ fn write_encodings(stream: &mut ConsoleStream) -> Result<()> {
         ENC_COPY_RECT,
         ENC_DESKTOP_SIZE,
         ENC_EXTENDED_DESKTOP_SIZE,
+        ENC_CURSOR,
         ENC_POINTER_TYPE,
         ENC_EXTENDED_KEY,
     ];
@@ -828,8 +878,8 @@ mod tests {
             init[1] = 2;
             init[3] = 1;
             stream.write_all(&init).unwrap();
-            // SetPixelFormat and SetEncodings with six entries.
-            stream.read_exact(&mut [0; 48]).unwrap();
+            // SetPixelFormat and SetEncodings with seven entries.
+            stream.read_exact(&mut [0; 52]).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_millis(300)))
                 .unwrap();
@@ -872,20 +922,7 @@ mod tests {
         let (mut far, _) = listener.accept().unwrap();
         let stream = ConsoleStream::Tcp(near);
         stream.set_nonblocking_poll();
-        let mut client = VncClient {
-            stream,
-            frame: ConsoleFrame::new(4, 4),
-            bytes_per_pixel: 4,
-            red_shift: 16,
-            green_shift: 8,
-            blue_shift: 0,
-            big_endian: false,
-            clipboard: None,
-            closed: false,
-            dirty: false,
-            absolute: true,
-            extended_keys: false,
-        };
+        let mut client = client(stream);
         let pseudo = |x: u16, encoding: i32| {
             let mut bytes = vec![MSG_FRAMEBUFFER_UPDATE, 0, 0, 1];
             bytes.extend(x.to_be_bytes());
@@ -926,10 +963,12 @@ mod tests {
             stream.set_nonblocking_poll();
             stream
         };
-        client.poll().unwrap();
+        while client.absolute_pointer() || !client.extended_keys {
+            client.poll().unwrap();
+        }
         assert!(!client.absolute_pointer());
-        let mut request = [0u8; 10];
-        far.read_exact(&mut request).unwrap();
+        // One request for the next picture after each of the two updates.
+        far.read_exact(&mut [0u8; 20]).unwrap();
         let mut sent = |client: &mut VncClient, input: ConsoleInput, len: usize| {
             client.send_input(&input).unwrap();
             let mut bytes = vec![0; len];
@@ -944,5 +983,57 @@ mod tests {
             sent(&mut client, motion(), 6),
             [CLIENT_POINTER, 1, 0x7f, 0xfd, 0x80, 0x02]
         );
+    }
+
+    fn client(stream: ConsoleStream) -> VncClient {
+        VncClient {
+            stream,
+            frame: ConsoleFrame::new(4, 4),
+            bytes_per_pixel: 4,
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+            big_endian: false,
+            clipboard: None,
+            closed: false,
+            dirty: false,
+            absolute: true,
+            extended_keys: false,
+            cursor: GuestCursor::InPicture,
+            cursor_changes: 0,
+        }
+    }
+
+    #[test]
+    fn the_shape_of_a_separate_pointer_is_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        let mut client = client(ConsoleStream::Tcp(near));
+        assert_eq!(client.cursor(), (0, GuestCursor::InPicture));
+        let mut shape = vec![MSG_FRAMEBUFFER_UPDATE, 0, 0, 1];
+        shape.extend([0, 1, 0, 0, 0, 2, 0, 1]);
+        shape.extend(ENC_CURSOR.to_be_bytes());
+        // Blue and red. Only the second pixel is visible.
+        shape.extend([255, 0, 0, 0, 0, 0, 255, 0, 0x40]);
+        far.write_all(&shape).unwrap();
+        while client.cursor().0 == 0 {
+            client.poll().unwrap();
+        }
+        let GuestCursor::Shape(shape) = client.cursor().1 else {
+            panic!("no shape");
+        };
+        assert_eq!((shape.width, shape.height), (2, 1));
+        assert_eq!((shape.hot_x, shape.hot_y), (1, 0));
+        assert_eq!(shape.rgba[..], [0, 0, 0, 0, 255, 0, 0, 255]);
+
+        let mut hidden = vec![MSG_FRAMEBUFFER_UPDATE, 0, 0, 1];
+        hidden.extend([0; 8]);
+        hidden.extend(ENC_CURSOR.to_be_bytes());
+        far.write_all(&hidden).unwrap();
+        while client.cursor().0 == 1 {
+            client.poll().unwrap();
+        }
+        assert_eq!(client.cursor().1, GuestCursor::Hidden);
     }
 }

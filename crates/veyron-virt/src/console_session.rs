@@ -1,9 +1,13 @@
 //! Embedded graphical console session over a discovered SPICE or VNC endpoint.
 
+use std::os::fd::BorrowedFd;
+use std::time::Duration;
+
 use veyron_core::error::{Error, Result};
 use veyron_core::vm::console::{ConsoleEndpoint, ConsoleProtocol};
-use veyron_core::vm::display::{ConsoleFrame, ConsoleInput};
+use veyron_core::vm::display::{ConsoleFrame, ConsoleInput, GuestCursor};
 
+use crate::console_io::wait_readable;
 use crate::spice::SpiceClient;
 use crate::vnc::VncClient;
 
@@ -56,6 +60,32 @@ impl ConsoleSession {
             Self::Spice(client) => client.absolute_pointer(),
             Self::Vnc(client) => client.absolute_pointer(),
         }
+    }
+
+    /// How the guest shows its pointer, and a number that changes with it.
+    pub fn cursor(&self) -> (u64, GuestCursor) {
+        match self {
+            Self::Spice(client) => client.cursor(),
+            Self::Vnc(client) => client.cursor(),
+        }
+    }
+
+    /// Where the guest has its pointer, if the server says so.
+    pub fn cursor_position(&self) -> Option<(i32, i32)> {
+        match self {
+            Self::Spice(client) => client.cursor_position(),
+            Self::Vnc(_) => None,
+        }
+    }
+
+    /// Sleep until the server has sent something or `wake` can be read.
+    pub fn wait(&self, wake: BorrowedFd<'_>, timeout: Duration) {
+        let mut files = vec![wake];
+        match self {
+            Self::Spice(client) => files.extend(client.files()),
+            Self::Vnc(client) => files.push(client.file()),
+        }
+        wait_readable(&files, timeout);
     }
 
     pub fn take_clipboard(&mut self) -> Option<String> {

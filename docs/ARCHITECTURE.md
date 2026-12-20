@@ -241,7 +241,11 @@ The embedded SPICE and VNC client is a `veyron-virt` library component. `console
 
 Input of the console:
 
-- **Pointer** — Absolute positions are used whenever the server offers them. SPICE only announces this when the guest starts its tablet driver, so the client asks again at that time. Otherwise the pointer is locked and raw movement is sent, never a difference between positions.
+- **Pointer** — Absolute positions are used whenever the server offers them. SPICE only announces this when the guest starts its tablet driver, so the client asks again at that time. Otherwise the pointer is locked and raw movement is sent, never a difference between positions. The guest gets input from the mouse only while it is captured.
+- **Shape of the pointer** — Most emulated graphics cards leave the pointer in the picture. Others, such as virtio and QXL, send it separately, over the cursor channel of SPICE or as the cursor encoding of VNC. The window then draws it where the mouse is. Without absolute positions it is drawn where SPICE reports it; VNC does not report a position, so such a guest has no visible pointer.
+- **Capture shortcut** — The modifiers that begin the shortcut are withheld until another key, a click, or their release shows that something else was meant. Combinations with AltGr therefore still work.
+- **Title bar** — KWin draws it and does not tell the window about clicks on it. Veyron releases the capture when the pointer leaves through the top edge, and when the window is resized or moved while the pointer is outside.
+- **Delay** — The worker sleeps until the server or the window has something for it, so input is sent at once. One update of the picture is shown before the next one is read.
 - **Keys** — `console_host.rs` reads physical keys from winit and sends scancodes, so the guest applies its own layout. VNC uses the key extension of QEMU if the server has it.
 - **Desktop shortcuts** — While the keyboard is captured, Veyron asks the compositor for them with the Wayland protocol keyboard-shortcuts-inhibit. Only the compositor can decide this. Without its agreement the Super key is not sent to the guest. X11 sessions have no such grab in Veyron.
 

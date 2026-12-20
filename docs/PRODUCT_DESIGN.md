@@ -156,9 +156,9 @@ Console windows stay separate from the manager window so the manager remains res
 
 - The console opens after a successful start, unless that is turned off in Preferences, Display. **Open Console** is in the toolbar, the Machine menu, the details, and the menu of the list, and works either way.
 - The window waits up to 30 seconds for the console, shows its state, and can disconnect and connect again. A failure there is never reported as a failed start.
-- A click or Right Ctrl captures the keyboard, and Right Ctrl releases it. Another window, a lost connection, or closing releases it too, and then no key or button stays pressed in the guest. A console that opened by itself never captures without being asked.
-- A line above the screen always says who has the keyboard. It names the desktop shortcuts if the desktop keeps them.
-- The pointer of the host stays visible and the guest follows it. A guest without an absolute pointing device gets the movement of a locked, hidden pointer instead.
+- A click on the screen or Right Alt+Enter captures keyboard and mouse, and Right Alt+Enter releases them. The guest never sees this shortcut. A click on anything but the screen, another window, a lost connection, or closing releases them too, and then no key or button stays pressed in the guest. Only leaving the window with the mouse changes nothing, except through the top edge, where the title bar is. A console that opened by itself never captures without being asked.
+- A line above the screen always says who has keyboard and mouse. It names the desktop shortcuts if the desktop keeps them.
+- There is one pointer. While the mouse is captured, that of the host is hidden over the screen of the guest, and returns at once on release or outside of the screen. It stays visible if the guest has a pointer that Veyron cannot show. A guest without an absolute pointing device gets the movement of a locked, hidden pointer instead.
 - Closing the window ends only the connection.
 
 ## GPU and DynamicGPU in the UI

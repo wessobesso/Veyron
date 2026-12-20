@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -65,8 +66,7 @@ impl ConsoleStream {
     }
 
     pub fn set_nonblocking_poll(&self) {
-        // Every read without data delays input by this time.
-        let timeout = Some(Duration::from_millis(2));
+        let timeout = Some(Duration::from_millis(20));
         match self {
             Self::Tcp(stream) => {
                 stream.set_read_timeout(timeout).ok();
@@ -76,6 +76,35 @@ impl ConsoleStream {
             }
         }
     }
+
+    /// Whether reading returns at once, with data or the end of the connection.
+    pub fn has_data(&self) -> bool {
+        wait_readable(&[self.as_fd()], Duration::ZERO)
+    }
+}
+
+impl AsFd for ConsoleStream {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(stream) => stream.as_fd(),
+            Self::Unix(stream) => stream.as_fd(),
+        }
+    }
+}
+
+/// Sleep until one of the files can be read. Returns whether one can.
+pub fn wait_readable(files: &[BorrowedFd<'_>], timeout: Duration) -> bool {
+    let mut polled: Vec<_> = files
+        .iter()
+        .map(|file| libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let timeout = timeout.as_millis().min(1000) as libc::c_int;
+    // SAFETY: the array is valid for its length, and the files stay open.
+    unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, timeout) > 0 }
 }
 
 impl Read for ConsoleStream {

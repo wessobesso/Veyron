@@ -9,6 +9,15 @@ export struct ConsoleView {
     height: length,
 }
 
+component OutsideArea inherits TouchArea {
+    callback clicked-outside();
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down) {
+            root.clicked-outside();
+        }
+    }
+}
+
 // The screen of one virtual machine. Closing it never stops the machine.
 export component ConsoleWindow inherits Window {
     title: root.machine-name + " — Veyron Console";
@@ -29,12 +38,28 @@ export component ConsoleWindow inherits Window {
     in property <bool> password-needed: false;
     in-out property <string> password: "";
     in property <image> frame;
-    // The keyboard belongs to the machine.
+    // Keyboard and mouse belong to the machine.
     in property <bool> captured: false;
     // Says who has the keyboard and the mouse, and how to change that.
     in property <string> capture-text: "";
     // The mouse belongs to the machine, and the pointer is hidden.
     in property <bool> pointer-locked: false;
+    // The machine shows a pointer, so the one of this computer is not needed.
+    in property <bool> replaces-pointer: false;
+    // The pointer of the machine, if it is not part of the picture.
+    in property <image> cursor-image;
+    in property <int> cursor-hot-x;
+    in property <int> cursor-hot-y;
+    // It is where the mouse is, or at the place that the machine reports.
+    in property <bool> cursor-follows: true;
+    in property <bool> cursor-placed: false;
+    in property <int> cursor-x;
+    in property <int> cursor-y;
+    // The mouse is over the picture, not only over the black bars.
+    out property <bool> pointer-over: touch.has-hover
+        && touch.mouse-x >= touch.area.x && touch.mouse-x < touch.area.x + touch.area.width
+        && touch.mouse-y >= touch.area.y && touch.mouse-y < touch.area.y + touch.area.height;
+    out property <bool> pointer-hidden: root.replaces-pointer && (root.pointer-locked || root.pointer-over);
 
     pure callback view(length, length, int, int) -> ConsoleView;
     callback key-event(string, bool) -> bool;
@@ -42,6 +67,8 @@ export component ConsoleWindow inherits Window {
     callback pointer-event(length, length, length, length, int, int);
     callback wheel(length);
     callback focus-lost();
+    // A click in this window, but not on the screen of the machine.
+    callback outside-clicked();
     callback send-ctrl-alt-del();
     callback disconnect-requested();
     callback reconnect-requested(string);
@@ -67,6 +94,8 @@ export component ConsoleWindow inherits Window {
         Rectangle {
             height: 44px;
             background: Palette.alternate-background;
+
+            OutsideArea { clicked-outside => { root.outside-clicked(); } }
 
             HorizontalLayout {
                 padding: 6px;
@@ -94,6 +123,8 @@ export component ConsoleWindow inherits Window {
                     text: "Ctrl+Alt+Del";
                     enabled: root.connected;
                     clicked => {
+                        // Buttons keep their clicks from the area behind them.
+                        root.outside-clicked();
                         root.send-ctrl-alt-del();
                         screen.focus();
                     }
@@ -101,6 +132,7 @@ export component ConsoleWindow inherits Window {
                 Button {
                     text: root.connected || root.waiting ? "Disconnect" : "Reconnect";
                     clicked => {
+                        root.outside-clicked();
                         if (root.connected || root.waiting) {
                             root.disconnect-requested();
                         } else {
@@ -115,6 +147,8 @@ export component ConsoleWindow inherits Window {
         Rectangle {
             height: 26px;
             background: root.captured ? Palette.accent-background : Palette.control-background;
+
+            OutsideArea { clicked-outside => { root.outside-clicked(); } }
 
             Text {
                 x: 12px;
@@ -152,7 +186,7 @@ export component ConsoleWindow inherits Window {
                     property <ConsoleView> area: root.view(self.width, self.height, root.frame.width, root.frame.height);
                     property <int> mask;
                     enabled: root.connected;
-                    mouse-cursor: root.pointer-locked ? MouseCursor.none : MouseCursor.default;
+                    mouse-cursor: root.pointer-hidden ? MouseCursor.none : MouseCursor.default;
                     pointer-event(event) => {
                         if (event.kind == PointerEventKind.down) {
                             screen.focus();
@@ -180,6 +214,21 @@ export component ConsoleWindow inherits Window {
                         opacity: root.connected ? 1 : 0.3;
                         accessible-role: image;
                         accessible-label: "Screen of " + root.machine-name;
+                    }
+
+                    if root.cursor-image.width > 0 && root.frame.width > 0
+                        && (root.cursor-follows ? root.pointer-hidden : root.cursor-placed): Image {
+                        property <float> zoom: touch.area.width / 1px / root.frame.width;
+                        x: (root.cursor-follows ? touch.mouse-x : touch.area.x + root.cursor-x * self.zoom * 1px)
+                            - root.cursor-hot-x * self.zoom * 1px;
+                        y: (root.cursor-follows ? touch.mouse-y : touch.area.y + root.cursor-y * self.zoom * 1px)
+                            - root.cursor-hot-y * self.zoom * 1px;
+                        width: root.cursor-image.width * self.zoom * 1px;
+                        height: root.cursor-image.height * self.zoom * 1px;
+                        source: root.cursor-image;
+                        image-fit: fill;
+                        accessible-role: image;
+                        accessible-label: "Pointer of " + root.machine-name;
                     }
                 }
             }
