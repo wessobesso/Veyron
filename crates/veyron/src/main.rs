@@ -3,6 +3,7 @@ mod clone_form;
 mod compose;
 mod diagnostics;
 mod file_dialog;
+mod gpu_ui;
 mod network;
 mod portability_ui;
 mod session;

@@ -1,6 +1,3 @@
-use veyron_core::gpu::assignment::GpuAssignment;
-use veyron_core::gpu::device::GpuRole;
-use veyron_core::ids::PciAddress;
 use veyron_core::vm::config::{
     Chipset, DiskFormat, DisplayChannel, FirmwareKind, NetworkAttachment, NetworkConfig,
     NetworkModel, VmConfig,
@@ -24,8 +21,8 @@ pub struct CreateDraft {
     pub bridge: String,
     pub display_index: i32,
     pub audio: bool,
-    pub gpu_index: i32,
-    pub pci_devices: String,
+    /// Open the GPU window for the new machine.
+    pub assign_gpu: bool,
     pub confirmed: bool,
 }
 
@@ -47,8 +44,7 @@ impl Default for CreateDraft {
             bridge: "br0".into(),
             display_index: 0,
             audio: true,
-            gpu_index: 0,
-            pci_devices: String::new(),
+            assign_gpu: false,
             confirmed: false,
         }
     }
@@ -104,8 +100,6 @@ impl CreateDraft {
         };
         config.audio = self.audio;
         config.networks = vec![network_from_draft(self)];
-        config.gpu = gpu_from_draft(self)?;
-        config.host_pci_devices = config.gpu.host_devices.clone();
 
         Ok(VmCreateRequest {
             config,
@@ -123,10 +117,10 @@ impl CreateDraft {
     }
 
     pub fn review_lines(&self) -> Vec<(String, String)> {
-        let gpu = match self.gpu_index {
-            1 => "Permanent physical GPU passthrough",
-            2 => "Dynamic GPU passthrough through DynamicGPU",
-            _ => "Emulated graphics",
+        let gpu = if self.assign_gpu {
+            "Emulated graphics. The GPU window opens after creation."
+        } else {
+            "Emulated graphics"
         };
         vec![
             ("Name".into(), self.name.clone()),
@@ -196,14 +190,6 @@ impl CreateDraft {
                 },
             ),
             ("GPU assignment".into(), gpu.into()),
-            (
-                "PCI devices".into(),
-                if self.pci_devices.trim().is_empty() {
-                    "None".into()
-                } else {
-                    self.pci_devices.clone()
-                },
-            ),
             ("Initial power state".into(), "Powered off".into()),
         ]
     }
@@ -225,30 +211,6 @@ fn network_from_draft(draft: &CreateDraft) -> NetworkConfig {
         },
         mac_address: None,
     }
-}
-
-fn gpu_from_draft(draft: &CreateDraft) -> Result<GpuAssignment, String> {
-    let role = match draft.gpu_index {
-        1 => GpuRole::PermanentPassthrough,
-        2 => GpuRole::DynamicHandoff,
-        _ => GpuRole::Emulated,
-    };
-    let mut assignment = GpuAssignment {
-        role,
-        ..GpuAssignment::default()
-    };
-    if role != GpuRole::Emulated {
-        for part in draft.pci_devices.split(|ch| ch == ',' || ch == ' ') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            assignment
-                .host_devices
-                .push(PciAddress::parse(part).map_err(|error| error.to_string())?);
-        }
-    }
-    Ok(assignment)
 }
 
 pub fn step_title(step: i32) -> &'static str {
@@ -281,7 +243,7 @@ mod tests {
         assert_eq!(request.config.chipset, Chipset::Q35);
         assert_eq!(request.config.firmware, FirmwareKind::Uefi);
         assert_eq!(request.disk.format, DiskFormat::Qcow2);
-        assert_eq!(request.config.gpu.role, GpuRole::Emulated);
+        assert_eq!(request.config.gpu.role, veyron_core::gpu::GpuRole::Emulated);
     }
 
     #[test]

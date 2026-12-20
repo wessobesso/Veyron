@@ -36,8 +36,7 @@ export component CreateWindow inherits Window {
     in-out property <string> bridge-name: "br0";
     in-out property <int> display-index: 0;
     in-out property <bool> audio-enabled: true;
-    in-out property <int> gpu-index: 0;
-    in-out property <string> pci-devices: "";
+    in-out property <bool> assign-gpu: false;
     in-out property <bool> confirmed: false;
     in property <string> step-title: "Name and operating system";
     in property <string> status-text: "";
@@ -259,24 +258,16 @@ export component CreateWindow inherits Window {
                             if root.step == 7: VerticalLayout {
                                 spacing: 10px;
                                 Text { text: "GPU assignment"; color: Palette.foreground; }
-                                ComboBox {
-                                    model: [
-                                        "Emulated graphics",
-                                        "Permanent physical GPU passthrough",
-                                        "Dynamic GPU passthrough through DynamicGPU",
-                                    ];
-                                    current-index <=> root.gpu-index;
-                                    selected(value) => { root.draft-changed(); }
+                                MutedText {
+                                    text: "New machines use emulated graphics. A host GPU can be added once the machine exists, because the assignment depends on checks of the GPU, the machine, and other machines.";
                                 }
-                                Text { text: "Host PCI addresses"; color: Palette.foreground; }
-                                LineEdit {
-                                    text <=> root.pci-devices;
-                                    placeholder-text: "0000:02:00.0, 0000:02:00.1";
-                                    enabled: root.gpu-index != 0;
-                                    edited(text) => { root.draft-changed(); }
+                                CheckBox {
+                                    text: "Open the GPU window after creating the machine";
+                                    checked <=> root.assign-gpu;
+                                    toggled => { root.draft-changed(); }
                                 }
                                 MutedText {
-                                    text: "The selected GPU mode is stored on the virtual machine. Device binding and DynamicGPU communication stay deferred.";
+                                    text: "Nothing is assigned until you review and confirm it there.";
                                 }
                             }
 

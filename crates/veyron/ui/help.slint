@@ -58,6 +58,11 @@ export component HelpWindow inherits Window {
                 }
                 VerticalLayout {
                     spacing: 2px;
+                    Text { text: "GPUs"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "GPUs lists the graphics processors of this computer and why each can or cannot be assigned. An assignment is permanent and belongs to one powered-off machine. Saving it changes only the definition of that machine. The host driver must be replaced by vfio-pci before the machine can start, which an administrator has to set up. A saved assignment is no proof that the GPU works in the guest."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
                     Text { text: "Clone"; color: Palette.foreground; font-weight: 600; }
                     MutedText { text: "Cloning needs a powered-off machine. A full clone has independent disks. A linked clone is small but needs the original disk to stay unchanged. Cancel removes everything the clone had created."; }
                 }

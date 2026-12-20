@@ -14,6 +14,7 @@ use crate::clone_form::{
     kind_from_index as clone_kind_from_index, linked_supported, suggested_name,
 };
 use crate::file_dialog::{browse, Pick};
+use crate::gpu_ui::GpuManagerWindow;
 use crate::network::{
     attachment_from_index, mode_from_index, mode_index, model_from_index, network_details,
     network_entries, nic_draft_from, nic_entries,
@@ -40,8 +41,9 @@ use crate::storage::{
 use crate::wizard::{step_title, CreateDraft};
 use crate::{
     AboutWindow, AppWindow, CloneWindow, ConfirmWindow, CreateWindow, DetailEntry,
-    DiagnosticsWindow, ExportWindow, HelpWindow, ImportWindow, NetworkWindow, OperationsWindow,
-    PreferencesWindow, SettingsWindow, SnapshotItem, StorageWindow, TemplatesWindow, VmListItem,
+    DiagnosticsWindow, ExportWindow, GpuReviewWindow, GpuWindow, HelpWindow, ImportWindow,
+    NetworkWindow, OperationsWindow, PreferencesWindow, SettingsWindow, SnapshotItem,
+    StorageWindow, TemplatesWindow, VmListItem,
 };
 
 #[derive(Clone, Copy)]
@@ -180,6 +182,8 @@ struct UiState {
     operations_window: slint::Weak<OperationsWindow>,
     diagnostics_window: slint::Weak<DiagnosticsWindow>,
     help_window: slint::Weak<HelpWindow>,
+    /// Set once the windows are connected.
+    gpu_window: Option<GpuManagerWindow>,
 }
 
 enum WorkerResult {
@@ -328,6 +332,8 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
     let operations = OperationsWindow::new()?;
     let diagnostics = DiagnosticsWindow::new()?;
     let help = HelpWindow::new()?;
+    let gpus = GpuWindow::new()?;
+    let gpu_review = GpuReviewWindow::new()?;
     let activity = Activity::new(&window, &operations);
     let portability = Arc::new(Mutex::new(PortabilityState::default()));
 
@@ -493,6 +499,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         operations_window: operations.as_weak(),
         diagnostics_window: diagnostics.as_weak(),
         help_window: help.as_weak(),
+        gpu_window: None,
     }));
 
     if let Ok(tab) = std::env::var("VEYRON_UI_TAB") {
@@ -612,6 +619,25 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
                 );
             }
         });
+        let state_for_gpus = Arc::clone(&state);
+        let gpu_window = crate::gpu_ui::bind(
+            &window,
+            &gpus,
+            &gpu_review,
+            Arc::clone(&lock_state(&state).runtime),
+            activity.clone(),
+            Arc::new(move || {
+                let ui = lock_state(&state_for_gpus);
+                crate::gpu_ui::Context {
+                    uri: ui.connection.uri().to_string(),
+                    theme: ui.theme.index(),
+                    selected_machine: ui.selected_id.clone(),
+                    preview: ui.preview,
+                }
+            }),
+            refresh_inventory.clone(),
+        );
+        lock_state(&state).gpu_window = Some(gpu_window);
         bind_portability_windows(
             &import,
             &export,
@@ -2144,6 +2170,10 @@ fn apply_connection(
         }
         state.preview
     };
+    let gpus = lock_state(state).gpu_window.clone();
+    if let Some(gpus) = gpus {
+        gpus.connection_changed();
+    }
     if let Some(window) = window_weak.upgrade() {
         refresh_main(&window, &lock_state(state));
         if !preview {
@@ -2182,14 +2212,18 @@ fn apply_theme(
         }
         .into();
     });
-    let (operations, diagnostics, help) = {
+    let (gpus, operations, diagnostics, help) = {
         let ui = lock_state(state);
         (
+            ui.gpu_window.clone(),
             ui.operations_window.upgrade(),
             ui.diagnostics_window.upgrade(),
             ui.help_window.upgrade(),
         )
     };
+    if let Some(gpus) = gpus {
+        gpus.set_theme(theme.index());
+    }
     if let Some(window) = operations {
         window.set_theme_index(theme.index());
     }
@@ -2658,7 +2692,6 @@ fn refresh_main(window: &AppWindow, state: &UiState) {
     window.set_operation_status(state.operation_status.as_str().into());
     window.set_hypervisor_status(status.virtualization.label().into());
     window.set_hypervisor_detail(hypervisor_detail(state).into());
-    window.set_gpu_status(status.gpu.label().into());
     window.set_dynamicgpu_status(status.dynamic_gpu.label().into());
     window.set_logs_placeholder(state.inventory_message.as_str().into());
     let detail = if state.operation_status.is_empty() {
@@ -2668,9 +2701,9 @@ fn refresh_main(window: &AppWindow, state: &UiState) {
     };
     window.set_status_line(
         format!(
-            "Hypervisor: {}  ·  GPU: {}  ·  {}",
+            "Hypervisor: {}  ·  GPU inventory: {}  ·  {}",
             status.virtualization.label(),
-            status.gpu.label(),
+            crate::gpu_ui::inventory_status(&status.gpu),
             detail
         )
         .into(),
@@ -2761,8 +2794,14 @@ fn refresh_preferences(window: &PreferencesWindow, state: &UiState) {
     window.set_privilege_hint(privilege_hint(state.connection).into());
     window.set_hypervisor_status(status.virtualization.label().into());
     window.set_hypervisor_detail(hypervisor_detail(state).into());
-    window.set_gpu_status(status.gpu.label().into());
-    window.set_gpu_detail(status.gpu.detail().into());
+    window.set_gpu_status(
+        format!(
+            "GPU inventory {}",
+            crate::gpu_ui::inventory_status(&status.gpu)
+        )
+        .into(),
+    );
+    window.set_gpu_detail("open GPUs in the main window for compatibility and assignment".into());
     window.set_dynamicgpu_status(status.dynamic_gpu.label().into());
     window.set_dynamicgpu_detail(status.dynamic_gpu.detail().into());
     refresh_preferences_automation(
@@ -2789,8 +2828,7 @@ fn sync_draft_from_window(create: &CreateWindow, state: &Arc<Mutex<UiState>>) {
     state.create_draft.bridge = create.get_bridge_name().to_string();
     state.create_draft.display_index = create.get_display_index();
     state.create_draft.audio = create.get_audio_enabled();
-    state.create_draft.gpu_index = create.get_gpu_index();
-    state.create_draft.pci_devices = create.get_pci_devices().to_string();
+    state.create_draft.assign_gpu = create.get_assign_gpu();
     state.create_draft.confirmed = create.get_confirmed();
 }
 
@@ -2814,8 +2852,7 @@ fn refresh_create(create: &CreateWindow, state: &UiState) {
     create.set_bridge_name(state.create_draft.bridge.as_str().into());
     create.set_display_index(state.create_draft.display_index);
     create.set_audio_enabled(state.create_draft.audio);
-    create.set_gpu_index(state.create_draft.gpu_index);
-    create.set_pci_devices(state.create_draft.pci_devices.as_str().into());
+    create.set_assign_gpu(state.create_draft.assign_gpu);
     create.set_confirmed(state.create_draft.confirmed);
     create.set_busy(state.create_busy);
     create.set_status_text(state.create_status.as_str().into());
@@ -2868,6 +2905,7 @@ fn request_create(
     let preferences_weak = preferences_weak.clone();
     let state_for_ui = Arc::clone(&state);
     let settings_weak = settings_weak;
+    let assign_gpu = lock_state(&state).create_draft.assign_gpu;
 
     std::thread::spawn(move || {
         let result = runtime
@@ -2888,6 +2926,7 @@ fn request_create(
             Err(message) => operation.fail(message),
         }
         let created_ok = result.is_ok();
+        let created_id = result.as_ref().ok().map(|(id, _)| id.clone());
         let _ = slint::invoke_from_event_loop(move || {
             apply_worker_result(
                 &state_for_ui,
@@ -2900,6 +2939,15 @@ fn request_create(
                 if created_ok {
                     let _ = create.hide();
                 }
+            }
+            let gpus = {
+                let ui = lock_state(&state_for_ui);
+                ui.gpu_window
+                    .clone()
+                    .filter(|_| assign_gpu && ui.connection.uri() == uri)
+            };
+            if let (Some(gpus), Some(id)) = (gpus, created_id) {
+                gpus.open(Some(id));
             }
             if created_ok {
                 if let (Some(window), Some(preferences)) =

@@ -1,0 +1,354 @@
+import { Button, CheckBox, ComboBox, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { CheckItem, DetailEntry, GpuItem } from "types.slint";
+import { DetailRow, EmptyState, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+// The word carries the meaning. The color only helps to find it.
+component StatusBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> kind;
+    border-radius: 4px;
+    border-width: 1px;
+    property <color> tint: kind == "supported" ? #2ea043
+        : kind == "unverified" ? #388bfd
+        : kind == "configuration" ? #d29922
+        : kind == "unsupported" ? #da3633
+        : #8b949e;
+    border-color: root.tint;
+    background: root.tint.with-alpha(0.18);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        Text {
+            text: root.text;
+            color: Palette.foreground;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component CheckList inherits VerticalLayout {
+    in property <[CheckItem]> checks;
+    spacing: 10px;
+    for check in root.checks: VerticalLayout {
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: check.title;
+                color: Palette.foreground;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            StatusBadge { text: check.status; kind: check.kind; }
+            if check.blocks: Text {
+                text: "Prevents assignment";
+                color: Palette.foreground;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        MutedText { text: check.detail; }
+    }
+}
+
+component GpuRow inherits Rectangle {
+    in property <GpuItem> item;
+    in property <bool> selected;
+    callback clicked;
+    property <color> ink: root.selected ? Palette.selection-foreground : Palette.foreground;
+
+    background: root.selected ? Palette.selection-background
+        : touch.has-hover ? Palette.alternate-background : transparent;
+    accessible-role: button;
+    accessible-label: root.item.title + ", " + root.item.address + ", " + root.item.status;
+    accessible-action-default => { root.clicked(); }
+
+    touch := TouchArea { clicked => { root.clicked(); } }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        Text { text: root.item.title; color: root.ink; font-weight: 600; wrap: word-wrap; }
+        Text { text: root.item.summary; color: root.ink; opacity: 0.86; font-size: 12px; wrap: word-wrap; }
+        Text { text: root.item.display; color: root.ink; opacity: 0.86; font-size: 12px; wrap: word-wrap; }
+        Text { text: root.item.assignment; color: root.ink; opacity: 0.86; font-size: 12px; wrap: word-wrap; }
+        Text { text: root.item.status; color: root.ink; font-size: 12px; font-weight: 600; }
+    }
+}
+
+export component GpuWindow inherits Window {
+    title: "GPUs";
+    preferred-width: 1080px;
+    preferred-height: 760px;
+    min-width: 860px;
+    min-height: 560px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <bool> busy: false;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+    in property <string> host-summary: "";
+    in property <string> connection-uri: "";
+    in property <[GpuItem]> gpus: [];
+    in property <int> selected-gpu: -1;
+    in property <[DetailEntry]> gpu-details: [];
+    in property <[DetailEntry]> gpu-functions: [];
+    in property <[CheckItem]> gpu-checks: [];
+    in property <[DetailEntry]> gpu-machines: [];
+    in property <[string]> machine-names: [];
+    in-out property <int> selected-machine: -1;
+    in property <bool> assign-enabled: false;
+    in property <bool> remove-enabled: false;
+    in property <string> machine-hint: "";
+
+    callback gpu-selected(int);
+    callback machine-selected(int);
+    callback refresh-requested();
+    callback assign-requested();
+    callback remove-requested();
+    callback close-requested();
+
+    changed theme-index => { root.apply-theme(); }
+    init => { root.apply-theme(); }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            SectionTitle { text: "GPUs"; font-size: 20px; horizontal-stretch: 1; }
+            Button {
+                text: "Refresh";
+                enabled: !root.busy;
+                clicked => { root.refresh-requested(); }
+            }
+            Button { text: "Close"; clicked => { root.close-requested(); } }
+        }
+
+        MutedText {
+            text: "Assign a host GPU to one virtual machine permanently. Veyron only changes the definition of the machine. It never changes host drivers, and a detected GPU is not necessarily usable in a guest.";
+        }
+        MutedText { text: root.host-summary; }
+
+        if root.gpus.length == 0: EmptyState {
+            vertical-stretch: 1;
+            title: root.busy ? "Reading GPUs" : "No GPUs found";
+            body: root.busy ? "Reading PCI devices and virtual machine definitions." : "This computer lists no display controllers.";
+        }
+
+        if root.gpus.length > 0: HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 12px;
+
+            Panel {
+                width: 290px;
+                ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        for gpu[index] in root.gpus: GpuRow {
+                            item: gpu;
+                            selected: index == root.selected-gpu;
+                            clicked => { root.gpu-selected(index); }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                horizontal-stretch: 1;
+                ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        padding: 14px;
+                        spacing: 10px;
+
+                        SectionTitle { text: "Compatibility"; font-size: 15px; }
+                        CheckList { checks: root.gpu-checks; }
+
+                        SectionTitle { text: "Virtual machines"; font-size: 15px; }
+                        VerticalLayout {
+                            for entry in root.gpu-machines: DetailRow {
+                                label: entry.label;
+                                value: entry.value;
+                            }
+                        }
+
+                        SectionTitle { text: "PCI functions"; font-size: 15px; }
+                        VerticalLayout {
+                            for entry in root.gpu-functions: DetailRow {
+                                label: entry.label;
+                                value: entry.value;
+                            }
+                        }
+
+                        SectionTitle { text: "Details"; font-size: 15px; }
+                        VerticalLayout {
+                            for entry in root.gpu-details: DetailRow {
+                                label: entry.label;
+                                value: entry.value;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.gpus.length > 0: HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Virtual machine";
+                color: Palette.foreground;
+                vertical-alignment: center;
+            }
+            ComboBox {
+                width: 280px;
+                model: root.machine-names;
+                current-index <=> root.selected-machine;
+                enabled: !root.busy && root.machine-names.length > 0;
+                selected(value) => { root.machine-selected(self.current-index); }
+            }
+            Button {
+                text: "Review assignment…";
+                enabled: root.assign-enabled && !root.busy;
+                clicked => { root.assign-requested(); }
+            }
+            Button {
+                text: "Remove GPU from machine…";
+                enabled: root.remove-enabled && !root.busy;
+                clicked => { root.remove-requested(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        MutedText { text: root.machine-hint; }
+        MutedText { text: root.status-text; }
+        if root.error-text != "": Text {
+            text: root.error-text;
+            color: Palette.foreground;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+    }
+}
+
+export component GpuReviewWindow inherits Window {
+    title: root.heading;
+    preferred-width: 820px;
+    preferred-height: 760px;
+    min-width: 640px;
+    min-height: 480px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <string> heading: "Review GPU change";
+    in property <string> summary: "";
+    in property <[CheckItem]> checks: [];
+    in property <string> added: "";
+    in property <string> removed: "";
+    in property <[string]> host-steps: [];
+    in property <bool> allowed: false;
+    in property <string> acknowledgement: "";
+    in property <string> confirm-label: "Save";
+    in-out property <bool> acknowledged: false;
+
+    callback confirmed();
+    callback cancelled();
+
+    changed theme-index => { root.apply-theme(); }
+    init => { root.apply-theme(); }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            SectionTitle { text: root.heading; font-size: 18px; }
+            MutedText { text: root.summary; }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    padding-right: 12px;
+                    spacing: 12px;
+
+                    if root.added != "": SectionTitle { text: "Added to the definition"; font-size: 15px; }
+                    if root.added != "": TextEdit {
+                        text: root.added;
+                        read-only: true;
+                        wrap: no-wrap;
+                        font-size: 12px;
+                        height: 230px;
+                    }
+                    if root.removed != "": SectionTitle { text: "Removed from the definition"; font-size: 15px; }
+                    if root.removed != "": TextEdit {
+                        text: root.removed;
+                        read-only: true;
+                        wrap: no-wrap;
+                        font-size: 12px;
+                        height: root.added == "" ? 230px : 150px;
+                    }
+                    if root.checks.length > 0: SectionTitle { text: "Checks"; font-size: 15px; }
+                    CheckList { checks: root.checks; }
+                    if root.host-steps.length > 0: SectionTitle {
+                        text: "Before the machine can start";
+                        font-size: 15px;
+                    }
+                    if root.host-steps.length > 0: MutedText {
+                        text: "An administrator has to do this on the host. Veyron does not do it.";
+                    }
+                    for step[index] in root.host-steps: MutedText {
+                        text: (index + 1) + ". " + step;
+                    }
+                }
+            }
+
+            if root.allowed: CheckBox {
+                text: root.acknowledgement;
+                checked <=> root.acknowledged;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: root.allowed ? "Cancel" : "Close";
+                    clicked => { root.cancelled(); }
+                }
+                if root.allowed: Button {
+                    text: root.confirm-label;
+                    enabled: root.acknowledged;
+                    clicked => { root.confirmed(); }
+                }
+            }
+        }
+    }
+}

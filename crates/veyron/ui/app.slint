@@ -73,7 +73,6 @@ export component AppWindow inherits Window {
     in property <string> operation-status: "";
     in property <string> hypervisor-status: "not connected";
     in property <string> hypervisor-detail: "";
-    in property <string> gpu-status: "not connected";
     in property <string> dynamicgpu-status: "unavailable";
     in-out property <int> connection-index: 0;
     in property <string> connection-uri: "qemu:///session";
@@ -100,6 +99,7 @@ export component AppWindow inherits Window {
     callback open-settings();
     callback open-storage();
     callback open-network();
+    callback open-gpus();
     callback start-requested();
     callback pause-requested();
     callback resume-requested();
@@ -194,6 +194,10 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Networks…";
                 activated => { root.open-network(); }
+            }
+            MenuItem {
+                title: "GPUs…";
+                activated => { root.open-gpus(); }
             }
             MenuItem {
                 title: "Clone…";
@@ -372,6 +376,10 @@ export component AppWindow inherits Window {
                 Button {
                     text: "Networks";
                     clicked => { root.open-network(); }
+                }
+                Button {
+                    text: "GPUs";
+                    clicked => { root.open-gpus(); }
                 }
 
                 Rectangle { horizontal-stretch: 1; }

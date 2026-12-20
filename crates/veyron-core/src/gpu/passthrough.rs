@@ -305,7 +305,7 @@ pub fn check_target(
         checks.push(Check::new(
             "Connection",
             Support::NeedsConfiguration,
-            "Machines on qemu:///session run without access to VFIO devices by default. Use qemu:///system for GPU passthrough.",
+            "Machines on qemu:///session run as your user, who normally may not open VFIO devices or lock the memory that passthrough needs. Use qemu:///system to run a machine with a GPU.",
         ));
     }
     checks

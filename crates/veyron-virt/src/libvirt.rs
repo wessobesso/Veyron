@@ -1540,28 +1540,13 @@ impl VmManager for LibvirtHypervisor {
                 ));
             }
             let edit = Self::edit_gpu(&original, change)?;
-            let domain = conn
-                .define_domain_xml_flags(&edit.xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
-                .map_err(|err| map_virt_error(err, "save the GPU assignment"))?;
             let expected = match change {
                 veyron_core::gpu::passthrough::GpuChange::Assign { devices, .. } => {
                     devices.as_slice()
                 }
                 veyron_core::gpu::passthrough::GpuChange::Remove { .. } => &[],
             };
-            let saved =
-                inactive_xml(&domain).and_then(|xml| crate::gpu_xml::verify(&xml, expected));
-            if let Err(error) = saved {
-                return Err(
-                    match conn.define_domain_xml_flags(&original, sys::VIR_DOMAIN_DEFINE_VALIDATE) {
-                        Ok(_) => error,
-                        Err(undo) => Error::Hypervisor(format!(
-                            "{error}; the previous definition could not be restored: {undo}"
-                        )),
-                    },
-                );
-            }
-            Ok(())
+            Self::save_gpu_xml(conn, &original, &edit.xml, expected)
         })
     }
 
@@ -1786,6 +1771,32 @@ impl LibvirtHypervisor {
             GpuChange::Assign { devices, .. } => crate::gpu_xml::assign(xml, devices),
             GpuChange::Remove { .. } => crate::gpu_xml::remove(xml),
         }
+    }
+
+    /// Save a definition and read it back. The original returns if libvirt
+    /// stored something else.
+    fn save_gpu_xml(
+        conn: &Connect,
+        original: &str,
+        edited: &str,
+        expected: &[veyron_core::ids::PciAddress],
+    ) -> Result<()> {
+        let domain = conn
+            .define_domain_xml_flags(edited, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+            .map_err(|err| map_virt_error(err, "save the GPU assignment"))?;
+        let Err(error) =
+            inactive_xml(&domain).and_then(|xml| crate::gpu_xml::verify(&xml, expected))
+        else {
+            return Ok(());
+        };
+        Err(
+            match conn.define_domain_xml_flags(original, sys::VIR_DOMAIN_DEFINE_VALIDATE) {
+                Ok(_) => error,
+                Err(undo) => Error::Hypervisor(format!(
+                    "{error}; the previous definition could not be restored: {undo}"
+                )),
+            },
+        )
     }
 
     fn offline_gpu_domain(conn: &Connect, id: &VmId) -> Result<(Domain, String)> {
@@ -3440,47 +3451,200 @@ mod tests {
         }
     }
 
+    /// Uses a read-only connection, so that libvirt itself rules out a start.
+    /// A start would take a GPU from the host if the check were broken.
     #[test]
-    fn system_lifecycle_refuses_gpu_passthrough_start_without_changing_existing_vms() {
-        let Some(backend) = live("qemu:///system") else {
+    fn system_gpu_guests_are_refused_before_start() {
+        let Ok(conn) = Connect::open_read_only(Some("qemu:///system")) else {
             return;
         };
-        let before = backend.list_vms().expect("system inventory");
-        for vm in &before {
-            let details = backend.get_details(&vm.id).expect("system details");
-            let gpu_guest = details
-                .gpu_assignment
-                .to_lowercase()
-                .contains("passthrough")
-                || details.gpu_assignment.to_lowercase().contains("handoff")
-                || details.gpu_assignment.to_lowercase().contains("pci");
-            if gpu_guest && vm.state == veyron_core::vm::VmPowerState::ShutOff {
-                let start = backend
-                    .start_vm(&vm.id)
-                    .expect_err("GPU passthrough start must stay refused");
-                assert!(
-                    matches!(start, Error::InvalidState(_)),
-                    "unexpected GPU start error for {}: {start}",
-                    vm.name
-                );
+        let Ok(domains) = conn.list_all_domains(LIST_FLAGS) else {
+            return;
+        };
+        for domain in &domains {
+            let machine = LibvirtHypervisor::pci_assignment(domain, "qemu:///system").unwrap();
+            if machine.devices.iter().any(|device| device.managed) {
+                let refused = LibvirtHypervisor::refuse_gpu_start(&conn, domain)
+                    .expect_err("libvirt would detach a host device");
+                assert!(matches!(refused, Error::InvalidState(_)), "{refused}");
             }
         }
-        let missing = backend
-            .start_vm(&VmId::new("00000000-0000-0000-0000-000000000001"))
-            .expect_err("missing domain");
-        assert!(matches!(missing, Error::NotFound(_)));
-        let after = backend
-            .list_vms()
-            .expect("system inventory after lifecycle checks");
-        assert_eq!(before.len(), after.len());
-        for vm in &before {
-            let current = after
+    }
+
+    /// Addresses that no computer here has, so nothing physical is involved.
+    fn absent_gpu() -> Option<Vec<veyron_core::ids::PciAddress>> {
+        let functions = vec![
+            veyron_core::ids::PciAddress::new(0, 0xfe, 0, 0),
+            veyron_core::ids::PciAddress::new(0, 0xfe, 0, 1),
+        ];
+        functions
+            .iter()
+            .all(|function| {
+                !std::path::Path::new(&format!("/sys/bus/pci/devices/{function}")).exists()
+            })
+            .then_some(functions)
+    }
+
+    #[test]
+    fn session_gpu_assignment_is_saved_verified_and_removed() {
+        use veyron_core::gpu::passthrough::{AssignedPciDevice, GpuChange};
+        use veyron_core::vm::config::Chipset;
+
+        let (Some(backend), Some(gpu)) = (live("qemu:///session"), absent_gpu()) else {
+            return;
+        };
+        for (number, chipset) in [(1, Chipset::Q35), (2, Chipset::I440fx)] {
+            let id = VmId::new(format!(
+                "16161616-1616-1616-16{number:02}-{:012x}",
+                std::process::id()
+            ));
+            let label = format!("phase16-gpu{number}");
+            let vm = disposable_spice_vm(&backend, &label, &id, chipset, "gpu-probe");
+            let xml =
+                || backend.with_conn(|conn| inactive_xml(&LibvirtHypervisor::lookup(conn, &id)?));
+            let before = xml().unwrap();
+
+            let assign = GpuChange::Assign {
+                vm_id: id.clone(),
+                devices: gpu.clone(),
+            };
+            let preview = backend.preview_gpu_change(&assign).unwrap();
+            assert_eq!(xml().unwrap(), before, "a preview saves nothing");
+            assert!(preview.added.contains("managed='no'"));
+            assert!(!preview.added.contains("gpu-probe"));
+            assert!(backend
+                .apply_gpu_change(&assign, preview.fingerprint + 1)
+                .is_err());
+            assert_eq!(xml().unwrap(), before);
+
+            backend
+                .apply_gpu_change(&assign, preview.fingerprint)
+                .unwrap();
+            let saved = xml().unwrap();
+            crate::gpu_xml::verify(&saved, &gpu).unwrap();
+            let devices = crate::gpu_xml::assigned_devices(&saved);
+            assert_eq!(
+                devices,
+                gpu.iter()
+                    .map(|address| AssignedPciDevice {
+                        address: address.clone(),
+                        in_definition: true,
+                        managed: false,
+                    })
+                    .collect::<Vec<_>>()
+            );
+            if chipset == Chipset::Q35 {
+                assert_eq!(guest_slots(&saved), [(0, true), (1, false)]);
+            }
+            assert_eq!(
+                saved_console_password(&vm.name).as_deref(),
+                Some("gpu-probe")
+            );
+            let details = backend.get_details(&id).unwrap();
+            assert!(details.gpu_assignment.contains("saved in the definition"));
+
+            // Another machine sees the conflict.
+            let known = backend.pci_assignments().unwrap();
+            assert!(known
+                .machines
                 .iter()
-                .find(|other| other.id == vm.id)
-                .expect("existing VM remains registered");
-            assert_eq!(current.name, vm.name);
-            assert_eq!(current.state, vm.state);
+                .any(|machine| machine.vm_id == id && machine.saved_by_veyron));
+
+            // The device does not exist, so libvirt refuses. Nothing is detached.
+            assert!(backend.start_vm(&id).is_err());
+            assert_eq!(backend.power_state(&id).unwrap(), VmPowerState::ShutOff);
+
+            // A copy does not inherit the GPU.
+            crate::gpu_xml::verify(&crate::gpu_xml::without_host_pci(&saved), &[]).unwrap();
+
+            let remove = GpuChange::Remove { vm_id: id.clone() };
+            let preview = backend.preview_gpu_change(&remove).unwrap();
+            assert!(preview.removed.contains("0xfe"));
+            backend
+                .apply_gpu_change(&remove, preview.fingerprint)
+                .unwrap();
+            assert!(!xml().unwrap().contains("type='pci' managed"));
+            crate::gpu_xml::verify(&xml().unwrap(), &[]).unwrap();
+
+            // Assigning again reuses the port instead of adding one each time.
+            let ports = xml().unwrap().matches("pcie-root-port").count();
+            let preview = backend.preview_gpu_change(&assign).unwrap();
+            backend
+                .apply_gpu_change(&assign, preview.fingerprint)
+                .unwrap();
+            assert_eq!(xml().unwrap().matches("pcie-root-port").count(), ports);
         }
+    }
+
+    #[test]
+    fn session_failed_gpu_assignment_keeps_the_previous_definition() {
+        use veyron_core::gpu::passthrough::GpuChange;
+        use veyron_core::vm::config::Chipset;
+
+        let (Some(backend), Some(gpu)) = (live("qemu:///session"), absent_gpu()) else {
+            return;
+        };
+        let id = VmId::new(format!(
+            "16161616-1616-1616-1699-{:012x}",
+            std::process::id()
+        ));
+        let _vm = disposable_spice_vm(&backend, "phase16-undo", &id, Chipset::Q35, "gpu-probe");
+        let xml = || backend.with_conn(|conn| inactive_xml(&LibvirtHypervisor::lookup(conn, &id)?));
+        let before = xml().unwrap();
+
+        // libvirt rejects two devices at one guest address.
+        let twice = GpuChange::Assign {
+            vm_id: id.clone(),
+            devices: vec![gpu[0].clone(), gpu[0].clone()],
+        };
+        let preview = backend.preview_gpu_change(&twice).unwrap();
+        assert!(backend
+            .apply_gpu_change(&twice, preview.fingerprint)
+            .is_err());
+        assert_eq!(xml().unwrap(), before);
+
+        // libvirt accepts the definition, but reading it back finds a mismatch.
+        let edited = crate::gpu_xml::assign(&before, &gpu).unwrap().xml;
+        let mismatch = backend
+            .with_conn(|conn| LibvirtHypervisor::save_gpu_xml(conn, &before, &edited, &gpu[..1]))
+            .unwrap_err();
+        assert!(mismatch.to_string().contains("did not save"), "{mismatch}");
+        assert_eq!(xml().unwrap(), before);
+
+        // A definition that lets libvirt detach the device is never started.
+        let managed = edited.replace("type='pci' managed='no'", "type='pci' managed='yes'");
+        backend
+            .with_conn(|conn| {
+                conn.define_domain_xml(&managed)
+                    .map_err(|err| map_virt_error(err, "define"))
+            })
+            .unwrap();
+        let refused = backend.start_vm(&id).unwrap_err();
+        assert!(refused.to_string().contains("host desktop"), "{refused}");
+    }
+
+    /// Guest function and multifunction flag of every PCI host device. All of
+    /// them have to share one slot.
+    fn guest_slots(xml: &str) -> Vec<(u32, bool)> {
+        use crate::settings_xml::{attr_of, elements};
+        let mut slots = std::collections::HashSet::new();
+        let found = elements(xml, "hostdev")
+            .into_iter()
+            .map(|block| {
+                let guest = elements(block, "address")
+                    .into_iter()
+                    .find(|address| attr_of(address, "type").as_deref() == Some("pci"))
+                    .expect("guest address");
+                slots.insert((attr_of(guest, "bus"), attr_of(guest, "slot")));
+                let function = attr_of(guest, "function").unwrap();
+                (
+                    u32::from_str_radix(function.trim_start_matches("0x"), 16).unwrap(),
+                    attr_of(guest, "multifunction").as_deref() == Some("on"),
+                )
+            })
+            .collect();
+        assert_eq!(slots.len(), 1);
+        found
     }
 
     #[test]
