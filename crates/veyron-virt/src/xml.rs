@@ -297,9 +297,11 @@ fn format_gpu(mode: &str, devices: &[PciAddress], in_definition: bool, video: &s
         }
         "dynamic-handoff" => {
             if list.is_empty() {
-                "Dynamic GPU handoff (binding deferred)".into()
+                "Runtime GPU switching requested, no device added".into()
+            } else if in_definition {
+                format!("Runtime GPU switching: {list} (saved in the definition)")
             } else {
-                format!("Dynamic GPU handoff (binding deferred): {list}")
+                format!("Runtime GPU switching requested, not in the definition: {list}")
             }
         }
         _ if devices.is_empty() => {

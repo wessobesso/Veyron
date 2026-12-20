@@ -43,6 +43,10 @@ pub enum Error {
     #[error("GPU assignment refused: {0}")]
     GpuRefused(String),
 
+    /// A GPU transfer was refused or failed. The text says where the GPU is.
+    #[error("GPU transfer: {0}")]
+    GpuTransfer(String),
+
     /// The hypervisor returned an error during a hypervisor operation.
     #[error("hypervisor error: {0}")]
     Hypervisor(String),
@@ -177,6 +181,9 @@ impl Error {
             | Self::ExportConfirmationRequired
             | Self::TemplateDeleteConfirmationRequired => {
                 "Review the confirmation dialog and confirm only if the described change is intended."
+            }
+            Self::GpuTransfer(_) => {
+                "Open GPUs to see the current state of the GPU."
             }
             Self::GpuRefused(_) => {
                 "The GPUs window shows every check and the host preparation that is missing."

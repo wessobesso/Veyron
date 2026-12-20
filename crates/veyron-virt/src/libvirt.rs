@@ -1768,7 +1768,7 @@ impl LibvirtHypervisor {
     ) -> Result<crate::gpu_xml::GpuEdit> {
         use veyron_core::gpu::passthrough::GpuChange;
         match change {
-            GpuChange::Assign { devices, .. } => crate::gpu_xml::assign(xml, devices),
+            GpuChange::Assign { devices, mode, .. } => crate::gpu_xml::assign(xml, devices, *mode),
             GpuChange::Remove { .. } => crate::gpu_xml::remove(xml),
         }
     }
@@ -3487,13 +3487,17 @@ mod tests {
 
     #[test]
     fn session_gpu_assignment_is_saved_verified_and_removed() {
-        use veyron_core::gpu::passthrough::{AssignedPciDevice, GpuChange};
+        use veyron_core::gpu::passthrough::{AssignedPciDevice, AssignmentMode, GpuChange};
         use veyron_core::vm::config::Chipset;
 
         let (Some(backend), Some(gpu)) = (live("qemu:///session"), absent_gpu()) else {
             return;
         };
-        for (number, chipset) in [(1, Chipset::Q35), (2, Chipset::I440fx)] {
+        for (number, chipset, mode) in [
+            (1, Chipset::Q35, AssignmentMode::Permanent),
+            (2, Chipset::I440fx, AssignmentMode::Permanent),
+            (3, Chipset::Q35, AssignmentMode::Runtime),
+        ] {
             let id = VmId::new(format!(
                 "16161616-1616-1616-16{number:02}-{:012x}",
                 std::process::id()
@@ -3507,6 +3511,7 @@ mod tests {
             let assign = GpuChange::Assign {
                 vm_id: id.clone(),
                 devices: gpu.clone(),
+                mode,
             };
             let preview = backend.preview_gpu_change(&assign).unwrap();
             assert_eq!(xml().unwrap(), before, "a preview saves nothing");
@@ -3542,6 +3547,10 @@ mod tests {
             );
             let details = backend.get_details(&id).unwrap();
             assert!(details.gpu_assignment.contains("saved in the definition"));
+            assert_eq!(
+                crate::gpu_xml::role(&saved) == veyron_core::gpu::GpuRole::DynamicHandoff,
+                mode == AssignmentMode::Runtime
+            );
 
             // Another machine sees the conflict.
             let known = backend.pci_assignments().unwrap();
@@ -3578,7 +3587,7 @@ mod tests {
 
     #[test]
     fn session_failed_gpu_assignment_keeps_the_previous_definition() {
-        use veyron_core::gpu::passthrough::GpuChange;
+        use veyron_core::gpu::passthrough::{AssignmentMode, GpuChange};
         use veyron_core::vm::config::Chipset;
 
         let (Some(backend), Some(gpu)) = (live("qemu:///session"), absent_gpu()) else {
@@ -3596,6 +3605,7 @@ mod tests {
         let twice = GpuChange::Assign {
             vm_id: id.clone(),
             devices: vec![gpu[0].clone(), gpu[0].clone()],
+            mode: AssignmentMode::Permanent,
         };
         let preview = backend.preview_gpu_change(&twice).unwrap();
         assert!(backend
@@ -3604,7 +3614,9 @@ mod tests {
         assert_eq!(xml().unwrap(), before);
 
         // libvirt accepts the definition, but reading it back finds a mismatch.
-        let edited = crate::gpu_xml::assign(&before, &gpu).unwrap().xml;
+        let edited = crate::gpu_xml::assign(&before, &gpu, AssignmentMode::Permanent)
+            .unwrap()
+            .xml;
         let mismatch = backend
             .with_conn(|conn| LibvirtHypervisor::save_gpu_xml(conn, &before, &edited, &gpu[..1]))
             .unwrap_err();

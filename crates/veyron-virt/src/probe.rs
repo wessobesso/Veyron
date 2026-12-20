@@ -46,7 +46,7 @@ pub fn host_checks() -> Vec<DiagnosticCheck> {
         DiagnosticCheck::optional(
             "DynamicGPU",
             false,
-            "DynamicGPU is optional, proprietary, and external. Veyron does not install or modify it.",
+            "DynamicGPU is optional, proprietary, and external. Veyron does not install or modify it. The GPUs window looks for it.",
         ),
     ]
 }

@@ -1,14 +1,14 @@
 # Veyron
 
-Veyron is an open-source Linux desktop virtualization manager. It uses QEMU/KVM through libvirt and presents a Slint GUI. DynamicGPU integration is not implemented and is reserved for the final major phase.
+Veyron is an open-source Linux desktop virtualization manager. It uses QEMU/KVM through libvirt and presents a Slint GUI. It can request runtime GPU switching from DynamicGPU, but the current DynamicGPU cannot transfer a GPU yet.
 
 The desktop experience follows familiar VirtualBox manager workflows. The UI is implemented independently and does not copy VirtualBox source, artwork, or branding.
 
-Veyron remains usable without DynamicGPU. DynamicGPU is a separate proprietary project and repository; Veyron does not vendor, copy, or currently require it.
+Veyron remains usable without DynamicGPU. DynamicGPU is a separate proprietary project and repository; Veyron does not vendor, copy, or require it.
 
 ## Current implementation status
 
-Phases 1–13 provide the application/core/libvirt architecture, VM creation and lifecycle, console discovery, offline settings, storage, virtual networks, USB configuration, TPM 2.0, Secure Boot, VM removal/saved-state discard, and virtual NVMe disks. Phase 14 adds narrowly verified live disk and network interface attachment, and Phase 15 adds VirtIO-FS shared folders, guest agent reporting, and a corrected embedded SPICE client. Phase 16 adds the GPU inventory and permanent GPU assignment; saving an assignment is tested with libvirt, running a guest with a physical GPU is not.
+Phases 1–13 provide the application/core/libvirt architecture, VM creation and lifecycle, console discovery, offline settings, storage, virtual networks, USB configuration, TPM 2.0, Secure Boot, VM removal/saved-state discard, and virtual NVMe disks. Phase 14 adds narrowly verified live disk and network interface attachment, and Phase 15 adds VirtIO-FS shared folders, guest agent reporting, and a corrected embedded SPICE client. Phase 16 adds the GPU inventory and permanent GPU assignment; saving an assignment is tested with libvirt, running a guest with a physical GPU is not. Phase 17 adds the DynamicGPU integration, which is tested only with simulated hardware.
 
 - Discover host USB devices and attach or detach them on powered-off guests
 - USB 2.0 and USB 3.0 controllers, with conflicting assignments refused
@@ -30,7 +30,7 @@ Phases 1–13 provide the application/core/libvirt architecture, VM creation and
 - [docs/PRODUCT_DESIGN.md](docs/PRODUCT_DESIGN.md)
 - [docs/LICENSING.md](docs/LICENSING.md)
 
-Live disk and NIC removal, live USB changes, and live CPU/memory changes remain unavailable; those changes use the existing offline settings flows where supported. The verified live disk attach path is not evidence that the guest OS mounted or used the device. Physical NVMe passthrough and changes of GPU ownership are not implemented. No guest has been started with a physical GPU by Veyron. Looking Glass and DynamicGPU integration remain deferred. Host bridges, routes, and firewall rules are never modified by Veyron.
+Live disk and NIC removal, live USB changes, and live CPU/memory changes remain unavailable; those changes use the existing offline settings flows where supported. The verified live disk attach path is not evidence that the guest OS mounted or used the device. Physical NVMe passthrough is not implemented. Veyron never changes GPU drivers itself. No guest has been started with a physical GPU by Veyron, and no physical GPU has been transferred. Looking Glass remains deferred. Host bridges, routes, and firewall rules are never modified by Veyron.
 
 The manager connects to `qemu:///session` by default. Switch to `qemu:///system` in Preferences to see system libvirt guests.
 
@@ -59,7 +59,7 @@ Later phases will also need:
 - QEMU/KVM
 - OVMF for UEFI guests
 
-DynamicGPU is optional and is not required to build or run Veyron.
+DynamicGPU is optional and is not required to build or run Veyron. See [Runtime switching](#runtime-switching-with-dynamicgpu).
 
 ## Build and run
 
@@ -95,7 +95,7 @@ VEYRON_TEST_GUEST_ISO=/path/to/alpine-virt.iso \
 
 1. **Emulated display** — default; no host GPU assignment.
 2. **Permanent passthrough** — a host GPU belongs to one VM and is bound to `vfio-pci`. This path does not use DynamicGPU.
-3. **Dynamic handoff** — planned for the final phase and not available. Veyron refuses to start a VM that is marked for it.
+3. **Runtime switching** — the host keeps the GPU while the VM is off, and DynamicGPU transfers it for each start. It needs a DynamicGPU that supports this computer.
 
 ### Assign a GPU permanently
 
@@ -111,6 +111,19 @@ Requirements:
 - Use `qemu:///system`. A user session normally may not use VFIO devices.
 
 **Saved is not the same as working.** A saved assignment means that libvirt stored the definition. Whether the guest driver accepts the GPU, and whether the GPU can be reset between starts, depends on the hardware and is not tested by Veyron.
+
+### Runtime switching with DynamicGPU
+
+**The DynamicGPU that exists today (December 2026) can only inspect GPUs.** Veyron detects it, shows the owner that it reports, and leaves runtime switching disabled. The steps below work once DynamicGPU implements the interface in [docs/DYNAMICGPU_INTEGRATION.md](docs/DYNAMICGPU_INTEGRATION.md). No physical GPU has been transferred through Veyron.
+
+Install DynamicGPU separately so that `dynamicgpu` is in `PATH`, or set `VEYRON_DYNAMICGPU` to its absolute path.
+
+1. Open **GPUs** and select the GPU. **Runtime switching** shows whether DynamicGPU can transfer it, and why not.
+2. Select a powered-off VM and choose **Assign for runtime switching…**. This saves the definition and transfers nothing.
+3. Choose **Start with GPU…**, read the checks, and confirm. Veyron starts the VM only after DynamicGPU reports a usable GPU and Veyron itself sees the expected drivers.
+4. Shut the VM down. While Veyron is open, the GPU returns to the host automatically. Otherwise, choose **Return GPU to host…** later.
+
+If a transfer fails, **GPUs** shows what is known. While the state is not verified, Veyron refuses every other use of that GPU. Choose **Return GPU to host…**. If DynamicGPU refuses that too, restart the computer; Veyron forgets the transfer when the host drivers are back. Veyron never restarts the desktop, ends programs, or ends a running transfer.
 
 ## License
 

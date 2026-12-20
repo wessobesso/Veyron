@@ -1,80 +1,145 @@
 use crate::error::Result;
-use crate::ids::{PciAddress, VmId};
+use crate::gpu::journal::TransferLock;
+use crate::ids::PciAddress;
 use crate::status::BackendReadiness;
 
 /// Veyron-side view of whether the independent DynamicGPU project can be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DynamicGpuAvailability {
-    /// DynamicGPU is not installed, not running, or intentionally unused.
+    /// Nobody looked for DynamicGPU yet.
+    Unchecked,
+    /// DynamicGPU is not installed.
     Absent { reason: String },
-    /// A future adapter detected DynamicGPU, but the published API is not
-    /// connected yet.
+    /// DynamicGPU is installed but cannot transfer a GPU for Veyron.
     PresentUnconnected { reason: String },
-    /// Reserved for a later adapter that speaks DynamicGPU's real API.
-    Connected,
+    /// DynamicGPU speaks the contract and can transfer GPUs on this computer.
+    Connected(DynamicGpuInfo),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicGpuInfo {
+    pub version: String,
+    pub program: String,
+    /// A test program that never touches hardware.
+    pub simulated: bool,
 }
 
 impl DynamicGpuAvailability {
     pub fn is_usable(&self) -> bool {
-        matches!(self, Self::Connected)
+        matches!(self, Self::Connected(_))
     }
-}
 
-/// Capabilities Veyron may later consume from DynamicGPU.
-///
-/// Field values stay unknown until DynamicGPU publishes an integration API.
-/// Veyron must not invent command names, transports, or message formats here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DynamicGpuCapabilities {
-    pub ownership_handoff: Option<bool>,
-    pub host_restore: Option<bool>,
-    pub status_query: Option<bool>,
-}
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Unchecked => "Not checked yet".into(),
+            Self::Absent { reason } | Self::PresentUnconnected { reason } => reason.clone(),
+            Self::Connected(info) => format!(
+                "Version {} at {}{}",
+                info.version,
+                info.program,
+                if info.simulated { " (simulated)" } else { "" }
+            ),
+        }
+    }
 
-impl DynamicGpuCapabilities {
-    pub fn unknown() -> Self {
-        Self {
-            ownership_handoff: None,
-            host_restore: None,
-            status_query: None,
+    pub fn readiness(&self) -> BackendReadiness {
+        match self {
+            Self::Connected(_) => BackendReadiness::Ready,
+            Self::Unchecked | Self::PresentUnconnected { .. } => BackendReadiness::NotConnected {
+                reason: self.describe(),
+            },
+            Self::Absent { reason } => BackendReadiness::Unavailable {
+                reason: reason.clone(),
+            },
         }
     }
 }
 
-/// Observed ownership of a GPU from Veyron's point of view.
-///
-/// These labels describe Veyron's needs. They are not a DynamicGPU protocol.
+/// Who has the GPU according to DynamicGPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservedGpuOwner {
     Unknown,
     Host,
+    /// Bound to the passthrough driver, whether a guest runs or not.
     Guest,
     Transitioning,
 }
 
-/// Request Veyron would make when a VM uses dynamic GPU handoff.
-///
-/// This is an application intent. An adapter will later translate it to
-/// whatever API DynamicGPU actually publishes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GpuHandoffIntent {
-    QueryStatus {
-        devices: Vec<PciAddress>,
-    },
-    PrepareForGuest {
-        vm_id: VmId,
-        devices: Vec<PciAddress>,
-    },
-    RestoreToHost {
-        devices: Vec<PciAddress>,
-    },
+impl ObservedGpuOwner {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Host => "Host",
+            Self::Guest => "Passthrough driver",
+            Self::Transitioning => "Being transferred",
+        }
+    }
 }
 
-/// Outcome of a handoff intent after a real adapter exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GpuHandoffOutcome {
+pub struct OwnershipReport {
     pub owner: ObservedGpuOwner,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDirection {
+    ToGuest,
+    ToHost,
+}
+
+impl TransferDirection {
+    pub fn owner(self) -> ObservedGpuOwner {
+        match self {
+            Self::ToGuest => ObservedGpuOwner::Guest,
+            Self::ToHost => ObservedGpuOwner::Host,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRequest {
+    /// Names the transfer in logs. Empty for a preflight.
+    pub operation: String,
+    pub direction: TransferDirection,
+    pub devices: Vec<PciAddress>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightResult {
+    Passed,
+    Warning,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightCheck {
+    pub title: String,
+    pub result: PreflightResult,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferPreflight {
+    pub checks: Vec<PreflightCheck>,
+    /// Present only if DynamicGPU allows the transfer.
+    pub token: Option<String>,
+}
+
+/// How a transfer ended according to DynamicGPU. Veyron still checks the
+/// drivers itself before it believes any of this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferEnd {
+    /// The requested owner has the GPU and its use was verified.
+    Completed { detail: String },
+    /// The transfer failed and the previous owner has a usable GPU again.
+    RolledBack { detail: String },
+    /// The GPU is in another state, or nobody knows.
+    Unknown { detail: String },
+    /// The program was never started.
+    NotStarted { detail: String },
+    /// No result in time. The program keeps running and must not be ended.
+    StillRunning { detail: String },
 }
 
 /// Optional integration port for the independent DynamicGPU project.
@@ -82,14 +147,25 @@ pub struct GpuHandoffOutcome {
 /// Veyron remains a complete VM manager when this port reports absence.
 /// Permanent GPU passthrough does not go through this trait.
 pub trait DynamicGpuIntegration: Send + Sync {
-    fn readiness(&self) -> BackendReadiness;
-
+    /// The last known availability. Never runs DynamicGPU.
     fn availability(&self) -> DynamicGpuAvailability;
 
-    fn capabilities(&self) -> DynamicGpuCapabilities;
+    /// Look for DynamicGPU again. May take seconds.
+    fn probe(&self) -> DynamicGpuAvailability;
 
-    /// Submit a Veyron-level handoff intent.
-    ///
-    /// Phase 1 adapters never contact DynamicGPU and always return an error.
-    fn submit(&self, intent: &GpuHandoffIntent) -> Result<GpuHandoffOutcome>;
+    /// Who has the GPU. Also works with a DynamicGPU that cannot transfer.
+    fn ownership(&self, devices: &[PciAddress]) -> Result<OwnershipReport>;
+
+    /// Ask whether a transfer is possible. Changes nothing.
+    fn preflight(&self, request: &TransferRequest) -> Result<TransferPreflight>;
+
+    /// Transfer the GPU. The lock has to stay taken for as long as the
+    /// DynamicGPU process lives, even if Veyron ends.
+    fn transfer(
+        &self,
+        request: &TransferRequest,
+        token: &str,
+        lock: &TransferLock,
+        progress: &mut dyn FnMut(String),
+    ) -> TransferEnd;
 }

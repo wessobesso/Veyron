@@ -42,7 +42,7 @@ pub struct Check {
 }
 
 impl Check {
-    fn new(title: &str, support: Support, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(title: &str, support: Support, detail: impl Into<String>) -> Self {
         Self {
             title: title.into(),
             support,
@@ -51,7 +51,7 @@ impl Check {
         }
     }
 
-    fn blocking(title: &str, support: Support, detail: impl Into<String>) -> Self {
+    pub(crate) fn blocking(title: &str, support: Support, detail: impl Into<String>) -> Self {
         Self {
             blocks: true,
             ..Self::new(title, support, detail)
@@ -124,12 +124,22 @@ pub struct GpuTarget {
     pub firmware: FirmwareKind,
 }
 
+/// How the GPU leaves the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentMode {
+    /// An administrator binds it to the passthrough driver at boot.
+    Permanent,
+    /// DynamicGPU transfers it when the machine starts and stops.
+    Runtime,
+}
+
 /// A change of one virtual machine definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuChange {
     Assign {
         vm_id: VmId,
         devices: Vec<PciAddress>,
+        mode: AssignmentMode,
     },
     Remove {
         vm_id: VmId,
@@ -177,23 +187,7 @@ pub fn check_gpu(
     checks.extend(check_functions(gpu));
     checks.push(check_display(inventory, gpu, ready));
     checks.push(check_driver(gpu, ready));
-    checks.push(match inventory.vfio {
-        VfioState::Loaded => Check::new(
-            "Passthrough driver",
-            Support::Supported,
-            format!("{VFIO_DRIVER} is loaded."),
-        ),
-        VfioState::Installed => Check::new(
-            "Passthrough driver",
-            Support::Supported,
-            format!("{VFIO_DRIVER} is installed but not loaded."),
-        ),
-        VfioState::Missing => Check::blocking(
-            "Passthrough driver",
-            Support::NeedsConfiguration,
-            format!("The running kernel has no {VFIO_DRIVER} module."),
-        ),
-    });
+    checks.push(check_vfio(inventory));
     if !ready {
         checks.push(check_processes(inventory, gpu));
     }
@@ -225,38 +219,83 @@ pub fn check_gpu(
     checks
 }
 
+/// Judge a machine that is about to receive its GPU through DynamicGPU.
+pub(crate) fn check_transfer_target(
+    gpu: &GpuDevice,
+    target: &GpuTarget,
+    assignments: &PciAssignments,
+) -> Vec<Check> {
+    let mut checks = vec![
+        check_conflict(gpu, target, assignments),
+        check_power(target),
+    ];
+    // A machine that cannot be seen could be running with this GPU.
+    if !assignments.unchecked.is_empty() {
+        checks.push(Check::blocking(
+            "Other virtual machines",
+            Support::Unverified,
+            format!(
+                "Could not check for other machines that use this GPU: {}",
+                assignments.unchecked.join("; ")
+            ),
+        ));
+    }
+    checks
+}
+
+/// Judge whether the host can give up a GPU while it runs.
+pub(crate) fn check_transfer_source(inventory: &GpuInventory, gpu: &GpuDevice) -> Vec<Check> {
+    let mut checks = check_runtime_gpu(inventory, gpu);
+    let taken: Vec<String> = gpu
+        .passthrough_functions()
+        .iter()
+        .filter(|function| function.driver.is_none() || function.is_ready_for_passthrough())
+        .map(|function| {
+            format!(
+                "{} uses {}",
+                function.address,
+                function.driver.as_deref().unwrap_or("no driver")
+            )
+        })
+        .collect();
+    checks.push(if taken.is_empty() {
+        Check::new("Owner", Support::Supported, "The host has the GPU.")
+    } else {
+        Check::blocking(
+            "Owner",
+            Support::NeedsConfiguration,
+            format!(
+                "The host does not have the whole GPU: {}. Runtime switching starts with the GPU on its host drivers.",
+                taken.join(", ")
+            ),
+        )
+    });
+    let mut processes = check_processes(inventory, gpu);
+    processes.blocks = !gpu.processes.is_empty();
+    checks.push(processes);
+    checks
+}
+
+/// What runtime switching needs from the GPU and the host.
+pub(crate) fn check_runtime_gpu(inventory: &GpuInventory, gpu: &GpuDevice) -> Vec<Check> {
+    let mut checks = vec![check_iommu(inventory), check_isolation(inventory, gpu)];
+    checks.extend(check_functions(gpu));
+    checks.push(check_display(inventory, gpu, false));
+    checks.push(check_vfio(inventory));
+    checks.push(check_reset(gpu));
+    checks
+}
+
 /// Judge the combination of a GPU and a virtual machine.
 pub fn check_target(
     gpu: &GpuDevice,
     target: &GpuTarget,
     assignments: &PciAssignments,
 ) -> Vec<Check> {
-    let mut checks = Vec::new();
     let own = |machine: &&VmPciAssignment| {
         machine.vm_id == target.vm_id && machine.connection == target.connection
     };
-    let others: Vec<String> = assignments
-        .machines
-        .iter()
-        .filter(|machine| !own(machine) && machine.uses(gpu))
-        .map(|machine| format!("{} ({})", machine.vm_name, machine.connection))
-        .collect();
-    if others.is_empty() {
-        checks.push(Check::new(
-            "Assignment",
-            Support::Supported,
-            "No other virtual machine that Veyron can see uses this GPU.",
-        ));
-    } else {
-        checks.push(Check::blocking(
-            "Assignment",
-            Support::Unsupported,
-            format!(
-                "Already assigned to {}. A GPU can belong to one virtual machine.",
-                others.join(", ")
-            ),
-        ));
-    }
+    let mut checks = vec![check_conflict(gpu, target, assignments)];
     let occupied = assignments.machines.iter().find(own).filter(|machine| {
         machine.role == GpuRole::DynamicHandoff
             || machine.devices.iter().any(|device| device.in_definition)
@@ -271,22 +310,7 @@ pub fn check_target(
             ),
         ));
     }
-    if target.state == VmPowerState::ShutOff {
-        checks.push(Check::new(
-            "Power state",
-            Support::Supported,
-            format!("{} is powered off.", target.vm_name),
-        ));
-    } else {
-        checks.push(Check::blocking(
-            "Power state",
-            Support::NeedsConfiguration,
-            format!(
-                "{} must be powered off, without a saved state.",
-                target.vm_name
-            ),
-        ));
-    }
+    checks.push(check_power(target));
     if target.chipset == Chipset::I440fx {
         checks.push(Check::new(
             "Chipset",
@@ -309,6 +333,73 @@ pub fn check_target(
         ));
     }
     checks
+}
+
+fn check_conflict(gpu: &GpuDevice, target: &GpuTarget, assignments: &PciAssignments) -> Check {
+    let own = |machine: &&VmPciAssignment| {
+        machine.vm_id == target.vm_id && machine.connection == target.connection
+    };
+    let others: Vec<String> = assignments
+        .machines
+        .iter()
+        .filter(|machine| !own(machine) && machine.uses(gpu))
+        .map(|machine| format!("{} ({})", machine.vm_name, machine.connection))
+        .collect();
+    if others.is_empty() {
+        Check::new(
+            "Assignment",
+            Support::Supported,
+            "No other virtual machine that Veyron can see uses this GPU.",
+        )
+    } else {
+        Check::blocking(
+            "Assignment",
+            Support::Unsupported,
+            format!(
+                "Already assigned to {}. A GPU can belong to one virtual machine.",
+                others.join(", ")
+            ),
+        )
+    }
+}
+
+fn check_power(target: &GpuTarget) -> Check {
+    if target.state == VmPowerState::ShutOff {
+        Check::new(
+            "Power state",
+            Support::Supported,
+            format!("{} is powered off.", target.vm_name),
+        )
+    } else {
+        Check::blocking(
+            "Power state",
+            Support::NeedsConfiguration,
+            format!(
+                "{} must be powered off, without a saved state.",
+                target.vm_name
+            ),
+        )
+    }
+}
+
+fn check_vfio(inventory: &GpuInventory) -> Check {
+    match inventory.vfio {
+        VfioState::Loaded => Check::new(
+            "Passthrough driver",
+            Support::Supported,
+            format!("{VFIO_DRIVER} is loaded."),
+        ),
+        VfioState::Installed => Check::new(
+            "Passthrough driver",
+            Support::Supported,
+            format!("{VFIO_DRIVER} is installed but not loaded."),
+        ),
+        VfioState::Missing => Check::blocking(
+            "Passthrough driver",
+            Support::NeedsConfiguration,
+            format!("The running kernel has no {VFIO_DRIVER} module."),
+        ),
+    }
 }
 
 fn check_iommu(inventory: &GpuInventory) -> Check {
@@ -687,9 +778,9 @@ pub fn require_ready_to_start(
 
 /// The part of the start check that needs only the definition.
 pub fn require_startable_definition(machine: &VmPciAssignment) -> Result<()> {
-    if machine.role == GpuRole::DynamicHandoff {
+    if machine.role == GpuRole::DynamicHandoff && machine.devices.is_empty() {
         return Err(Error::GpuRefused(
-            "dynamic GPU handoff is not available yet, so this virtual machine cannot start".into(),
+            "this virtual machine is marked for runtime switching but has no GPU; remove the mark in the GPUs window".into(),
         ));
     }
     if machine.devices.iter().any(|device| !device.in_definition) {

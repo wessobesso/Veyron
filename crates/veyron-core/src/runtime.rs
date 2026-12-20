@@ -1,6 +1,7 @@
 use crate::error::Result;
+use crate::gpu::journal::TransferJournal;
 use crate::gpu::GpuManager;
-use crate::integration::{DynamicGpuAvailability, DynamicGpuIntegration, GpuHandoffIntent};
+use crate::integration::DynamicGpuIntegration;
 use crate::status::AppStatus;
 use crate::vm::config::VmConfig;
 use crate::vm::VmManager;
@@ -13,6 +14,7 @@ pub struct AppRuntime {
     vms: Box<dyn VmManager>,
     gpus: Box<dyn GpuManager>,
     dynamic_gpu: Box<dyn DynamicGpuIntegration>,
+    transfer_journal: Option<TransferJournal>,
 }
 
 impl AppRuntime {
@@ -25,14 +27,25 @@ impl AppRuntime {
             vms,
             gpus,
             dynamic_gpu,
+            transfer_journal: None,
         }
+    }
+
+    /// Where GPU transfers are recorded. Without it none is ever started.
+    pub fn with_transfer_journal(mut self, journal: TransferJournal) -> Self {
+        self.transfer_journal = Some(journal);
+        self
+    }
+
+    pub(crate) fn transfer_journal(&self) -> Option<&TransferJournal> {
+        self.transfer_journal.as_ref()
     }
 
     pub fn status(&self) -> AppStatus {
         AppStatus {
             virtualization: self.vms.readiness(),
             gpu: self.gpus.readiness(),
-            dynamic_gpu: self.dynamic_gpu.readiness(),
+            dynamic_gpu: self.dynamic_gpu.availability().readiness(),
         }
     }
 
@@ -114,6 +127,7 @@ impl AppRuntime {
         request.validate()?;
         let state = self.vms.power_state(&request.vm_id)?;
         crate::vm::removal::require_removable_state(state)?;
+        self.require_no_open_transfer_of(&request.vm_id)?;
         let preview = self.vms.vm_removal_preview(&request.vm_id)?;
         for path in &request.delete_storage_paths {
             let candidate = preview.storage.iter().find(|item| &item.path == path);
@@ -448,7 +462,9 @@ impl AppRuntime {
     fn ensure_start_is_safe(&self, id: &crate::ids::VmId) -> Result<()> {
         let config = self.vms.get_config(id)?;
         if config.gpu.requires_dynamicgpu() {
-            self.ensure_dynamic_gpu_if_needed(&config)?;
+            return Err(crate::error::Error::GpuRefused(
+                "this virtual machine uses runtime GPU switching; open GPUs and choose Start with GPU, which shows every check first".into(),
+            ));
         }
         if !config.gpu.uses_host_pci_devices() && config.host_pci_devices.is_empty() {
             return Ok(());
@@ -466,7 +482,13 @@ impl AppRuntime {
             })?;
         crate::gpu::passthrough::require_startable_definition(machine)?;
         let inventory = self.gpus.inventory()?;
-        crate::gpu::passthrough::require_ready_to_start(&inventory, machine, &assignments)
+        crate::gpu::passthrough::require_ready_to_start(&inventory, machine, &assignments)?;
+        let devices: Vec<_> = machine
+            .devices
+            .iter()
+            .map(|device| device.address.clone())
+            .collect();
+        self.require_no_open_transfer(&devices)
     }
 
     /// Read the host's GPUs and which virtual machines refer to them.
@@ -492,8 +514,9 @@ impl AppRuntime {
         &self,
         id: &crate::ids::VmId,
         gpu: &crate::ids::PciAddress,
+        mode: crate::gpu::passthrough::AssignmentMode,
     ) -> Result<crate::gpu::passthrough::GpuReview> {
-        use crate::gpu::passthrough::{self, GpuChange, GpuReview, GpuTarget};
+        use crate::gpu::passthrough::{self, AssignmentMode, GpuChange, GpuReview, GpuTarget};
 
         let config = self.vms.get_config(id)?;
         let state = self.vms.power_state(id)?;
@@ -513,10 +536,19 @@ impl AppRuntime {
             firmware: config.firmware,
         };
         let mut checks = passthrough::check_target(device, &target, &assignments);
-        checks.extend(passthrough::check_gpu(&inventory, device, &assignments));
+        match mode {
+            AssignmentMode::Permanent => {
+                checks.extend(passthrough::check_gpu(&inventory, device, &assignments));
+            }
+            AssignmentMode::Runtime => {
+                checks.push(self.check_dynamicgpu(&inventory));
+                checks.extend(passthrough::check_runtime_gpu(&inventory, device));
+            }
+        }
         let change = GpuChange::Assign {
             vm_id: id.clone(),
             devices: device.passthrough_addresses(),
+            mode,
         };
         let preview = match passthrough::first_blocker(&checks) {
             Some(_) => None,
@@ -529,7 +561,10 @@ impl AppRuntime {
             gpu: Some(gpu.clone()),
             checks,
             preview,
-            host_steps: passthrough::host_steps(&inventory, device),
+            host_steps: match mode {
+                AssignmentMode::Permanent => passthrough::host_steps(&inventory, device),
+                AssignmentMode::Runtime => Vec::new(),
+            },
         })
     }
 
@@ -558,6 +593,7 @@ impl AppRuntime {
     /// changed while the review was open. Host drivers are not touched.
     pub fn apply_gpu_review(&self, review: &crate::gpu::passthrough::GpuReview) -> Result<()> {
         use crate::error::Error;
+        use crate::gpu::passthrough::GpuChange;
 
         let outdated = || {
             Error::GpuRefused(
@@ -570,8 +606,11 @@ impl AppRuntime {
         let reviewed = review.preview.as_ref().ok_or_else(|| {
             Error::GpuRefused("this assignment was refused by a compatibility check".into())
         })?;
-        if let Some(gpu) = &review.gpu {
-            let now = self.review_gpu_assignment(review.change.vm_id(), gpu)?;
+        self.require_no_open_transfer_of(review.change.vm_id())?;
+        if let (Some(gpu), GpuChange::Assign { mode, devices, .. }) = (&review.gpu, &review.change)
+        {
+            self.require_no_open_transfer(devices)?;
+            let now = self.review_gpu_assignment(review.change.vm_id(), gpu, *mode)?;
             if let Some(blocker) = crate::gpu::passthrough::first_blocker(&now.checks) {
                 return Err(Error::GpuRefused(
                     blocker.detail.trim_end_matches('.').to_string(),
@@ -587,8 +626,7 @@ impl AppRuntime {
 
     /// Validate, allocate storage, and define a new inactive virtual machine.
     ///
-    /// DynamicGPU is not contacted during creation. Dynamic handoff is stored
-    /// on the VM and enforced later, when start is implemented.
+    /// DynamicGPU is not contacted during creation.
     pub fn create_vm(
         &self,
         mut request: crate::vm::VmCreateRequest,
@@ -875,24 +913,5 @@ impl AppRuntime {
     /// consult this path.
     pub fn dynamic_gpu_required_for(&self, config: &VmConfig) -> bool {
         config.gpu.requires_dynamicgpu()
-    }
-
-    pub fn ensure_dynamic_gpu_if_needed(&self, config: &VmConfig) -> Result<()> {
-        if !self.dynamic_gpu_required_for(config) {
-            return Ok(());
-        }
-
-        match self.dynamic_gpu.availability() {
-            DynamicGpuAvailability::Connected => Ok(()),
-            DynamicGpuAvailability::Absent { reason }
-            | DynamicGpuAvailability::PresentUnconnected { reason } => {
-                Err(crate::error::Error::DynamicGpuUnavailable(reason))
-            }
-        }
-    }
-
-    /// Reserved for later phases. Phase 1 refuses to contact DynamicGPU.
-    pub fn request_dynamic_handoff(&self, intent: &GpuHandoffIntent) -> Result<()> {
-        self.dynamic_gpu.submit(intent).map(|_| ())
     }
 }

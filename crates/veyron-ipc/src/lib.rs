@@ -1,9 +1,9 @@
 //! Service-communication adapters for Veyron.
 //!
-//! DynamicGPU is an independent project. This crate defines Veyron's client
-//! side of that optional integration and currently ships only an absent
-//! adapter. No DynamicGPU transport, command set, or source code is included.
+//! DynamicGPU is an independent project. This crate runs it as a separate
+//! program and reads JSON from it. The contract is described in
+//! docs/DYNAMICGPU_INTEGRATION.md. No DynamicGPU source code is included.
 
-mod absent;
+mod dynamicgpu;
 
-pub use absent::AbsentDynamicGpu;
+pub use dynamicgpu::DynamicGpuProgram;

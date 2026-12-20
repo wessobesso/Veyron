@@ -149,8 +149,34 @@ An automatic return is tried once. After a failure Veyron waits for the user.
 | Start | **Start** in the main window | **Start with GPU** in the GPUs window |
 | Note in the definition | `permanent-passthrough` | `dynamic-handoff` |
 
-Both use `managed='no'`, so libvirt itself never takes a GPU from the host. A GPU belongs to one machine in either mode.
+Both use `managed='no'`, so libvirt itself never takes a GPU from the host. A GPU belongs to one machine in either mode. Once a GPU is assigned, remove it from the machine before you choose the other mode.
 
 ## Files
 
-Veyron keeps the lock, the record, and the output of the last transfer in `$XDG_STATE_HOME/veyron/gpu-transfer/` (normally `~/.local/state/veyron/gpu-transfer/`).
+Veyron keeps the lock, the record, and the output of the last transfer in `$XDG_STATE_HOME/veyron/gpu-transfer/` (normally `~/.local/state/veyron/gpu-transfer/`). Debug builds with simulated hardware use `gpu-transfer-simulated/`.
+
+The lock protects against other windows and other Veyron processes of the same user. Only DynamicGPU can protect against a transfer that somebody starts without Veyron, which is why the contract requires it.
+
+## What is verified
+
+| Operation | Verified with |
+|---|---|
+| Detecting today's DynamicGPU and showing the owner it reports | The real program and the real GPU, reading only |
+| Saving an assignment for runtime switching | Real libvirt with disposable machines and simulated PCI devices |
+| Transfer, progress, rollback, crash, timeout, wrong or missing result | Simulated DynamicGPU and simulated hardware |
+| Return after a refused start, after a stop, on request, and after Veyron was restarted | Simulated DynamicGPU; the stop with a real disposable machine that had no GPU device |
+| Start of a machine after a successful transfer | Automated tests with a simulated hypervisor only |
+| Any transfer of a physical GPU | **Not verified** |
+| A guest that uses the transferred GPU | **Not verified** |
+
+## Try it without hardware
+
+Build in debug mode, create a folder with simulated `sys` and `proc` trees, and set:
+
+```bash
+VEYRON_GPU_TEST_ROOT=/path/to/folder \
+VEYRON_DYNAMICGPU=$PWD/crates/veyron-ipc/simulation/dynamicgpu \
+SIMULATION=rolls-back cargo run -p veyron
+```
+
+`SIMULATION` is empty for a transfer that works. The script lists the other scenarios. A machine never starts with simulated hardware, so **Start with GPU** always ends with the return of the GPU.

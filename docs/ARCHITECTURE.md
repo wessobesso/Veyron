@@ -1,6 +1,6 @@
 # Veyron architecture
 
-Veyron is an open-source Linux desktop virtualization manager using QEMU/KVM through libvirt. Phases 1–13 implement the application architecture, VM lifecycle and configuration, storage and networking, hardware settings, safe removal, and virtual NVMe storage. Phase 14 supports limited, verified live VirtIO disk and network interface attachment; Phase 15 adds offline VirtIO-FS shared-folder settings and guest agent reporting. Phase 16 adds GPU inventory and permanent GPU assignment. GPU ownership changes and DynamicGPU integration remain deferred.
+Veyron is an open-source Linux desktop virtualization manager using QEMU/KVM through libvirt. Phases 1–13 implement the application architecture, VM lifecycle and configuration, storage and networking, hardware settings, safe removal, and virtual NVMe storage. Phase 14 supports limited, verified live VirtIO disk and network interface attachment; Phase 15 adds offline VirtIO-FS shared-folder settings and guest agent reporting. Phase 16 adds GPU inventory and permanent GPU assignment. Phase 17 adds runtime switching through DynamicGPU, described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 
 Related documents:
 
@@ -13,7 +13,7 @@ Related documents:
 - The hypervisor path is QEMU/KVM through libvirt.
 - Both `qemu:///session` and `qemu:///system` are supported.
 - Veyron saves permanent GPU assignments in VM definitions. Host GPU isolation and driver binding are not managed here, and Veyron refuses to start guests whose GPU is not ready.
-- DynamicGPU handoff is not implemented; it remains a final major phase after general VM management and a published interface.
+- Runtime switching is requested from DynamicGPU through a versioned command interface. The current DynamicGPU does not implement it, so every transfer is refused.
 - New VMs default to Q35 and UEFI, with advanced configuration available.
 - Console support includes SPICE and VNC. Looking Glass remains a separate future feature for guests that have independently configured passthrough and shared memory.
 - The UI follows familiar VirtualBox desktop patterns and is implemented independently.
@@ -36,7 +36,7 @@ Related documents:
 - Overwriting existing virtual network definitions
 - Deleting a virtual network that still has connected guests
 - Binding, unbinding, or resetting PCI devices
-- Implementing a DynamicGPU protocol, CLI wrapper, or copied DynamicGPU code
+- Copied or linked DynamicGPU code
 - Running a privileged helper or resident service
 
 ## System context
@@ -57,7 +57,7 @@ Related documents:
                     system                    proprietary)
 ```
 
-DynamicGPU remains a separate repository and licensing domain. Veyron talks to it only through the `DynamicGpuIntegration` port. The current adapter is `AbsentDynamicGpu`.
+DynamicGPU remains a separate repository and licensing domain. Veyron talks to it only through the `DynamicGpuIntegration` port. The adapter is `DynamicGpuProgram`, which runs the program and reads JSON.
 
 ## Crate boundaries
 
@@ -86,19 +86,13 @@ Read-only host GPU inventory from sysfs and procfs (`SysfsGpuManager`): PCI func
 
 Debug builds read `VEYRON_GPU_TEST_ROOT`, a folder with simulated `sys` and `proc` trees. The inventory is then marked as simulated and cannot be used to start a VM.
 
-Runtime unbind/rebind of a GPU that the host is using belongs to DynamicGPU when a VM is explicitly configured for dynamic handoff.
+Runtime unbind/rebind of a GPU that the host is using belongs to DynamicGPU, for VMs that are set up for runtime switching. The order of transfer and start, the record of an open transfer, and the check of the result live in `veyron-core` (`gpu::handoff` and `gpu::journal`).
 
 ### `veyron-ipc`
 
-Service communication. Today that is the optional DynamicGPU client side.
+Service communication: the client for the `dynamicgpu integration` commands. It finds the program, checks its version, runs it, and turns its output into results that the core can judge. Reads have a time limit. A transfer is never ended, and it keeps the lock if Veyron ends first.
 
-Veyron-level intents already exist:
-
-- query GPU ownership status
-- prepare a GPU for a guest
-- restore a GPU to the host
-
-These intents describe Veyron’s needs. They are not a DynamicGPU API. Transport, command names, authentication, and message formats will be taken from DynamicGPU’s published interface when it exists.
+The contract is Veyron's proposal and is described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md). With a DynamicGPU that lacks it, the adapter reads only `diagnostics --format json` to show the owner.
 
 ### `veyron`
 
@@ -161,7 +155,7 @@ Veyron owns the lifecycle. libvirt is the execution backend. DynamicGPU never st
 |---|---|---|
 | Create / define | Veyron + `veyron-virt` | Wizard or expert settings produce a `VmConfig` |
 | Reconfigure | Veyron | Offline changes always allowed; live changes only where libvirt and the guest support them |
-| Start | `veyron-virt` | VMs with a host GPU are checked first; VMs marked for dynamic handoff are refused |
+| Start | `veyron-virt` | VMs with a host GPU are checked first; VMs with runtime switching start only from the GPUs window |
 | Pause / resume | `veyron-virt` | |
 | ACPI shutdown | `veyron-virt` | Preferred stop path |
 | Force off | `veyron-virt` | Confirmed fallback |
@@ -175,7 +169,7 @@ Storage lifecycle is also Veyron’s:
 - attach and eject installation media
 - keep disk files in a per-user or administrator-chosen machine folder
 
-Phase 6 starts, pauses, resumes, shuts down, and force-stops existing virtual machines. ACPI shutdown never falls through to force stop. Force stop requires explicit confirmation and uses libvirt domain destroy, not `virsh`. Start refuses guests whose definition or stored assignment requires host GPU or PCI devices, because Veyron does not bind GPUs or contact DynamicGPU.
+Phase 6 starts, pauses, resumes, shuts down, and force-stops existing virtual machines. ACPI shutdown never falls through to force stop. Force stop requires explicit confirmation and uses libvirt domain destroy, not `virsh`. Start refuses guests whose host GPU is not ready or that need a transfer first.
 
 Phase 8 edits inactive domain definitions. Settings load from `VIR_DOMAIN_XML_INACTIVE`. Supported fields are applied surgically so unknown XML, metadata, PCI host devices, and existing disk volume paths stay intact. Saves require confirmation, refuse running guests, and use libvirt define with validation. Existing disk volumes are never created, overwritten, or deleted by the settings path.
 
@@ -255,15 +249,16 @@ Emulated or permanent-passthrough VM:
 4. Start the domain through libvirt.
 5. Open the configured console path if requested.
 
-Dynamic-handoff VM (planned, not implemented; such a VM is refused today):
+VM with runtime switching (**Start with GPU**):
 
-1. Validate `VmConfig` and confirm the VM is explicitly set to dynamic handoff.
-2. Confirm DynamicGPU is available through `DynamicGpuIntegration`.
-3. Submit the Veyron prepare-for-guest intent.
-4. Start the domain only after handoff succeeds.
-5. On stop, ask DynamicGPU to restore the GPU to the host.
+1. Take the lock, and refuse if another transfer is open.
+2. Check the VM, the GPU, the host displays, and the programs that use the GPU. Run the preflight of DynamicGPU.
+3. Record the present drivers, then let DynamicGPU transfer the GPU.
+4. Continue only if DynamicGPU reports a usable GPU and Veyron sees every function on `vfio-pci` and no lost host display.
+5. Start the domain. If that fails, return the GPU and check that too.
+6. When the VM stops, return the GPU to the host and delete the record.
 
-If DynamicGPU is missing, step 2 fails and the VM does not start. Other VMs remain manageable.
+If DynamicGPU is missing, step 2 fails and nothing changes. Other VMs remain manageable.
 
 ## GPU assignment modes
 
@@ -271,7 +266,7 @@ If DynamicGPU is missing, step 2 fails and the VM does not start. Other VMs rema
 |---|---|---|---|---|
 | Emulated display | Default | Not applicable | `veyron-virt` presents virtio/VGA/QXL/ramfb | No |
 | Permanent passthrough | Administrator or user assigns a host GPU that stays with VFIO/the VM | Host/boot or administrator configuration | `veyron-virt` adds PCI devices to the definition | No |
-| Dynamic handoff (planned) | User explicitly enables it for that VM | DynamicGPU | `veyron-virt` attaches devices after handoff | Yes, for that VM only |
+| Runtime switching | User explicitly enables it for that VM | DynamicGPU, at each start | `veyron-virt` adds PCI devices to the definition | Yes, for that VM only |
 
 ### Emulated display
 
@@ -293,15 +288,11 @@ The GPU is dedicated to passthrough use. Veyron inventories the device, checks i
 
 Clones, imports, and VMs made from templates do not inherit the GPU.
 
-### Dynamic handoff (planned)
+### Runtime switching
 
-This mode is not implemented. The GPU may belong to the host desktop while idle and to the guest while the VM runs. The user must explicitly select this mode. Veyron is then meant to do the following:
+The host has the GPU while the VM is off, and the guest has it while the VM runs. The definition is the same as for permanent passthrough, with `managed='no'`, and carries the note `dynamic-handoff`. DynamicGPU owns the transition; Veyron keeps the start, the stop, and the proof of the result. Failures, recovery, and what has been verified are in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 
-- treats DynamicGPU as the owner of the ownership transition
-- keeps VM start/stop ownership
-- restores host ownership after the guest stops, through the same integration port
-
-Dynamic handoff is never implied by permanent passthrough, and never enabled globally for every VM.
+Runtime switching is never implied by permanent passthrough, and never enabled globally for every VM.
 
 ## Veyron and DynamicGPU boundary
 
@@ -310,7 +301,7 @@ Dynamic handoff is never implied by permanent passthrough, and never enabled glo
 | VM create, configure, storage, start, stop | Owns | Out of scope for Veyron’s product |
 | Emulated graphics | Owns | No |
 | Permanent GPU passthrough | Owns | No |
-| Live host ↔ guest GPU ownership transfer | Requests, only for VMs configured for dynamic handoff | Owns, once an interface is published |
+| Live host ↔ guest GPU ownership transfer | Requests and checks, only for VMs with runtime switching | Owns |
 | Desktop UI for VM management | Owns | Independent |
 | Licensing | GPL-3.0-or-later | Proprietary, separate project |
 | Source tree | This repository | Separate repository |
@@ -318,13 +309,12 @@ Dynamic handoff is never implied by permanent passthrough, and never enabled glo
 Integration rules:
 
 - Veyron must function fully without DynamicGPU.
-- DynamicGPU is contacted only for VMs explicitly configured for dynamic handoff, plus optional availability display.
-- `veyron-ipc` is the only crate that may later speak DynamicGPU’s interface.
-- Until DynamicGPU publishes that interface, the adapter remains absent/unconnected.
-- Veyron does not guess CLI flags, sockets, D-Bus names, or message schemas.
+- DynamicGPU is run only by the GPUs window, to show its state, and for VMs with runtime switching.
+- `veyron-ipc` is the only crate that speaks DynamicGPU’s interface.
+- An unknown version or an incomplete answer is refused.
 - DynamicGPU is not linked into the Veyron binary.
 
-Observed DynamicGPU state at the time of this design: independent workspace, CLI-oriented discovery and reset diagnostics, no published handoff API.
+DynamicGPU today: discovery and reset diagnostics, no transfer and no interface for other programs.
 
 ## Guest display and console plan
 
@@ -358,7 +348,7 @@ The manager is a desktop process. There is no Veyron daemon in the current plan.
 
 Ports stay synchronous at the boundary. Blocking libvirt calls run on a worker thread, and results return to the Slint event loop so the window stays responsive.
 
-Idle behavior stays quiet: no continuous GPU polling, and no DynamicGPU traffic unless a dynamic-handoff VM needs it.
+Idle behavior stays quiet: no continuous GPU polling, and DynamicGPU runs only for the GPUs window. While a VM has a transferred GPU, its power state is read every five seconds.
 
 ## Dependency policy
 
@@ -380,8 +370,8 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU remains 
 2. Hypervisor: QEMU/KVM through libvirt.
 3. Connections: both `qemu:///session` and `qemu:///system`.
 4. Permanent passthrough is independent of DynamicGPU.
-5. Dynamic handoff is opt-in per VM.
-6. DynamicGPU protocol is not invented here.
+5. Runtime switching is opt-in per VM.
+6. DynamicGPU is a separate program with a versioned JSON interface.
 7. Default machine: Q35 + UEFI.
 8. Consoles: SPICE, VNC, and optional Looking Glass.
 
@@ -391,7 +381,7 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU remains 
 2. Copyright holder name for GPL notices and the About box.
 3. First-run packaging: continue with `cargo run`, or add a `.desktop` file in the next UI milestone.
 4. Whether Looking Glass is launched by Veyron or only documented as an external viewer in the first console milestone.
-5. Exact DynamicGPU interface, which remains unpublished.
+5. Whether DynamicGPU adopts the proposed interface, and whether the target laptop can ever transfer its GPU without a restart.
 6. Whether a privileged helper will be needed for system libvirt or VFIO checks on the target distributions.
 
 ## Remaining implementation milestones
@@ -405,4 +395,4 @@ These milestones start after this design phase. They keep the current crate boun
 5. **Console and guest integration** — embed the verified SPICE/VNC client in the desktop UI, and test clipboard and resizing with Windows and Wayland guests.
 6. **General usability** — address concrete gaps in VM workflows and operation feedback, based on the current UI/backend audit; retain unavailable states for unverified functionality.
 7. **GPU management** — inventory and permanent assignment in Phase 16. A guest start with a physical GPU still has to be tested on suitable hardware.
-8. **DynamicGPU integration** — Phase 17, the final phase, after an integration interface is available.
+8. **DynamicGPU integration** — Phase 17. Veyron's side is complete and tested with simulated hardware. A transfer of a physical GPU needs a DynamicGPU that implements the interface.

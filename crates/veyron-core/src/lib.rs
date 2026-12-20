@@ -36,7 +36,6 @@ pub use status::{AppStatus, BackendKind, BackendReadiness};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::assignment::GpuAssignment;
     use crate::gpu::device::GpuRole;
     use crate::ids::{PciAddress, VmId};
     use crate::vm::config::VmConfig;
@@ -299,29 +298,35 @@ mod tests {
     }
 
     impl integration::DynamicGpuIntegration for AbsentDynamicGpu {
-        fn readiness(&self) -> BackendReadiness {
-            BackendReadiness::Unavailable {
-                reason: "DynamicGPU is optional and not connected".into(),
-            }
-        }
-
         fn availability(&self) -> integration::DynamicGpuAvailability {
             integration::DynamicGpuAvailability::Absent {
-                reason: "DynamicGPU is optional and not connected".into(),
+                reason: "DynamicGPU is optional and not installed".into(),
             }
         }
 
-        fn capabilities(&self) -> integration::DynamicGpuCapabilities {
-            integration::DynamicGpuCapabilities::unknown()
+        fn probe(&self) -> integration::DynamicGpuAvailability {
+            self.availability()
         }
 
-        fn submit(
+        fn ownership(&self, _: &[PciAddress]) -> Result<integration::OwnershipReport> {
+            Err(Error::DynamicGpuUnavailable("absent".into()))
+        }
+
+        fn preflight(
             &self,
-            _intent: &integration::GpuHandoffIntent,
-        ) -> Result<integration::GpuHandoffOutcome> {
-            Err(Error::DynamicGpuUnavailable(
-                "DynamicGPU is optional and not connected".into(),
-            ))
+            _: &integration::TransferRequest,
+        ) -> Result<integration::TransferPreflight> {
+            Err(Error::DynamicGpuUnavailable("absent".into()))
+        }
+
+        fn transfer(
+            &self,
+            _: &integration::TransferRequest,
+            _: &str,
+            _: &gpu::journal::TransferLock,
+            _: &mut dyn FnMut(String),
+        ) -> integration::TransferEnd {
+            unreachable!("an absent DynamicGPU must never be asked")
         }
     }
 
@@ -339,7 +344,6 @@ mod tests {
         let config = VmConfig::new(VmId::new("vm-1"), "plain");
         config.validate().unwrap();
         assert!(!runtime.dynamic_gpu_required_for(&config));
-        runtime.ensure_dynamic_gpu_if_needed(&config).unwrap();
     }
 
     #[test]
@@ -350,10 +354,7 @@ mod tests {
         config.gpu.host_devices = vec![PciAddress::new(0, 2, 0, 0)];
         config.validate().unwrap();
         assert!(runtime.dynamic_gpu_required_for(&config));
-        assert!(matches!(
-            runtime.ensure_dynamic_gpu_if_needed(&config),
-            Err(Error::DynamicGpuUnavailable(_))
-        ));
+        assert!(!runtime.dynamic_gpu().availability().is_usable());
     }
 
     #[test]
@@ -378,6 +379,8 @@ mod tests {
     struct MemoryVms {
         state: std::sync::Mutex<vm::VmPowerState>,
         gpu: bool,
+        assignments: Vec<gpu::passthrough::VmPciAssignment>,
+        start_fails: bool,
     }
 
     impl MemoryVms {
@@ -385,6 +388,8 @@ mod tests {
             Self {
                 state: std::sync::Mutex::new(state),
                 gpu,
+                assignments: Vec::new(),
+                start_fails: false,
             }
         }
 
@@ -431,6 +436,14 @@ mod tests {
 
         fn get_config(&self, id: &VmId) -> Result<VmConfig> {
             let mut config = VmConfig::new(id.clone(), "memory");
+            if let Some(machine) = self.assignments.iter().find(|item| item.vm_id == *id) {
+                config.gpu.role = machine.role;
+                config.gpu.host_devices = machine
+                    .devices
+                    .iter()
+                    .map(|device| device.address.clone())
+                    .collect();
+            }
             if self.gpu {
                 config.gpu.role = GpuRole::PermanentPassthrough;
                 config.gpu.host_devices = vec![PciAddress::new(0, 2, 0, 0)];
@@ -472,8 +485,23 @@ mod tests {
         }
 
         fn start_vm(&self, _id: &VmId) -> Result<()> {
+            if self.start_fails {
+                return Err(Error::Hypervisor("no memory".into()));
+            }
             *self.state.lock().unwrap() = vm::VmPowerState::Running;
             Ok(())
+        }
+
+        fn pci_assignments(&self) -> Result<gpu::passthrough::PciAssignments> {
+            if self.assignments.is_empty() {
+                return Err(Error::Unimplemented("pci_assignments"));
+            }
+            let mut machines = self.assignments.clone();
+            machines[0].state = self.current();
+            Ok(gpu::passthrough::PciAssignments {
+                machines,
+                unchecked: Vec::new(),
+            })
         }
 
         fn shutdown_vm(&self, _id: &VmId) -> Result<()> {
@@ -861,6 +889,8 @@ mod tests {
         }
     }
 
+    mod handoff;
+
     fn memory_runtime(state: vm::VmPowerState, gpu: bool) -> AppRuntime {
         AppRuntime::new(
             Box::new(MemoryVms::new(state, gpu)),
@@ -1218,11 +1248,10 @@ mod tests {
 
     #[test]
     fn permanent_passthrough_does_not_require_dynamicgpu() {
-        let runtime = runtime();
         let mut config = VmConfig::new(VmId::new("vm-3"), "isolated-gpu");
         config.gpu.role = GpuRole::PermanentPassthrough;
         config.gpu.host_devices = vec![PciAddress::new(0, 2, 0, 0)];
         config.validate().unwrap();
-        runtime.ensure_dynamic_gpu_if_needed(&config).unwrap();
+        assert!(!runtime().dynamic_gpu_required_for(&config));
     }
 }

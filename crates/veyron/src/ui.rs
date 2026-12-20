@@ -582,6 +582,8 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
     );
     bind_clone_window(&window, &preferences, &clone, Arc::clone(&state));
     bind_settings_window(&window, &preferences, &settings, Arc::clone(&state));
+    // Lives as long as the event loop, or a stopped machine keeps its GPU.
+    let _gpu_watch;
     {
         let state_for_selection = Arc::clone(&state);
         let selection = Arc::new(move || {
@@ -620,7 +622,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
             }
         });
         let state_for_gpus = Arc::clone(&state);
-        let gpu_window = crate::gpu_ui::bind(
+        let (gpu_window, watch) = crate::gpu_ui::bind(
             &window,
             &gpus,
             &gpu_review,
@@ -637,6 +639,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
             }),
             refresh_inventory.clone(),
         );
+        _gpu_watch = watch;
         lock_state(&state).gpu_window = Some(gpu_window);
         bind_portability_windows(
             &import,

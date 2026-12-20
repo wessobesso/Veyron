@@ -59,7 +59,9 @@ export component HelpWindow inherits Window {
                 VerticalLayout {
                     spacing: 2px;
                     Text { text: "GPUs"; color: Palette.foreground; font-weight: 600; }
-                    MutedText { text: "GPUs lists the graphics processors of this computer and why each can or cannot be assigned. An assignment is permanent and belongs to one powered-off machine. Saving it changes only the definition of that machine. The host driver must be replaced by vfio-pci before the machine can start, which an administrator has to set up. A saved assignment is no proof that the GPU works in the guest."; }
+                    MutedText { text: "GPUs lists the graphics processors of this computer and why each can or cannot be assigned. A GPU belongs to one powered-off machine. Saving an assignment changes only the definition of that machine. For permanent passthrough, the host driver must be replaced by vfio-pci before the machine can start, which an administrator has to set up. A saved assignment is no proof that the GPU works in the guest."; }
+                    Text { text: "Runtime switching"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "With runtime switching the host keeps the GPU until you choose Start with GPU in the GPUs window, and receives it again when the machine stops. This needs a DynamicGPU that can transfer the GPU on this computer. If the state of a GPU is not verified, choose Return GPU to host. If that is refused, restart the computer."; }
                 }
                 VerticalLayout {
                     spacing: 2px;

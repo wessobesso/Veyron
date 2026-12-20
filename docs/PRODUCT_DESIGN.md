@@ -10,7 +10,7 @@ DynamicGPU remains a separate proprietary project and an optional integration.
 - Provide configuration depth comparable to a mature desktop hypervisor.
 - Remain usable without DynamicGPU.
 - Offer permanent GPU passthrough as a Veyron feature.
-- Offer dynamic GPU handoff only when a VM is explicitly configured for it and DynamicGPU is available.
+- Offer dynamic GPU handoff only when a VM is explicitly configured for it and DynamicGPU can transfer the GPU.
 - Keep the UI lightweight and responsive.
 
 ## Primary window
@@ -116,7 +116,7 @@ Settings uses a category list on the left and a form on the right. Categories ar
 | Shared folders | Offline VirtIO-FS host directory mappings, read-only/read-write access, guest mount tags; guest-side mounting remains the user's responsibility |
 | User interface | Mini-toolbar and console window options later |
 | Passthrough | Permanent GPU assignment, in the separate GPUs window |
-| Dynamic GPU | Not offered before Phase 17 |
+| Runtime switching | In the GPUs window, if DynamicGPU can transfer the GPU |
 
 GPU assignment has its own window, because it depends on the GPU, the virtual machine, and all other machines at once:
 
@@ -160,11 +160,13 @@ Console windows stay separate from the manager window so the manager remains res
 The UI treats DynamicGPU as an optional capability:
 
 - If DynamicGPU is absent, the manager still lists VMs, creates VMs, and can configure permanent passthrough.
-- Dynamic handoff is not offered until it is implemented.
-- Start of a dynamic-handoff VM fails closed with a clear message.
+- The GPUs window shows whether runtime switching is available, why not, who owns the GPU according to DynamicGPU, and whether a transfer is open.
+- The row with **Assign for runtime switching**, **Start with GPU**, and **Return GPU to host** appears only if DynamicGPU can transfer, a VM is set up for it, or a GPU is still away.
+- The main **Start** refuses such a VM and names the GPUs window. A transfer always needs its own confirmation.
+- The user sees each step while it runs. A result is called successful only after Veyron checked the drivers. Nothing claims that the guest can use the GPU.
 - Permanent passthrough never routes through DynamicGPU controls.
 
-Veyron does not present invented DynamicGPU commands, sockets, or protocol fields. When DynamicGPU publishes an interface, the UI consumes availability and handoff results through Veyron’s integration port.
+If the state of a GPU is not verified, the window keeps saying so until the GPU has been returned. See [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 
 ## Responsiveness and resource use
 
@@ -181,4 +183,4 @@ Veyron may follow widely known desktop hypervisor interaction patterns: sidebar,
 
 ## Current UI status
 
-Phases 11–15 add USB, TPM, Secure Boot, advanced hardware, safe VM removal, virtual NVMe, limited live disk and network interface attachment, and offline VirtIO-FS shared-folder settings. Shared-folder paths and tags appear in the settings review before saving; the host must have `virtiofsd`, and the guest must support and mount VirtIO-FS. Settings changes other than the verified live disk and NIC attachment paths are offline. Live NIC attachment is offered in the Network window for running guests, after confirmation. Live disk and NIC removal, live USB changes, and live CPU/memory changes remain unavailable. Phase 16 adds the GPUs window for permanent assignment.
+Phases 11–15 add USB, TPM, Secure Boot, advanced hardware, safe VM removal, virtual NVMe, limited live disk and network interface attachment, and offline VirtIO-FS shared-folder settings. Shared-folder paths and tags appear in the settings review before saving; the host must have `virtiofsd`, and the guest must support and mount VirtIO-FS. Settings changes other than the verified live disk and NIC attachment paths are offline. Live NIC attachment is offered in the Network window for running guests, after confirmation. Live disk and NIC removal, live USB changes, and live CPU/memory changes remain unavailable. Phase 16 adds the GPUs window for permanent assignment. Phase 17 adds runtime switching to it.

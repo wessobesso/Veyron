@@ -47,7 +47,7 @@ component CheckList inherits VerticalLayout {
             }
             StatusBadge { text: check.status; kind: check.kind; }
             if check.blocks: Text {
-                text: "Prevents assignment";
+                text: "Prevents this";
                 color: Palette.foreground;
                 font-size: 12px;
                 vertical-alignment: center;
@@ -103,6 +103,11 @@ export component GpuWindow inherits Window {
     in property <[DetailEntry]> gpu-functions: [];
     in property <[CheckItem]> gpu-checks: [];
     in property <[DetailEntry]> gpu-machines: [];
+    in property <[DetailEntry]> runtime-details: [];
+    in property <bool> runtime-visible: false;
+    in property <bool> runtime-assign-enabled: false;
+    in property <bool> runtime-start-enabled: false;
+    in property <bool> runtime-return-enabled: false;
     in property <[string]> machine-names: [];
     in-out property <int> selected-machine: -1;
     in property <bool> assign-enabled: false;
@@ -114,6 +119,9 @@ export component GpuWindow inherits Window {
     callback refresh-requested();
     callback assign-requested();
     callback remove-requested();
+    callback runtime-assign-requested();
+    callback runtime-start-requested();
+    callback runtime-return-requested();
     callback close-requested();
 
     changed theme-index => { root.apply-theme(); }
@@ -141,7 +149,7 @@ export component GpuWindow inherits Window {
         }
 
         MutedText {
-            text: "Assign a host GPU to one virtual machine permanently. Veyron only changes the definition of the machine. It never changes host drivers, and a detected GPU is not necessarily usable in a guest.";
+            text: "Assign a host GPU to one virtual machine. Veyron itself never changes host drivers; only DynamicGPU can move a GPU while the computer runs. A detected GPU is not necessarily usable in a guest.";
         }
         MutedText { text: root.host-summary; }
 
@@ -177,12 +185,20 @@ export component GpuWindow inherits Window {
                         padding: 14px;
                         spacing: 10px;
 
-                        SectionTitle { text: "Compatibility"; font-size: 15px; }
+                        SectionTitle { text: "Permanent passthrough"; font-size: 15px; }
                         CheckList { checks: root.gpu-checks; }
 
                         SectionTitle { text: "Virtual machines"; font-size: 15px; }
                         VerticalLayout {
                             for entry in root.gpu-machines: DetailRow {
+                                label: entry.label;
+                                value: entry.value;
+                            }
+                        }
+
+                        SectionTitle { text: "Runtime switching"; font-size: 15px; }
+                        VerticalLayout {
+                            for entry in root.runtime-details: DetailRow {
                                 label: entry.label;
                                 value: entry.value;
                             }
@@ -219,7 +235,7 @@ export component GpuWindow inherits Window {
                 width: 280px;
                 model: root.machine-names;
                 current-index <=> root.selected-machine;
-                enabled: !root.busy && root.machine-names.length > 0;
+                enabled: !root.busy && root.machine-names.length > 1;
                 selected(value) => { root.machine-selected(self.current-index); }
             }
             Button {
@@ -231,6 +247,30 @@ export component GpuWindow inherits Window {
                 text: "Remove GPU from machine…";
                 enabled: root.remove-enabled && !root.busy;
                 clicked => { root.remove-requested(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if root.runtime-visible && root.gpus.length > 0: HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Runtime switching";
+                color: Palette.foreground;
+                vertical-alignment: center;
+            }
+            Button {
+                text: "Assign for runtime switching…";
+                enabled: root.runtime-assign-enabled && !root.busy;
+                clicked => { root.runtime-assign-requested(); }
+            }
+            Button {
+                text: "Start with GPU…";
+                enabled: root.runtime-start-enabled && !root.busy;
+                clicked => { root.runtime-start-requested(); }
+            }
+            Button {
+                text: "Return GPU to host…";
+                enabled: root.runtime-return-enabled && !root.busy;
+                clicked => { root.runtime-return-requested(); }
             }
             Rectangle { horizontal-stretch: 1; }
         }

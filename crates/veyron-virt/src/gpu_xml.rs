@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use veyron_core::error::{Error, Result};
 use veyron_core::gpu::device::GpuRole;
-use veyron_core::gpu::passthrough::AssignedPciDevice;
+use veyron_core::gpu::passthrough::{AssignedPciDevice, AssignmentMode};
 use veyron_core::ids::PciAddress;
 
 use crate::domain_xml::VEYRON_NS;
@@ -17,6 +17,12 @@ use crate::settings_xml::{
 use crate::xml::parse_hostdev_source;
 
 const PERMANENT: &str = "permanent-passthrough";
+const RUNTIME: &str = "dynamic-handoff";
+
+/// Modes that Veyron writes itself.
+fn is_own_mode(xml: &str) -> bool {
+    matches!(stored_mode(xml).as_deref(), Some(PERMANENT | RUNTIME))
+}
 
 /// A changed definition and the parts that differ.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,7 +41,7 @@ pub fn fingerprint(xml: &str) -> u64 {
 
 pub fn role(xml: &str) -> GpuRole {
     match stored_mode(xml).as_deref() {
-        Some("dynamic-handoff") => GpuRole::DynamicHandoff,
+        Some(RUNTIME) => GpuRole::DynamicHandoff,
         Some(PERMANENT) => GpuRole::PermanentPassthrough,
         _ if !pci_hostdevs(xml).is_empty() => GpuRole::PermanentPassthrough,
         _ => GpuRole::Emulated,
@@ -45,7 +51,7 @@ pub fn role(xml: &str) -> GpuRole {
 /// Veyron saved the devices that are in the definition.
 pub fn saved_by_veyron(xml: &str) -> bool {
     let noted = noted_devices(xml);
-    stored_mode(xml).as_deref() == Some(PERMANENT)
+    is_own_mode(xml)
         && pci_hostdevs(xml).iter().all(|block| {
             parse_hostdev_source(block).is_some_and(|address| noted.contains(&address))
         })
@@ -76,7 +82,7 @@ pub fn assigned_devices(xml: &str) -> Vec<AssignedPciDevice> {
 }
 
 /// Add every function of a GPU.
-pub fn assign(xml: &str, functions: &[PciAddress]) -> Result<GpuEdit> {
+pub fn assign(xml: &str, functions: &[PciAddress], mode: AssignmentMode) -> Result<GpuEdit> {
     if functions.is_empty() {
         return Err(Error::InvalidConfig(
             "a GPU assignment needs at least one PCI function".into(),
@@ -124,7 +130,14 @@ pub fn assign(xml: &str, functions: &[PciAddress]) -> Result<GpuEdit> {
     }
     let devices = first_element(xml, "devices").ok_or_else(missing_devices)?;
     let updated = xml.replacen(devices, &insert_into_devices(devices, &added)?, 1);
-    let (updated, old_note, new_note) = set_note(&updated, PERMANENT, functions)?;
+    let (updated, old_note, new_note) = set_note(
+        &updated,
+        match mode {
+            AssignmentMode::Permanent => PERMANENT,
+            AssignmentMode::Runtime => RUNTIME,
+        },
+        functions,
+    )?;
     Ok(GpuEdit {
         xml: updated,
         added: format!("{new_note}\n{added}"),
@@ -134,7 +147,7 @@ pub fn assign(xml: &str, functions: &[PciAddress]) -> Result<GpuEdit> {
 
 /// Remove a GPU that Veyron assigned. Other devices are never touched.
 pub fn remove(xml: &str) -> Result<GpuEdit> {
-    if stored_mode(xml).as_deref() != Some(PERMANENT) || !saved_by_veyron(xml) {
+    if !saved_by_veyron(xml) {
         return Err(Error::GpuRefused(
             "this GPU assignment was not saved by Veyron, so Veyron does not change it".into(),
         ));
@@ -175,7 +188,7 @@ pub fn without_host_pci(xml: &str) -> String {
     for block in pci_hostdevs(xml) {
         updated = cut(&updated, block);
     }
-    if stored_mode(xml).as_deref() == Some(PERMANENT) {
+    if is_own_mode(xml) {
         if let Ok((changed, _, _)) = set_note(&updated, "emulated", &[]) {
             updated = changed;
         }
@@ -352,7 +365,7 @@ mod tests {
 
     #[test]
     fn a_gpu_is_added_without_letting_libvirt_detach_it() {
-        let edit = assign(Q35, &gpu()).unwrap();
+        let edit = assign(Q35, &gpu(), AssignmentMode::Permanent).unwrap();
         verify(&edit.xml, &gpu()).unwrap();
         assert!(saved_by_veyron(&edit.xml));
         assert_eq!(role(&edit.xml), GpuRole::PermanentPassthrough);
@@ -367,12 +380,12 @@ mod tests {
             .contains("bus='0x03' slot='0x00' function='0x1'/>"));
         assert!(edit.xml.contains("type='usb' managed='yes'"));
         assert!(edit.removed.is_empty());
-        assert!(assign(&edit.xml, &gpu()).is_err());
+        assert!(assign(&edit.xml, &gpu(), AssignmentMode::Permanent).is_err());
     }
 
     #[test]
     fn removing_a_gpu_restores_the_devices() {
-        let assigned = assign(Q35, &gpu()).unwrap().xml;
+        let assigned = assign(Q35, &gpu(), AssignmentMode::Permanent).unwrap().xml;
         let edit = remove(&assigned).unwrap();
         verify(&edit.xml, &[]).unwrap();
         assert_eq!(role(&edit.xml), GpuRole::Emulated);
@@ -380,7 +393,7 @@ mod tests {
         assert!(edit.removed.contains("0000:02:00.1"));
         assert!(edit.removed.contains("managed='no'"));
         // The port that became free is used again instead of adding another.
-        let again = assign(&edit.xml, &gpu()).unwrap();
+        let again = assign(&edit.xml, &gpu(), AssignmentMode::Permanent).unwrap();
         assert!(!again.added.contains("<controller"));
         assert!(again.added.contains("bus='0x03'"));
     }
@@ -400,7 +413,7 @@ mod tests {
         assert!(devices[0].managed && devices[0].in_definition);
         assert!(!saved_by_veyron(&foreign));
         assert!(remove(&foreign).is_err());
-        assert!(assign(&foreign, &gpu()).is_err());
+        assert!(assign(&foreign, &gpu(), AssignmentMode::Permanent).is_err());
         // Also when a note claims less than the definition contains.
         let mixed = set_note(&foreign, PERMANENT, &[PciAddress::new(0, 9, 0, 0)])
             .unwrap()
@@ -414,7 +427,7 @@ mod tests {
         let requested = set_note(Q35, PERMANENT, &gpu()).unwrap().0;
         assert!(!assigned_devices(&requested)[0].in_definition);
         assert!(verify(&requested, &gpu()).is_err());
-        let edit = assign(&requested, &gpu()).unwrap();
+        let edit = assign(&requested, &gpu(), AssignmentMode::Permanent).unwrap();
         verify(&edit.xml, &gpu()).unwrap();
         assert_eq!(edit.xml.matches("<gpu ").count(), 1);
         verify(&remove(&requested).unwrap().xml, &[]).unwrap();
@@ -423,11 +436,11 @@ mod tests {
     #[test]
     fn functions_without_function_zero_and_old_chipsets_work() {
         let spread = [PciAddress::new(0, 3, 0, 0), PciAddress::new(0, 4, 0, 0)];
-        let edit = assign(Q35, &spread).unwrap();
+        let edit = assign(Q35, &spread, AssignmentMode::Permanent).unwrap();
         assert!(edit.added.contains("function='0x0' multifunction='on'"));
         assert!(edit.added.contains("slot='0x00' function='0x1'/>"));
         let old = Q35.replace("pc-q35-9.0", "pc-i440fx-9.0");
-        let edit = assign(&old, &gpu()).unwrap();
+        let edit = assign(&old, &gpu(), AssignmentMode::Permanent).unwrap();
         assert!(!edit.added.contains("multifunction"));
         assert!(!edit.added.contains("<controller"));
         verify(&edit.xml, &gpu()).unwrap();
@@ -435,7 +448,7 @@ mod tests {
 
     #[test]
     fn copies_do_not_inherit_the_gpu() {
-        let assigned = assign(Q35, &gpu()).unwrap().xml;
+        let assigned = assign(Q35, &gpu(), AssignmentMode::Permanent).unwrap().xml;
         let copy = without_host_pci(&assigned);
         verify(&copy, &[]).unwrap();
         assert!(copy.contains("type='usb'"));

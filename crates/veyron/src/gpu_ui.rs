@@ -1,12 +1,17 @@
-//! The GPU window: inventory, compatibility, and permanent assignment.
+//! The GPU window: inventory, compatibility, assignment, and runtime switching.
 
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use veyron_core::gpu::device::{FunctionKind, GpuDevice, GpuInventory, GpuRole, IommuState};
+use veyron_core::gpu::handoff::{HandoffReview, OpenTransfer};
 use veyron_core::gpu::passthrough::{
-    check_gpu, overall, Check, GpuReview, PciAssignments, Support, VmPciAssignment,
+    check_gpu, overall, AssignmentMode, Check, GpuChange, GpuReview, PciAssignments, Support,
+    VmPciAssignment,
 };
+use veyron_core::integration::{DynamicGpuAvailability, OwnershipReport, TransferDirection};
 use veyron_core::vm::{VmPowerState, VmSummary};
 use veyron_core::{AppRuntime, BackendReadiness};
 
@@ -27,7 +32,29 @@ struct Loaded {
     inventory: GpuInventory,
     assignments: PciAssignments,
     machines: Vec<VmSummary>,
+    dynamicgpu: DynamicGpuAvailability,
+    /// What DynamicGPU says about each GPU, in the order of the inventory.
+    owners: Vec<Option<OwnershipReport>>,
+    open: OpenTransfer,
 }
+
+/// What the review dialog shows. Only this can be confirmed.
+enum Pending {
+    Definition(GpuReview),
+    Transfer(HandoffReview),
+}
+
+/// A machine that has the GPU now. The GPU returns when it stops.
+#[derive(Clone, PartialEq)]
+struct Watched {
+    machine: veyron_core::ids::VmId,
+    name: String,
+    connection: String,
+    /// This Veyron saw it running, so its end is really a stop.
+    seen_running: bool,
+}
+
+const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct GpuState {
@@ -38,8 +65,11 @@ struct GpuState {
     busy: bool,
     status: String,
     error: String,
-    /// The change that the review dialog shows. Only this one can be saved.
-    review: Option<GpuReview>,
+    /// Stays visible while the window reads the new situation.
+    last_failure: Option<String>,
+    review: Option<Pending>,
+    watched: Option<Watched>,
+    watch_busy: bool,
 }
 
 /// Opens and updates the GPU window. Cheap to clone; UI thread only.
@@ -54,6 +84,9 @@ pub struct GpuManagerWindow {
     refresh_inventory: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// Keeps the watch on stopped machines alive.
+pub type Watch = slint::Timer;
+
 pub fn bind(
     main: &AppWindow,
     window: &GpuWindow,
@@ -62,7 +95,7 @@ pub fn bind(
     activity: Activity,
     context: Arc<dyn Fn() -> Context + Send + Sync>,
     refresh_inventory: Arc<dyn Fn() + Send + Sync>,
-) -> GpuManagerWindow {
+) -> (GpuManagerWindow, Watch) {
     let manager = GpuManagerWindow {
         window: window.as_weak(),
         dialog: dialog.as_weak(),
@@ -80,6 +113,9 @@ pub fn bind(
     window.on_refresh_requested(on(|manager| manager.load("")));
     window.on_assign_requested(on(GpuManagerWindow::review_assignment));
     window.on_remove_requested(on(GpuManagerWindow::review_removal));
+    window.on_runtime_assign_requested(on(GpuManagerWindow::review_runtime_assignment));
+    window.on_runtime_start_requested(on(GpuManagerWindow::review_start));
+    window.on_runtime_return_requested(on(GpuManagerWindow::review_return));
     window.on_close_requested(on(GpuManagerWindow::close));
     window.on_gpu_selected({
         let manager = manager.clone();
@@ -100,7 +136,7 @@ pub fn bind(
             {
                 let mut state = manager.state();
                 state.machine = state.loaded.as_ref().and_then(|loaded| {
-                    let machine = loaded.machines.get(usize::try_from(index).ok()?)?;
+                    let machine = loaded.machines.get(usize::try_from(index - 1).ok()?)?;
                     Some(machine.id.as_str().to_string())
                 });
             }
@@ -116,7 +152,13 @@ pub fn bind(
             slint::CloseRequestResponse::HideWindow
         }
     });
-    manager
+    manager.find_open_transfer();
+    let watch = slint::Timer::default();
+    watch.start(slint::TimerMode::Repeated, WATCH_INTERVAL, {
+        let manager = manager.clone();
+        move || manager.watch()
+    });
+    (manager, watch)
 }
 
 impl GpuManagerWindow {
@@ -198,18 +240,32 @@ impl GpuManagerWindow {
                     }
                     Vec::new()
                 });
+                let dynamicgpu = runtime.dynamic_gpu().probe();
+                let owners = inventory
+                    .gpus
+                    .iter()
+                    .map(|gpu| {
+                        runtime
+                            .dynamic_gpu()
+                            .ownership(&gpu.passthrough_addresses())
+                            .ok()
+                    })
+                    .collect();
                 Ok(Loaded {
                     uri,
                     inventory,
                     assignments,
                     machines,
+                    dynamicgpu,
+                    owners,
+                    open: runtime.open_transfer(),
                 })
             },
             move |manager, result| {
                 let mut state = manager.state();
                 match result {
                     Ok(loaded) => {
-                        state.error.clear();
+                        state.error = state.last_failure.take().unwrap_or_default();
                         state.status = message;
                         if !loaded
                             .inventory
@@ -239,6 +295,14 @@ impl GpuManagerWindow {
     }
 
     fn review_assignment(&self) {
+        self.review_assignment_as(AssignmentMode::Permanent);
+    }
+
+    fn review_runtime_assignment(&self) {
+        self.review_assignment_as(AssignmentMode::Runtime);
+    }
+
+    fn review_assignment_as(&self, mode: AssignmentMode) {
         let (gpu, machine) = {
             let state = self.state();
             (state.gpu.clone(), state.machine.clone())
@@ -247,7 +311,9 @@ impl GpuManagerWindow {
             return;
         };
         self.review("Checking the assignment…", move |runtime| {
-            runtime.review_gpu_assignment(&veyron_core::ids::VmId::new(machine), &gpu)
+            runtime
+                .review_gpu_assignment(&veyron_core::ids::VmId::new(machine), &gpu, mode)
+                .map(Pending::Definition)
         });
     }
 
@@ -256,14 +322,35 @@ impl GpuManagerWindow {
             return;
         };
         self.review("Preparing the removal…", move |runtime| {
-            runtime.review_gpu_removal(&veyron_core::ids::VmId::new(machine))
+            runtime
+                .review_gpu_removal(&veyron_core::ids::VmId::new(machine))
+                .map(Pending::Definition)
+        });
+    }
+
+    fn review_start(&self) {
+        let Some(machine) = self.state().machine.clone() else {
+            return;
+        };
+        self.review("Checking the transfer…", move |runtime| {
+            runtime.dynamic_gpu().probe();
+            runtime
+                .review_gpu_start(&veyron_core::ids::VmId::new(machine))
+                .map(Pending::Transfer)
+        });
+    }
+
+    fn review_return(&self) {
+        self.review("Checking the return…", |runtime| {
+            runtime.dynamic_gpu().probe();
+            runtime.review_gpu_return().map(Pending::Transfer)
         });
     }
 
     fn review(
         &self,
         status: &str,
-        read: impl FnOnce(&AppRuntime) -> veyron_core::error::Result<GpuReview> + Send + 'static,
+        read: impl FnOnce(&AppRuntime) -> veyron_core::error::Result<Pending> + Send + 'static,
     ) {
         let shown = self.state().loaded.as_ref().map(|load| load.uri.clone());
         let uri = (self.context)().uri;
@@ -284,10 +371,10 @@ impl GpuManagerWindow {
                 Ok(review) => {
                     manager.show_review(&review);
                     let mut state = manager.state();
-                    state.status = if review.preview.is_some() {
-                        "Review the change. Nothing has been saved yet.".into()
+                    state.status = if review.allowed() {
+                        "Review the change. Nothing has been changed yet.".into()
                     } else {
-                        "This assignment is not possible. Nothing was changed.".into()
+                        "This is not possible. Nothing was changed.".into()
                     };
                     state.error.clear();
                     state.review = Some(review);
@@ -301,32 +388,41 @@ impl GpuManagerWindow {
         );
     }
 
-    fn show_review(&self, review: &GpuReview) {
+    fn show_review(&self, pending: &Pending) {
         let Some(dialog) = self.dialog.upgrade() else {
             return;
         };
-        let texts = review_texts(review);
+        let texts = match pending {
+            Pending::Definition(review) => review_texts(review),
+            Pending::Transfer(review) => transfer_texts(review),
+        };
         dialog.set_heading(texts.heading.into());
         dialog.set_summary(texts.summary.into());
         dialog.set_acknowledgement(texts.acknowledgement.into());
         dialog.set_confirm_label(texts.confirm.into());
         dialog.set_acknowledged(false);
-        dialog.set_allowed(review.preview.is_some());
-        let (added, removed) = review
-            .preview
-            .as_ref()
+        dialog.set_allowed(pending.allowed());
+        let definition = match pending {
+            Pending::Definition(review) => Some(review),
+            Pending::Transfer(_) => None,
+        };
+        let (added, removed) = definition
+            .and_then(|review| review.preview.as_ref())
             .map(|preview| (tidy(&preview.added), tidy(&preview.removed)))
             .unwrap_or_default();
         dialog.set_added_lines(added.lines().count() as i32);
         dialog.set_removed_lines(removed.lines().count() as i32);
         dialog.set_added(added.into());
         dialog.set_removed(removed.into());
-        dialog.set_checks(checks_model(&review.checks));
+        dialog.set_checks(checks_model(match pending {
+            Pending::Definition(review) => &review.checks,
+            Pending::Transfer(review) => &review.checks,
+        }));
         // Preparing the host does not help an assignment that is refused.
-        let steps = match review.preview {
-            Some(_) => review.host_steps.clone(),
-            None => Vec::new(),
-        };
+        let steps = definition
+            .filter(|review| review.preview.is_some())
+            .map(|review| review.host_steps.clone())
+            .unwrap_or_default();
         dialog.set_host_steps(strings(steps));
         dialog.set_theme_index((self.context)().theme);
         let _ = dialog.show();
@@ -339,9 +435,14 @@ impl GpuManagerWindow {
             .is_some_and(|dialog| dialog.get_acknowledged());
         let review = self.state().review.take();
         self.dismiss_review();
-        let Some(review) = review.filter(|review| acknowledged && review.preview.is_some()) else {
-            return;
-        };
+        match review.filter(|review| acknowledged && review.allowed()) {
+            Some(Pending::Definition(review)) => self.save_definition(review),
+            Some(Pending::Transfer(review)) => self.transfer(review),
+            None => {}
+        }
+    }
+
+    fn save_definition(&self, review: GpuReview) {
         let uri = (self.context)().uri;
         let operation = self.activity.begin(
             "GPU",
@@ -383,6 +484,168 @@ impl GpuManagerWindow {
                 }
             },
         );
+    }
+
+    /// Show the steps of a transfer while it runs.
+    fn progress(&self) -> impl FnMut(String) + Send + 'static {
+        let manager = self.clone();
+        move |step| {
+            let manager = manager.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                manager.state().status = format!("{step}…");
+                manager.refresh();
+            });
+        }
+    }
+
+    fn transfer(&self, review: HandoffReview) {
+        let to_guest = review.direction == TransferDirection::ToGuest;
+        let detail = if to_guest {
+            format!(
+                "Transferring {} and starting {}",
+                review.gpu, review.vm_name
+            )
+        } else {
+            format!("Returning {} to the host", review.gpu)
+        };
+        let uri = review.connection.clone();
+        self.run_transfer(&detail, uri, move |runtime, progress| {
+            if to_guest {
+                runtime.start_with_gpu(&review, progress)
+            } else {
+                runtime.return_gpu(progress)
+            }
+        });
+    }
+
+    fn run_transfer(
+        &self,
+        detail: &str,
+        uri: String,
+        work: impl FnOnce(&AppRuntime, &mut dyn FnMut(String)) -> veyron_core::error::Result<String>
+            + Send
+            + 'static,
+    ) {
+        if self.state().busy {
+            return;
+        }
+        let operation = self.activity.begin("GPU transfer", detail);
+        let runtime = Arc::clone(&self.runtime);
+        let mut progress = self.progress();
+        self.run(
+            &format!("{detail}…"),
+            move || {
+                let result = runtime
+                    .connect_hypervisor(&uri)
+                    .and_then(|()| work(&runtime, &mut progress));
+                match &result {
+                    Ok(message) => operation.succeed(message),
+                    Err(error) => operation.record_error(error),
+                }
+                result.map_err(|error| error_message(&error))
+            },
+            |manager, result| {
+                manager.find_open_transfer();
+                let error = match result {
+                    Ok(message) => {
+                        manager.load(&message);
+                        None
+                    }
+                    Err(error) => {
+                        manager.load("");
+                        Some(error)
+                    }
+                };
+                manager.state().last_failure = error;
+                (manager.refresh_inventory)();
+            },
+        );
+    }
+
+    /// Continue to watch a machine that has the GPU, also after Veyron was
+    /// closed in between.
+    fn find_open_transfer(&self) {
+        let manager = self.clone();
+        std::thread::spawn(move || {
+            let open = manager.runtime.open_transfer();
+            let _ = slint::invoke_from_event_loop(move || manager.follow(open));
+        });
+    }
+
+    fn follow(&self, open: OpenTransfer) {
+        let record = match open {
+            OpenTransfer::WithGuest(record) => Some(record),
+            _ => None,
+        };
+        let mut state = self.state();
+        let known = state
+            .watched
+            .take()
+            .filter(|watched| watched.seen_running)
+            .map(|watched| watched.machine);
+        state.watched = record.map(|record| {
+            let machine = veyron_core::ids::VmId::new(record.vm_id);
+            Watched {
+                seen_running: known.as_ref() == Some(&machine),
+                machine,
+                name: record.vm_name,
+                connection: record.connection,
+            }
+        });
+    }
+
+    /// Return the GPU once after the machine stopped.
+    fn watch(&self) {
+        let watched = {
+            let mut state = self.state();
+            if state.busy || state.watch_busy {
+                return;
+            }
+            let Some(watched) = state.watched.clone() else {
+                return;
+            };
+            state.watch_busy = true;
+            watched
+        };
+        let manager = self.clone();
+        std::thread::spawn(move || {
+            let runtime = &manager.runtime;
+            // Another connection cannot answer for this machine.
+            let power = (runtime.hypervisor_uri().as_ref() == Some(&watched.connection))
+                .then(|| runtime.power_state(&watched.machine).ok())
+                .flatten();
+            let _ = slint::invoke_from_event_loop(move || {
+                let stopped = {
+                    let mut state = manager.state();
+                    state.watch_busy = false;
+                    let busy = state.busy;
+                    match (&mut state.watched, power) {
+                        (Some(current), Some(power)) if current.machine == watched.machine => {
+                            if power != VmPowerState::ShutOff {
+                                current.seen_running = true;
+                                false
+                            } else {
+                                current.seen_running && !busy
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                if stopped {
+                    // Only one automatic attempt. The user decides after that.
+                    manager.state().watched = None;
+                    manager.dismiss_review();
+                    manager.run_transfer(
+                        &format!("{} stopped. Returning its GPU to the host", watched.name),
+                        watched.connection.clone(),
+                        |runtime, progress| {
+                            runtime.dynamic_gpu().probe();
+                            runtime.return_gpu(progress)
+                        },
+                    );
+                }
+            });
+        });
     }
 
     /// Run `work` on a thread and `done` with its result on the UI thread.
@@ -451,6 +714,11 @@ impl GpuManagerWindow {
             window.set_gpu_machines(entries(machine_entries(gpu, &loaded.assignments)));
             window.set_gpu_functions(entries(function_entries(gpu)));
             window.set_gpu_details(entries(detail_entries(gpu)));
+            window.set_runtime_details(entries(runtime_entries(
+                &loaded.dynamicgpu,
+                selected.and_then(|index| loaded.owners[index].as_ref()),
+                &loaded.open,
+            )));
         }
 
         let machine = loaded
@@ -458,19 +726,18 @@ impl GpuManagerWindow {
             .iter()
             .position(|machine| Some(machine.id.as_str()) == state.machine.as_deref());
         window.set_machine_names(strings(
-            loaded
-                .machines
-                .iter()
-                .map(|machine| {
+            // A list box cannot show that nothing is selected.
+            std::iter::once("Select a virtual machine".to_string())
+                .chain(loaded.machines.iter().map(|machine| {
                     format!(
                         "{} ({})",
                         machine.name,
                         crate::session::power_state_label(machine.state)
                     )
-                })
+                }))
                 .collect(),
         ));
-        window.set_selected_machine(index(machine));
+        window.set_selected_machine(index(machine) + 1);
         let machine = machine.map(|index| &loaded.machines[index]);
         let assignment = machine.and_then(|machine| {
             loaded
@@ -483,9 +750,30 @@ impl GpuManagerWindow {
         let removable = assignment.is_some_and(|item| item.saved_by_veyron);
         window.set_assign_enabled(machine.is_some() && selected.is_some());
         window.set_remove_enabled(offline && removable);
+        let usable = loaded.dynamicgpu.is_usable();
+        let switching = assignment.is_some_and(|item| item.role == GpuRole::DynamicHandoff);
+        let away = matches!(
+            loaded.open,
+            OpenTransfer::WithGuest(_) | OpenTransfer::Attention(_)
+        );
+        window.set_runtime_visible(usable || switching || away);
+        window.set_runtime_assign_enabled(
+            usable && offline && assignment.is_none() && selected.is_some(),
+        );
+        window.set_runtime_start_enabled(offline && switching && removable && !away);
+        window.set_runtime_return_enabled(away);
         window.set_machine_hint(
             machine_hint(machine, assignment, &loaded.uri, loaded.machines.len()).into(),
         );
+    }
+}
+
+impl Pending {
+    fn allowed(&self) -> bool {
+        match self {
+            Self::Definition(review) => review.preview.is_some(),
+            Self::Transfer(review) => review.allowed(),
+        }
     }
 }
 
@@ -498,7 +786,17 @@ struct ReviewTexts {
 
 fn review_texts(review: &GpuReview) -> ReviewTexts {
     let name = &review.vm_name;
+    let runtime = is_runtime(review);
     match (&review.gpu, &review.preview) {
+        (Some(gpu), Some(_)) if runtime => ReviewTexts {
+            heading: format!("Assign GPU {gpu} to {name} for runtime switching?"),
+            summary: format!(
+                "This saves the GPU in the definition of {name} on {}. The host keeps the GPU until you choose Start with GPU. Nothing is transferred now.",
+                review.connection
+            ),
+            acknowledgement: format!("{name} may receive this GPU through DynamicGPU"),
+            confirm: "Save Assignment".into(),
+        },
         (Some(gpu), Some(_)) => ReviewTexts {
             heading: format!("Assign GPU {gpu} to {name}?"),
             summary: format!(
@@ -514,7 +812,7 @@ fn review_texts(review: &GpuReview) -> ReviewTexts {
         },
         (Some(gpu), None) => ReviewTexts {
             heading: format!("GPU {gpu} cannot be assigned to {name}"),
-            summary: "The checks marked \"Prevents assignment\" explain why. Nothing was changed."
+            summary: "The checks marked \"Prevents this\" explain why. Nothing was changed."
                 .into(),
             acknowledgement: String::new(),
             confirm: String::new(),
@@ -531,9 +829,98 @@ fn review_texts(review: &GpuReview) -> ReviewTexts {
     }
 }
 
+fn is_runtime(review: &GpuReview) -> bool {
+    matches!(
+        review.change,
+        GpuChange::Assign {
+            mode: AssignmentMode::Runtime,
+            ..
+        }
+    )
+}
+
+fn transfer_texts(review: &HandoffReview) -> ReviewTexts {
+    let (gpu, name) = (&review.gpu, &review.vm_name);
+    let to_guest = review.direction == TransferDirection::ToGuest;
+    if !review.allowed() {
+        return ReviewTexts {
+            heading: if to_guest {
+                format!("{name} cannot start with GPU {gpu}")
+            } else {
+                format!("GPU {gpu} cannot be returned now")
+            },
+            summary: "The checks that prevent it explain why. Nothing was changed.".into(),
+            acknowledgement: String::new(),
+            confirm: String::new(),
+        };
+    }
+    if to_guest {
+        ReviewTexts {
+            heading: format!("Transfer GPU {gpu} and start {name}?"),
+            summary: format!(
+                "DynamicGPU takes the GPU from the host, and Veyron checks the result before it starts {name}. When {name} stops while Veyron is open, the GPU returns to the host. Save your work first: a driver problem during the transfer can require a restart of the computer."
+            ),
+            acknowledgement: "The host may lose this GPU until it is returned".into(),
+            confirm: "Transfer and Start".into(),
+        }
+    } else {
+        ReviewTexts {
+            heading: format!("Return GPU {gpu} to the host?"),
+            summary:
+                "DynamicGPU gives the GPU back to its host drivers, and Veyron checks the result."
+                    .into(),
+            acknowledgement: format!("{name} does not need this GPU any more"),
+            confirm: "Return GPU".into(),
+        }
+    }
+}
+
+/// What is known about runtime switching, and from whom.
+fn runtime_entries(
+    dynamicgpu: &DynamicGpuAvailability,
+    owner: Option<&OwnershipReport>,
+    open: &OpenTransfer,
+) -> Vec<(String, String)> {
+    let mut entries = vec![(
+        "Available".into(),
+        if dynamicgpu.is_usable() { "Yes" } else { "No" }.into(),
+    )];
+    entries.push(("DynamicGPU".into(), dynamicgpu.describe()));
+    if let Some(owner) = owner {
+        entries.push((
+            "Owner it reports".into(),
+            format!("{} ({})", owner.owner.label(), owner.detail),
+        ));
+    }
+    entries.push((
+        "Open transfer".into(),
+        match open {
+            OpenTransfer::None => "None".into(),
+            OpenTransfer::Running => "A transfer is running".into(),
+            OpenTransfer::WithGuest(record) => {
+                format!("GPU {} was given to {}", record.gpu, record.vm_name)
+            }
+            OpenTransfer::Attention(record) => format!(
+                "The state of GPU {} is not verified: {}",
+                record.gpu,
+                if record.detail.is_empty() {
+                    "the last transfer was interrupted"
+                } else {
+                    &record.detail
+                }
+            ),
+            OpenTransfer::Unreadable(reason) => reason.clone(),
+        },
+    ));
+    entries
+}
+
 fn saved_message(review: &GpuReview) -> String {
     let name = &review.vm_name;
     match &review.gpu {
+        Some(gpu) if is_runtime(review) => format!(
+            "GPU {gpu} is saved in the definition of {name} for runtime switching and was read back correctly. The host still has the GPU, and no transfer has been tested."
+        ),
         Some(gpu) if review.host_steps.is_empty() => format!(
             "GPU {gpu} is saved in the definition of {name} and was read back correctly. Passthrough itself has not been tested."
         ),
@@ -645,7 +1032,11 @@ fn machine_entries(gpu: &GpuDevice, assignments: &PciAssignments) -> Vec<(String
 fn assignment_state(gpu: &GpuDevice, machine: &VmPciAssignment) -> &'static str {
     let running = matches!(machine.state, VmPowerState::Running | VmPowerState::Paused);
     if machine.role == GpuRole::DynamicHandoff {
-        "Marked for dynamic handoff. Veyron cannot start it."
+        if running {
+            "Runtime switching. The running machine has the GPU in its definition. Veyron does not know whether the guest can use it."
+        } else {
+            "Runtime switching. The machine receives the GPU with Start with GPU."
+        }
     } else if !machine.devices.iter().all(|device| device.in_definition) {
         "Requested, but missing from the definition."
     } else if running {
@@ -771,6 +1162,9 @@ fn machine_hint(
         Some(item) if item.saved_by_veyron && machine.state != VmPowerState::ShutOff => {
             format!("Power off {name} to remove its GPU.")
         }
+        Some(item) if item.saved_by_veyron && item.role == GpuRole::DynamicHandoff => format!(
+            "{name} uses runtime switching. Start with GPU transfers the GPU and starts it."
+        ),
         Some(item) if item.saved_by_veyron => {
             format!("{name} already has a GPU assignment, which can be removed.")
         }
@@ -853,13 +1247,15 @@ fn index(position: Option<usize>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use veyron_core::gpu::passthrough::{GpuChange, GpuChangePreview};
+    use veyron_core::gpu::passthrough::GpuChangePreview;
     use veyron_core::ids::{PciAddress, VmId};
 
     fn review(steps: &[&str]) -> GpuReview {
         GpuReview {
-            change: GpuChange::Remove {
+            change: GpuChange::Assign {
                 vm_id: VmId::new("a"),
+                devices: Vec::new(),
+                mode: AssignmentMode::Permanent,
             },
             vm_name: "guest".into(),
             connection: "qemu:///system".into(),
