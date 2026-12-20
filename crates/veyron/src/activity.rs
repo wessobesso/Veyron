@@ -134,6 +134,12 @@ impl Activity {
         let _ = slint::invoke_from_event_loop(move || activity.show());
     }
 
+    /// `publish` without an event loop.
+    #[cfg(test)]
+    pub fn show_now(&self) {
+        self.show();
+    }
+
     fn show(&self) {
         let (entries, current, notice, failures) = {
             let log = self.log();

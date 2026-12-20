@@ -79,6 +79,8 @@ pub struct PortabilityState {
     pub automation_status: String,
     pub automation_error: String,
     pub startup_ran: bool,
+    /// Opens the consoles of machines that start automatically.
+    pub consoles: Option<crate::console_ui::Consoles>,
 }
 
 impl Default for PortabilityState {
@@ -134,6 +136,7 @@ impl Default for PortabilityState {
             automation_status: "Automation is disabled.".into(),
             automation_error: String::new(),
             startup_ran: false,
+            consoles: None,
         }
     }
 }
@@ -503,6 +506,7 @@ pub fn maybe_run_startup(
     thread::spawn(move || {
         let result = runtime.run_startup_automation();
         let _ = slint::invoke_from_event_loop(move || {
+            open_started_consoles(&runtime, &state, &result);
             let mut ui = lock_portability(&state);
             match result {
                 Ok(events) => {
@@ -532,6 +536,28 @@ pub fn maybe_run_startup(
             }
         });
     });
+}
+
+/// Show the machines that the automation started.
+fn open_started_consoles(
+    runtime: &AppRuntime,
+    state: &Arc<Mutex<PortabilityState>>,
+    result: &veyron_core::error::Result<Vec<veyron_core::automation::AutomationEvent>>,
+) {
+    let consoles = lock_portability(state).consoles.clone();
+    let (Some(consoles), Some(uri), Ok(events)) = (consoles, runtime.hypervisor_uri(), result)
+    else {
+        return;
+    };
+    for event in events {
+        if event.ok && event.action == "start" {
+            consoles.after_start(crate::console_ui::Machine {
+                uri: uri.clone(),
+                id: event.vm_id.clone(),
+                name: event.vm_name.clone(),
+            });
+        }
+    }
 }
 
 pub fn run_shutdown_on_quit(runtime: &AppRuntime) {
@@ -1405,6 +1431,7 @@ fn maybe_run_startup_now(
     thread::spawn(move || {
         let result = runtime.run_startup_automation();
         let _ = slint::invoke_from_event_loop(move || {
+            open_started_consoles(&runtime, &state, &result);
             let mut ui = lock_portability(&state);
             match result {
                 Ok(_) => {

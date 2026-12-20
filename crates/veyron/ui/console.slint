@@ -1,0 +1,210 @@
+import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { SectionTitle, StatusDot } from "widgets.slint";
+
+// Where the picture of the machine is inside the window.
+export struct ConsoleView {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+// The screen of one virtual machine. Closing it never stops the machine.
+export component ConsoleWindow inherits Window {
+    title: root.machine-name + " — Veyron Console";
+    preferred-width: 1040px;
+    preferred-height: 820px;
+    min-width: 480px;
+    min-height: 320px;
+    background: Palette.background;
+    forward-focus: screen;
+
+    in-out property <int> theme-index: 0;
+    in property <string> machine-name: "";
+    in property <string> status-label: "";
+    in property <string> status-message: "";
+    in property <bool> connected: false;
+    // Connecting or reconnecting.
+    in property <bool> waiting: false;
+    in property <bool> password-needed: false;
+    in-out property <string> password: "";
+    in property <image> frame;
+    in property <string> release-hint: "";
+
+    pure callback view(length, length, int, int) -> ConsoleView;
+    callback key-event(string, KeyboardModifiers, bool) -> bool;
+    // Position, size of the area, and masks of the buttons pressed and released.
+    callback pointer-event(length, length, length, length, int, int);
+    callback wheel(length);
+    callback keys-released();
+    callback send-ctrl-alt-del();
+    callback disconnect-requested();
+    callback reconnect-requested(string);
+    callback external-requested();
+
+    changed theme-index => { root.apply-theme(); }
+    init => { root.apply-theme(); }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    // Lets Tab reach the buttons again.
+    public function release-keyboard() { connection-button.focus(); }
+    public function focus-screen() { screen.focus(); }
+
+    function reconnect() {
+        root.reconnect-requested(root.password);
+        root.password = "";
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: 44px;
+            background: Palette.alternate-background;
+
+            HorizontalLayout {
+                padding: 6px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: center;
+                    StatusDot {
+                        state-kind: root.connected ? "running" : root.waiting ? "paused" : "undefined";
+                    }
+                }
+                Text {
+                    text: root.connected ? root.status-label + " · " + root.status-message + root.release-hint : root.status-label;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+                Button {
+                    text: "Ctrl+Alt+Del";
+                    enabled: root.connected;
+                    clicked => {
+                        root.send-ctrl-alt-del();
+                        screen.focus();
+                    }
+                }
+                connection-button := Button {
+                    text: root.connected || root.waiting ? "Disconnect" : "Reconnect";
+                    clicked => {
+                        if (root.connected || root.waiting) {
+                            root.disconnect-requested();
+                        } else {
+                            root.reconnect();
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: black;
+            clip: true;
+
+            screen := FocusScope {
+                key-pressed(event) => {
+                    root.connected && root.key-event(event.text, event.modifiers, true) ? accept : reject
+                }
+                key-released(event) => {
+                    root.connected && root.key-event(event.text, event.modifiers, false) ? accept : reject
+                }
+                // The machine would otherwise keep seeing the keys as held.
+                changed has-focus => {
+                    if (!self.has-focus) {
+                        root.keys-released();
+                    }
+                }
+
+                touch := TouchArea {
+                    property <ConsoleView> area: root.view(self.width, self.height, root.frame.width, root.frame.height);
+                    property <int> mask;
+                    enabled: root.connected;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) {
+                            screen.focus();
+                        }
+                        self.mask = event.button == PointerEventButton.left ? 1
+                            : event.button == PointerEventButton.middle ? 2
+                            : event.button == PointerEventButton.right ? 4 : 0;
+                        root.pointer-event(self.mouse-x, self.mouse-y, self.width, self.height,
+                            event.kind == PointerEventKind.down ? self.mask : 0,
+                            event.kind == PointerEventKind.up ? self.mask
+                                : event.kind == PointerEventKind.cancel ? 7 : 0);
+                    }
+                    scroll-event(event) => {
+                        root.wheel(event.delta-y);
+                        accept
+                    }
+
+                    Image {
+                        x: touch.area.x;
+                        y: touch.area.y;
+                        width: touch.area.width;
+                        height: touch.area.height;
+                        source: root.frame;
+                        image-fit: fill;
+                        opacity: root.connected ? 1 : 0.3;
+                        accessible-role: image;
+                        accessible-label: "Screen of " + root.machine-name;
+                    }
+                }
+            }
+
+            if !root.connected: Rectangle {
+                width: min(parent.width - 24px, 520px);
+                height: panel.preferred-height;
+                background: Palette.background;
+                border-radius: 6px;
+
+                panel := VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    SectionTitle {
+                        text: root.status-label;
+                        font-size: 16px;
+                    }
+                    Text {
+                        text: root.status-message;
+                        color: Palette.foreground;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    if root.password-needed: LineEdit {
+                        text <=> root.password;
+                        input-type: InputType.password;
+                        placeholder-text: "Console password";
+                        accessible-label: "Console password";
+                        accepted => { root.reconnect(); }
+                    }
+                    if !root.waiting: HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button {
+                            text: "Open in external viewer";
+                            clicked => { root.external-requested(); }
+                        }
+                        Button {
+                            text: "Connect";
+                            primary: true;
+                            clicked => { root.reconnect(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

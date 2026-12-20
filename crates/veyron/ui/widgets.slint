@@ -77,6 +77,8 @@ export component VmRow inherits Rectangle {
     in property <bool> selected: false;
     in property <bool> large-text: false;
     callback clicked;
+    // Position in the window.
+    callback menu-requested(length, length);
 
     height: large-text ? 60px : 52px;
     background: selected ? Palette.selection-background : (touch.has-hover ? Palette.alternate-background : transparent);
@@ -87,6 +89,11 @@ export component VmRow inherits Rectangle {
     touch := TouchArea {
         clicked => {
             root.clicked();
+        }
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                root.menu-requested(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
         }
     }
 

@@ -53,6 +53,11 @@ export component HelpWindow inherits Window {
                 }
                 VerticalLayout {
                     spacing: 2px;
+                    Text { text: "Console"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "The console opens after a start; Preferences, Display can turn that off. Open Console shows it at any time while the machine runs. Click the screen to type, and press Right Ctrl to give the keyboard back to the window. Closing a console, or Veyron, does not stop the machine, unless you set up automatic shutdown."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
                     Text { text: "Settings, storage, and networks"; color: Palette.foreground; font-weight: 600; }
                     MutedText { text: "Most settings need a powered-off machine. Disks and VirtIO network interfaces can also be added while it runs. Removing them needs a powered-off machine."; }
                 }

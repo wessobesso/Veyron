@@ -1,6 +1,8 @@
 mod activity;
 mod clone_form;
 mod compose;
+mod console_ui;
+mod console_worker;
 mod diagnostics;
 mod file_dialog;
 mod gpu_ui;

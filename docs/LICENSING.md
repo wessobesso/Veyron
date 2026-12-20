@@ -98,7 +98,7 @@ These licenses are compatible with a GPL application when used in the planned wa
 | `uuid` | Apache-2.0 OR MIT | UUID generation for new virtual machines |
 | Linux KVM | GPL-2.0 | Host kernel interface |
 | OVMF / EDK II | BSD-2-Clause-Patent | Guest firmware files |
-| SPICE / VNC clients | Various free-software licenses | External guest console viewers launched by Veyron |
+| SPICE / VNC clients | Various free-software licenses | External guest console viewers that Veyron can launch |
 | Looking Glass | GPL | Optional guest console, later |
 
 Veyron will invoke or link these as separate system components. Their licenses do not relicense Veyron, and Veyron’s GPL does not relicense DynamicGPU.

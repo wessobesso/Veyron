@@ -73,7 +73,7 @@ Toolbar and Machine menu actions follow familiar desktop hypervisor workflows:
 | Clone | Creates a full or linked copy of a powered-off VM, can be cancelled; linked copies need qcow2 disks |
 | Export / Import | Writes or reads a self-contained package; a definition or a disk image can be imported too |
 | Remove | Unregisters a VM, with a separate choice to delete storage |
-| Show console | Opens the configured console path |
+| Open Console | Opens the console window of a running or paused VM, or returns to the one that is open |
 
 Actions that are invalid for the current state stay visible and disabled, matching the expected desktop manager pattern.
 
@@ -135,7 +135,7 @@ Application preferences are separate from VM settings:
 |---|---|
 | General | Default libvirt connection |
 | Input | Host key later |
-| Display | Color theme, compact toolbar, larger inventory text |
+| Display | Color theme, compact toolbar, larger inventory text, opening the console after a start |
 | Network | Awareness of host networks; no hidden network daemon in Veyron itself |
 | GPU | Pointer to the GPUs window; DynamicGPU availability |
 | Language | Later |
@@ -153,7 +153,11 @@ Veyron plans three console families:
 
 A passed-through GPU may also drive a physical display. The details panel and Start action make the active console path obvious before power-on.
 
-Console windows stay separate from the manager window so the manager remains responsive.
+Console windows stay separate from the manager window so the manager remains responsive. Each VM has at most one.
+
+- The console opens after a successful start, unless that is turned off in Preferences, Display. **Open Console** is in the toolbar, the Machine menu, the details, and the menu of the list, and works either way.
+- The window waits up to 30 seconds for the console, shows its state, and can disconnect and connect again. A failure there is never reported as a failed start.
+- Right Ctrl gives the keyboard back to the window. Closing the window ends only the connection.
 
 ## GPU and DynamicGPU in the UI
 

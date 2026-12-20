@@ -13,6 +13,7 @@ use crate::clone_form::{
     disk_entries as clone_disk_entries, disk_lines, disk_targets,
     kind_from_index as clone_kind_from_index, linked_supported, suggested_name,
 };
+use crate::console_ui::{Consoles, Machine};
 use crate::file_dialog::{browse, Pick};
 use crate::gpu_ui::GpuManagerWindow;
 use crate::network::{
@@ -186,6 +187,7 @@ struct UiState {
     help_window: slint::Weak<HelpWindow>,
     /// Set once the windows are connected.
     gpu_window: Option<GpuManagerWindow>,
+    consoles: Option<Consoles>,
 }
 
 enum WorkerResult {
@@ -203,9 +205,6 @@ enum WorkerResult {
         result: Result<(String, String), String>,
     },
     Lifecycle {
-        result: Result<String, String>,
-    },
-    Console {
         result: Result<String, String>,
     },
     SettingsLoaded {
@@ -512,7 +511,27 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         diagnostics_window: diagnostics.as_weak(),
         help_window: help.as_weak(),
         gpu_window: None,
+        consoles: None,
     }));
+    let consoles = Consoles::new(
+        Arc::clone(&lock_state(&state).runtime),
+        activity.clone(),
+        Arc::new({
+            let state = Arc::clone(&state);
+            move || {
+                let ui = lock_state(&state);
+                crate::console_ui::Context {
+                    theme: ui.theme.index(),
+                    host_key: veyron_core::vm::ConsoleHostKey::parse(
+                        &ui.preferences.console_host_key,
+                    ),
+                    open_after_start: ui.preferences.open_console,
+                }
+            }
+        }),
+    );
+    lock_state(&state).consoles = Some(consoles.clone());
+    crate::portability_ui::lock_portability(&portability).consoles = Some(consoles.clone());
 
     if let Ok(tab) = std::env::var("VEYRON_UI_TAB") {
         if let Ok(index) = tab.parse::<i32>() {
@@ -650,6 +669,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
                 }
             }),
             refresh_inventory.clone(),
+            consoles,
         );
         _gpu_watch = watch;
         lock_state(&state).gpu_window = Some(gpu_window);
@@ -1049,10 +1069,8 @@ fn bind_main_window(
 
     window.on_console_requested({
         let state = Arc::clone(&state);
-        let window_weak = window_weak.clone();
-        let preferences_weak = preferences_weak.clone();
         move || {
-            request_console(&window_weak, &preferences_weak, Arc::clone(&state));
+            open_console(&state);
         }
     });
 
@@ -1489,6 +1507,7 @@ fn bind_preferences_window(
             store_preferences(&state, |stored| {
                 stored.compact_ui = preferences.get_compact_ui();
                 stored.large_text = preferences.get_large_text();
+                stored.open_console = preferences.get_open_console();
             });
             if let Some(window) = window_weak.upgrade() {
                 refresh_main(&window, &lock_state(&state));
@@ -2364,6 +2383,10 @@ fn apply_theme(
     if let Some(gpus) = gpus {
         gpus.set_theme(theme.index());
     }
+    let consoles = lock_state(state).consoles.clone();
+    if let Some(consoles) = consoles {
+        consoles.set_theme(theme.index());
+    }
     if let Some(window) = operations {
         window.set_theme_index(theme.index());
     }
@@ -2678,7 +2701,7 @@ fn apply_worker_result(
                     }
                 }
             }
-            WorkerResult::Lifecycle { result } | WorkerResult::Console { result } => {
+            WorkerResult::Lifecycle { result } => {
                 state.lifecycle_busy = false;
                 match result {
                     Ok(message) => {
@@ -2951,6 +2974,7 @@ fn refresh_preferences(window: &PreferencesWindow, state: &UiState) {
     window.set_theme_index(state.theme.index());
     window.set_compact_ui(state.preferences.compact_ui);
     window.set_large_text(state.preferences.large_text);
+    window.set_open_console(state.preferences.open_console);
     window.set_privilege_hint(privilege_hint(state.connection).into());
     window.set_hypervisor_status(status.virtualization.label().into());
     window.set_hypervisor_detail(hypervisor_detail(state).into());
@@ -3477,6 +3501,12 @@ fn request_lifecycle(
                 Err(message)
             }
         };
+        let started = Machine {
+            uri: uri.clone(),
+            id,
+            name,
+        }
+        .started_by(op, &result);
         let _ = slint::invoke_from_event_loop({
             let window_weak = window_weak.clone();
             let preferences_weak = preferences_weak.clone();
@@ -3488,6 +3518,10 @@ fn request_lifecycle(
                     &preferences_weak,
                     WorkerResult::Lifecycle { result },
                 );
+                let consoles = lock_state(&state_for_ui).consoles.clone();
+                if let (Some(consoles), Some(machine)) = (consoles, started) {
+                    consoles.after_start(machine);
+                }
             }
         });
         let _ = slint::invoke_from_event_loop(move || {
@@ -3560,78 +3594,27 @@ fn run_lifecycle(
     )))
 }
 
-fn request_console(
-    window_weak: &slint::Weak<AppWindow>,
-    preferences_weak: &slint::Weak<PreferencesWindow>,
-    state: Arc<Mutex<UiState>>,
-) {
-    let (id, name, uri, runtime, operation) = {
-        let mut ui = lock_state(&state);
-        if ui.preview || ui.busy || ui.create_busy || ui.lifecycle_busy {
+/// Show the console of the selected machine. The main window stays usable.
+fn open_console(state: &Arc<Mutex<UiState>>) {
+    let (consoles, machine) = {
+        let ui = lock_state(state);
+        if ui.preview {
             return;
         }
-        let Some(id) = ui.selected_id.clone() else {
-            return;
-        };
-        let name = ui
-            .machines
-            .iter()
-            .find(|machine| machine.id == id)
-            .map(|machine| machine.name.clone())
-            .unwrap_or_else(|| id.clone());
-        let name_for_log = name.clone();
-        ui.lifecycle_busy = true;
-        ui.operation_status = format!("Opening graphical console for {name}…");
-        ui.inventory_message = ui.operation_status.clone();
-        (
+        let machine = ui.selected_id.clone().map(|id| Machine {
+            uri: ui.connection.uri().to_string(),
+            name: ui
+                .machines
+                .iter()
+                .find(|machine| machine.id == id)
+                .map_or_else(|| id.clone(), |machine| machine.name.clone()),
             id,
-            name,
-            ui.connection.uri().to_string(),
-            Arc::clone(&ui.runtime),
-            ui.activity.begin("Console", &name_for_log),
-        )
-    };
-    if let Some(window) = window_weak.upgrade() {
-        refresh_main(&window, &lock_state(&state));
-    }
-
-    let window_weak = window_weak.clone();
-    let preferences_weak = preferences_weak.clone();
-    let state_for_ui = Arc::clone(&state);
-
-    std::thread::spawn(move || {
-        let result = open_console(&runtime, &uri, &id, &name);
-        operation.record(&result);
-        let _ = slint::invoke_from_event_loop(move || {
-            apply_worker_result(
-                &state_for_ui,
-                &window_weak,
-                &preferences_weak,
-                WorkerResult::Console { result },
-            );
         });
-    });
-}
-
-fn open_console(runtime: &AppRuntime, uri: &str, id: &str, name: &str) -> Result<String, String> {
-    runtime
-        .connect_hypervisor(uri)
-        .map_err(|error| error_message(&error))?;
-    let endpoint = runtime
-        .console_endpoint(&VmId::new(id))
-        .map_err(|error| error_message(&error))?;
-    let viewer = crate::viewer::ConsoleViewer::discover(endpoint.protocol)
-        .map_err(|error| error_message(&error))?;
-    let title = format!("Veyron: {name}");
-    viewer
-        .launch(&endpoint, &title)
-        .map_err(|error| error_message(&error))?;
-    Ok(format!(
-        "Opened {} console for {name} with {} ({})",
-        endpoint.protocol.label(),
-        viewer.name,
-        endpoint.display_target()
-    ))
+        (ui.consoles.clone(), machine)
+    };
+    if let (Some(consoles), Some(machine)) = (consoles, machine) {
+        consoles.open(machine);
+    }
 }
 
 fn lifecycle_title(op: LifecycleOp) -> &'static str {

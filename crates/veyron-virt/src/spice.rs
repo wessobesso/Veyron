@@ -267,6 +267,10 @@ impl SpiceClient {
             ConsoleInput::Key {
                 scancode, pressed, ..
             } => {
+                // A character without a key of its own cannot be sent.
+                if *scancode == 0 {
+                    return Ok(());
+                }
                 let msg = if *pressed {
                     MSGC_INPUTS_KEY_DOWN
                 } else {

@@ -822,6 +822,7 @@ impl AppRuntime {
                 "start",
             ) {
                 let event = crate::automation::AutomationEvent {
+                    vm_id: item.vm_id.clone(),
                     vm_name: item.vm_name.clone(),
                     action: "start-hook".into(),
                     ok: false,
@@ -835,6 +836,7 @@ impl AppRuntime {
             }
             match self.start_vm(&crate::ids::VmId::new(item.vm_id.clone())) {
                 Ok(()) => events.push(crate::automation::AutomationEvent {
+                    vm_id: item.vm_id.clone(),
                     vm_name: item.vm_name.clone(),
                     action: "start".into(),
                     ok: true,
@@ -842,6 +844,7 @@ impl AppRuntime {
                 }),
                 Err(error) => {
                     let event = crate::automation::AutomationEvent {
+                        vm_id: item.vm_id.clone(),
                         vm_name: item.vm_name.clone(),
                         action: "start".into(),
                         ok: false,
@@ -881,6 +884,7 @@ impl AppRuntime {
                 "stop",
             ) {
                 events.push(crate::automation::AutomationEvent {
+                    vm_id: item.vm_id.clone(),
                     vm_name: item.vm_name.clone(),
                     action: "stop-hook".into(),
                     ok: false,
@@ -893,12 +897,14 @@ impl AppRuntime {
                 Ok(crate::vm::VmPowerState::Running) | Ok(crate::vm::VmPowerState::Paused) => {
                     match self.shutdown_vm(&id) {
                         Ok(()) => events.push(crate::automation::AutomationEvent {
+                            vm_id: item.vm_id.clone(),
                             vm_name: item.vm_name.clone(),
                             action: "shutdown".into(),
                             ok: true,
                             message: format!("Requested shutdown for {}.", item.vm_name),
                         }),
                         Err(error) => events.push(crate::automation::AutomationEvent {
+                            vm_id: item.vm_id.clone(),
                             vm_name: item.vm_name.clone(),
                             action: "shutdown".into(),
                             ok: false,
@@ -907,12 +913,14 @@ impl AppRuntime {
                     }
                 }
                 Ok(_) => events.push(crate::automation::AutomationEvent {
+                    vm_id: item.vm_id.clone(),
                     vm_name: item.vm_name.clone(),
                     action: "shutdown".into(),
                     ok: true,
                     message: format!("{} was already powered off.", item.vm_name),
                 }),
                 Err(error) => events.push(crate::automation::AutomationEvent {
+                    vm_id: item.vm_id.clone(),
                     vm_name: item.vm_name.clone(),
                     action: "shutdown".into(),
                     ok: false,

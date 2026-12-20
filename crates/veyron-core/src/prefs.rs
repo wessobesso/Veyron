@@ -18,6 +18,9 @@ pub struct AppPreferences {
     pub console_host_key: String,
     #[serde(default = "default_console_scale")]
     pub console_scale: String,
+    /// Open the console of a machine after it started.
+    #[serde(default = "default_open_console")]
+    pub open_console: bool,
     /// Folder of DynamicGPU. Empty means that Veyron searches for it.
     #[serde(default)]
     pub dynamicgpu_path: String,
@@ -31,6 +34,10 @@ fn default_console_scale() -> String {
     "fit".into()
 }
 
+fn default_open_console() -> bool {
+    true
+}
+
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
@@ -40,6 +47,7 @@ impl Default for AppPreferences {
             large_text: false,
             console_host_key: "right-ctrl".into(),
             console_scale: "fit".into(),
+            open_console: true,
             dynamicgpu_path: String::new(),
         }
     }
@@ -151,6 +159,7 @@ pub(crate) mod tests {
                 large_text: true,
                 console_host_key: "right-ctrl".into(),
                 console_scale: "fit".into(),
+                open_console: false,
                 dynamicgpu_path: "/opt/DynamicGPU".into(),
             };
             save_preferences(&prefs).unwrap();
@@ -166,6 +175,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(prefs.theme, "dark");
         assert_eq!(prefs.dynamicgpu_path, "");
+        assert!(prefs.open_console);
     }
 
     #[test]
@@ -177,6 +187,7 @@ pub(crate) mod tests {
             large_text: false,
             console_host_key: "unknown".into(),
             console_scale: "stretch".into(),
+            open_console: true,
             dynamicgpu_path: String::new(),
         }
         .normalized();

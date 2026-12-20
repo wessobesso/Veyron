@@ -14,6 +14,7 @@ export component PreferencesWindow inherits Window {
     in-out property <int> theme-index: 0;
     in-out property <bool> compact-ui: false;
     in-out property <bool> large-text: false;
+    in-out property <bool> open-console: true;
     in property <string> hypervisor-status: "";
     in property <string> hypervisor-detail: "";
     in property <string> privilege-hint: "";
@@ -199,6 +200,19 @@ export component PreferencesWindow inherits Window {
                             text: "Larger inventory text";
                             checked <=> root.large-text;
                             toggled => { root.appearance-changed(); }
+                        }
+
+                        Text {
+                            text: "Console";
+                            color: Palette.foreground;
+                        }
+                        CheckBox {
+                            text: "Open the console after a virtual machine starts";
+                            checked <=> root.open-console;
+                            toggled => { root.appearance-changed(); }
+                        }
+                        MutedText {
+                            text: "Open Console in the main window works either way. Closing a console never stops the machine.";
                         }
                     }
 

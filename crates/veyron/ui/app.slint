@@ -250,7 +250,7 @@ export component AppWindow inherits Window {
                 activated => { root.force-stop-requested(); }
             }
             MenuItem {
-                title: "Console";
+                title: "Open Console";
                 enabled: root.console-enabled;
                 shortcut: @keys(Control + Shift + C);
                 activated => { root.console-requested(); }
@@ -352,6 +352,41 @@ export component AppWindow inherits Window {
             }
             reject
         }
+
+    // Opened by a right click in the machine list, for the selected machine.
+    row-menu := ContextMenuArea {
+        width: 0px;
+        height: 0px;
+        Menu {
+            MenuItem {
+                title: "Open Console";
+                enabled: root.console-enabled;
+                activated => { root.console-requested(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Start";
+                enabled: root.start-enabled;
+                activated => { root.start-requested(); }
+            }
+            MenuItem {
+                title: "Start with GPU…";
+                enabled: root.start-with-gpu-enabled;
+                activated => { root.start-with-gpu-requested(); }
+            }
+            MenuItem {
+                title: "Shut Down";
+                enabled: root.shutdown-enabled;
+                activated => { root.shutdown-requested(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Settings…";
+                enabled: root.settings-enabled;
+                activated => { root.open-settings(); }
+            }
+        }
+    }
 
     VerticalLayout {
         padding: 0px;
@@ -474,7 +509,7 @@ export component AppWindow inherits Window {
                     clicked => { root.force-stop-requested(); }
                 }
                 Button {
-                    text: "Console";
+                    text: "Open Console";
                     enabled: root.console-enabled;
                     clicked => { root.console-requested(); }
                 }
@@ -611,6 +646,11 @@ export component AppWindow inherits Window {
                                 inventory-keys.focus();
                                 root.vm-selected(index);
                             }
+                            menu-requested(x, y) => {
+                                inventory-keys.focus();
+                                root.vm-selected(index);
+                                row-menu.show({ x: x - row-menu.absolute-position.x, y: y - row-menu.absolute-position.y });
+                            }
                         }
                     }
                 }
@@ -668,6 +708,16 @@ export component AppWindow inherits Window {
 
                                 MutedText {
                                     text: root.selected-state-label;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Open Console";
+                                    enabled: root.console-enabled;
+                                    accessible-label: "Open the console of " + root.selected-name;
+                                    clicked => { root.console-requested(); }
                                 }
                             }
                         }

@@ -92,6 +92,7 @@ impl VmAutomation {
 /// Visible status for one automation action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationEvent {
+    pub vm_id: String,
     pub vm_name: String,
     pub action: String,
     pub ok: bool,

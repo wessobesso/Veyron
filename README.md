@@ -91,6 +91,10 @@ VEYRON_TEST_GUEST_ISO=/path/to/alpine-virt.iso \
 | `veyron-gpu` | Host GPU inventory and assignment adapters |
 | `veyron-ipc` | Service communication, including the optional DynamicGPU client port |
 
+## Console
+
+The console of a VM opens in its own window after a successful start. **Preferences > Display** turns that off. **Open Console** in the toolbar, the **Machine** menu, the details, or the right-click menu of the list opens it at any time while the VM runs. Veyron shows SPICE and VNC consoles itself, and can hand them to an external viewer. Press Right Ctrl to give the keyboard back to the window. Closing a console, or Veyron, does not stop a VM, unless you set up automatic shutdown.
+
 ## GPU modes
 
 1. **Emulated display** — default; no host GPU assignment.

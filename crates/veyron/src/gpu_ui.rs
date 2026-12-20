@@ -16,6 +16,7 @@ use veyron_core::vm::{VmPowerState, VmSummary};
 use veyron_core::{AppRuntime, BackendReadiness};
 
 use crate::activity::Activity;
+use crate::console_ui::{Consoles, Machine};
 use crate::session::error_message;
 use crate::{AppWindow, CheckItem, DetailEntry, GpuItem, GpuReviewWindow, GpuWindow};
 
@@ -85,6 +86,7 @@ pub struct GpuManagerWindow {
     activity: Activity,
     context: Arc<dyn Fn() -> Context + Send + Sync>,
     refresh_inventory: Arc<dyn Fn() + Send + Sync>,
+    consoles: Consoles,
 }
 
 /// Keeps the watch on stopped machines alive.
@@ -98,6 +100,7 @@ pub fn bind(
     activity: Activity,
     context: Arc<dyn Fn() -> Context + Send + Sync>,
     refresh_inventory: Arc<dyn Fn() + Send + Sync>,
+    consoles: Consoles,
 ) -> (GpuManagerWindow, Watch) {
     let manager = GpuManagerWindow {
         main: main.as_weak(),
@@ -108,6 +111,7 @@ pub fn bind(
         activity,
         context,
         refresh_inventory,
+        consoles,
     };
     let on = |action: fn(&GpuManagerWindow)| {
         let manager = manager.clone();
@@ -529,7 +533,12 @@ impl GpuManagerWindow {
             format!("Returning {} to the host", review.gpu)
         };
         let uri = review.connection.clone();
-        self.run_transfer(&detail, uri, move |runtime, progress| {
+        let started = to_guest.then(|| Machine {
+            uri: uri.clone(),
+            id: review.vm_id.as_str().to_string(),
+            name: review.vm_name.clone(),
+        });
+        self.run_transfer(&detail, uri, started, move |runtime, progress| {
             if to_guest {
                 runtime.start_with_gpu(&review, progress)
             } else {
@@ -542,6 +551,7 @@ impl GpuManagerWindow {
         &self,
         detail: &str,
         uri: String,
+        started: Option<Machine>,
         work: impl FnOnce(&AppRuntime, &mut dyn FnMut(String)) -> veyron_core::error::Result<String>
             + Send
             + 'static,
@@ -564,10 +574,13 @@ impl GpuManagerWindow {
                 }
                 result.map_err(|error| error_message(&error))
             },
-            |manager, result| {
+            move |manager, result| {
                 manager.find_open_transfer();
                 let error = match result {
                     Ok(message) => {
+                        if let Some(machine) = started {
+                            manager.consoles.after_start(machine);
+                        }
                         manager.load(&message);
                         None
                     }
@@ -658,6 +671,7 @@ impl GpuManagerWindow {
                     manager.run_transfer(
                         &format!("{} stopped. Returning its GPU to the host", watched.name),
                         watched.connection.clone(),
+                        None,
                         |runtime, progress| {
                             runtime.dynamic_gpu().probe();
                             runtime.return_gpu(progress)

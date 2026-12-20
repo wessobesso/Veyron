@@ -328,7 +328,16 @@ pub fn host_key_matches(
 fn is_modifier_name(name: &str) -> bool {
     matches!(
         name,
-        "Control" | "Alt" | "Shift" | "ControlRight" | "AltRight" | "ShiftRight" | "RightControl"
+        "Control"
+            | "Alt"
+            | "Shift"
+            | "ControlLeft"
+            | "AltLeft"
+            | "ShiftLeft"
+            | "ControlRight"
+            | "AltRight"
+            | "ShiftRight"
+            | "RightControl"
     ) || name.eq_ignore_ascii_case("control")
         || name.eq_ignore_ascii_case("alt")
         || name.eq_ignore_ascii_case("shift")
@@ -374,7 +383,11 @@ fn named_key(name: &str) -> Option<(u32, u32)> {
         "Alt" | "AltLeft" => (0xffe9, 0x38),
         "AltRight" => (0xffea, 0xe038),
         "Meta" | "Super" | "SuperLeft" => (0xffeb, 0xe05b),
+        "SuperRight" => (0xffec, 0xe05c),
+        "Menu" => (0xff67, 0xe05d),
         "CapsLock" => (0xffe5, 0x3a),
+        "ScrollLock" => (0xff14, 0x46),
+        "PrintScreen" => (0xff61, 0xe037),
         "F1" => (0xffbe, 0x3b),
         "F2" => (0xffbf, 0x3c),
         "F3" => (0xffc0, 0x3d),
@@ -394,7 +407,11 @@ fn named_key(name: &str) -> Option<(u32, u32)> {
 }
 
 fn character_key(ch: char) -> (u32, u32) {
-    let keysym = ch as u32;
+    // X11 numbers characters after Latin-1 by their Unicode value.
+    let keysym = match ch as u32 {
+        code @ 0..=0xff => code,
+        code => 0x0100_0000 | code,
+    };
     let scancode = match ch.to_ascii_lowercase() {
         'a' => 0x1e,
         'b' => 0x30,
@@ -598,6 +615,7 @@ mod tests {
         assert_eq!(map_console_key("a", "a"), Some((b'a' as u32, 0x1e)));
         assert_eq!(map_console_key("Return", ""), Some((0xff0d, 0x1c)));
         assert_eq!(map_console_key("F1", ""), Some((0xffbe, 0x3b)));
+        assert_eq!(map_console_key("", "ł"), Some((0x0100_0142, 0)));
     }
 
     #[test]

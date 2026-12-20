@@ -161,7 +161,7 @@ Veyron owns the lifecycle. libvirt is the execution backend. DynamicGPU never st
 | Force off | `veyron-virt` | Confirmed fallback |
 | Save state | `veyron-virt` | Later milestone if needed after basic lifecycle |
 | Remove | Veyron | Unregister, with optional storage deletion |
-| Console attach | `veyron-virt` discovery + external viewer | After the VM is running or paused |
+| Console attach | `veyron-virt` discovery and clients; window in `veyron` | After the VM is running or paused |
 
 Storage lifecycle is also Veyron’s:
 
@@ -237,7 +237,7 @@ Three states are reported separately: the channel is configured, the agent answe
 | SPICE text clipboard, both directions | Yes, embedded client with `spice-vdagent` under X11 |
 | SPICE display resize | Yes; the guest receives the size as its preferred mode and its desktop must apply it |
 
-The embedded SPICE and VNC client is a `veyron-virt` library component. The desktop UI still opens the external viewer. Windows and Wayland guests were not tested.
+The embedded SPICE and VNC client is a `veyron-virt` library component. `console_ui.rs` shows it in one window for each VM, and `console_worker.rs` runs the blocking client on its own thread: it waits for the endpoint, reconnects after a lost connection as long as the VM runs, and gives up when another viewer takes the console again. The external viewer remains available for consoles that the client cannot open, such as TLS-only ones. The window does not use clipboard sharing and resizing of the guest yet. Windows and Wayland guests were not tested.
 
 ### Start sequence
 
@@ -247,7 +247,7 @@ Emulated or permanent-passthrough VM:
 2. Confirm the selected libvirt connection can satisfy the configuration.
 3. For permanent passthrough, confirm that Veyron saved the assignment, that it is complete, that every function is bound to `vfio-pci`, and that no running VM uses the GPU. Refuse a definition with `managed='yes'`, because libvirt would detach the host driver. **Start with GPU** accepts it, because DynamicGPU has moved the GPU before libvirt starts the VM.
 4. Start the domain through libvirt.
-5. Open the configured console path if requested.
+5. Open the console window, if the preference allows it. This happens after the start has been reported and cannot change its result.
 
 VM with runtime switching (**Start with GPU**):
 
@@ -393,7 +393,7 @@ These milestones start after this design phase. They keep the current crate boun
 2. **Lifecycle and removal** — lifecycle is implemented in Phase 6; safe VM removal and saved-state discard in Phase 12.
 3. **Storage and wizard** — VM creation in Phase 5; storage in Phase 9; virtual networks in Phase 10; virtual NVMe disks in Phase 13.
 4. **Settings and hardware** — offline settings in Phase 8; USB/TPM/Secure Boot in Phase 11; shared folders in Phase 15. Phase 14 live changes remain limited to verified VirtIO disk and user-mode NIC attachment.
-5. **Console and guest integration** — embed the verified SPICE/VNC client in the desktop UI, and test clipboard and resizing with Windows and Wayland guests.
+5. **Console and guest integration** — the SPICE/VNC client has a window; connect clipboard sharing and guest resizing to it, and test them with Windows and Wayland guests.
 6. **General usability** — address concrete gaps in VM workflows and operation feedback, based on the current UI/backend audit; retain unavailable states for unverified functionality.
 7. **GPU management** — inventory and permanent assignment in Phase 16. A guest start with a physical GPU still has to be tested on suitable hardware.
 8. **DynamicGPU integration** — Phase 17. Veyron runs the scripts that transferred the physical GPU. Such a transfer still has to be tested from within Veyron.
