@@ -1,5 +1,5 @@
 use veyron_core::AppRuntime;
-use veyron_gpu::DisconnectedGpuManager;
+use veyron_gpu::SysfsGpuManager;
 use veyron_ipc::AbsentDynamicGpu;
 use veyron_virt::{DisconnectedHypervisor, LibvirtHypervisor};
 
@@ -18,7 +18,7 @@ pub fn bootstrap() -> AppRuntime {
 
     AppRuntime::new(
         vms,
-        Box::new(DisconnectedGpuManager),
+        Box::new(SysfsGpuManager::new()),
         Box::new(AbsentDynamicGpu),
     )
 }

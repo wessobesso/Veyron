@@ -27,6 +27,8 @@ pub struct ParsedDomain {
     pub usb: UsbController,
     pub tpm: bool,
     pub host_pci_devices: Vec<PciAddress>,
+    /// The definition contains host PCI devices. Otherwise they are only noted.
+    pub has_pci_hostdev: bool,
     pub gpu_mode: String,
 }
 
@@ -72,6 +74,7 @@ impl ParsedDomain {
             .filter(|block| attr_of(block, "type").as_deref() == Some("pci"))
             .filter_map(parse_hostdev_source)
             .collect::<Vec<_>>();
+        let has_pci_hostdev = !host_pci_devices.is_empty();
         let gpu_mode = parse_stored_gpu_mode(xml);
         for address in parse_stored_gpu_devices(xml) {
             if !host_pci_devices.iter().any(|existing| existing == &address) {
@@ -101,6 +104,7 @@ impl ParsedDomain {
             usb: parse_usb(xml),
             tpm: xml.contains("<tpm"),
             host_pci_devices,
+            has_pci_hostdev,
             gpu_mode,
         }
     }
@@ -124,7 +128,12 @@ impl ParsedDomain {
             storage: format_disks(&self.disks),
             network: format_networks(&self.networks),
             display: format_display(self.display, &self.video),
-            gpu_assignment: format_gpu(&self.gpu_mode, &self.host_pci_devices, &self.video),
+            gpu_assignment: format_gpu(
+                &self.gpu_mode,
+                &self.host_pci_devices,
+                self.has_pci_hostdev,
+                &self.video,
+            ),
             audio: self.audio.clone(),
             usb: usb_label(self.usb).to_string(),
             tpm: if self.tpm {
@@ -270,7 +279,7 @@ fn format_display(display: DisplayChannel, video: &str) -> String {
     }
 }
 
-fn format_gpu(mode: &str, devices: &[PciAddress], video: &str) -> String {
+fn format_gpu(mode: &str, devices: &[PciAddress], in_definition: bool, video: &str) -> String {
     let list = devices
         .iter()
         .map(ToString::to_string)
@@ -279,9 +288,11 @@ fn format_gpu(mode: &str, devices: &[PciAddress], video: &str) -> String {
     match mode {
         "permanent-passthrough" => {
             if list.is_empty() {
-                "Permanent GPU passthrough (binding deferred)".into()
+                "Permanent GPU passthrough requested, no device added".into()
+            } else if in_definition {
+                format!("Permanent GPU passthrough: {list} (saved in the definition)")
             } else {
-                format!("Permanent GPU passthrough (binding deferred): {list}")
+                format!("Permanent GPU passthrough requested, not in the definition: {list}")
             }
         }
         "dynamic-handoff" => {
@@ -494,7 +505,7 @@ fn parse_usb(xml: &str) -> UsbController {
     UsbController::None
 }
 
-fn parse_hostdev_source(block: &str) -> Option<PciAddress> {
+pub(crate) fn parse_hostdev_source(block: &str) -> Option<PciAddress> {
     let source = first_element(block, "source")?;
     let address = first_element(source, "address")?;
     Some(PciAddress::new(

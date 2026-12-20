@@ -1,9 +1,9 @@
-//! Host GPU management adapters for Veyron.
+//! Host GPU inventory for Veyron.
 //!
-//! Permanent passthrough planning will live here. Runtime driver rebinding is
-//! out of scope for this crate and remains DynamicGPU's responsibility when
-//! that optional integration is used. Phase 1 does not inspect or bind GPUs.
+//! This crate only reads. It never binds or unbinds drivers: permanent
+//! passthrough expects the host to be prepared already, and runtime ownership
+//! changes remain DynamicGPU's responsibility.
 
-mod disconnected;
+mod sysfs;
 
-pub use disconnected::DisconnectedGpuManager;
+pub use sysfs::SysfsGpuManager;

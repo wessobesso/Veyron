@@ -167,6 +167,30 @@ pub trait VmManager: Send + Sync {
         ))
     }
 
+    /// Host PCI devices of every virtual machine, also on the other local
+    /// libvirt connection where it can be read.
+    fn pci_assignments(&self) -> Result<crate::gpu::passthrough::PciAssignments> {
+        Err(crate::error::Error::Unimplemented("pci_assignments"))
+    }
+
+    /// Show what a GPU change does to a definition without saving it.
+    fn preview_gpu_change(
+        &self,
+        _change: &crate::gpu::passthrough::GpuChange,
+    ) -> Result<crate::gpu::passthrough::GpuChangePreview> {
+        Err(crate::error::Error::Unimplemented("preview_gpu_change"))
+    }
+
+    /// Save a reviewed GPU change. It is refused when the definition is no
+    /// longer the one that `fingerprint` identifies.
+    fn apply_gpu_change(
+        &self,
+        _change: &crate::gpu::passthrough::GpuChange,
+        _fingerprint: u64,
+    ) -> Result<()> {
+        Err(crate::error::Error::Unimplemented("apply_gpu_change"))
+    }
+
     fn list_firmware_configs(&self) -> Result<Vec<crate::hardware::FirmwareConfig>> {
         Err(crate::error::Error::Unimplemented("list_firmware_configs"))
     }

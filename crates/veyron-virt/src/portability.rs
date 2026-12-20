@@ -719,7 +719,7 @@ fn host_reference_warnings(xml: &str) -> Vec<String> {
         );
     }
     if xml.contains("<hostdev ") {
-        warnings.push("Devices of this computer that are assigned to the machine may not exist on another host.".into());
+        warnings.push("Devices of this computer that are assigned to the machine do not exist on another host. Importing leaves out PCI devices.".into());
     }
     warnings
 }
@@ -934,7 +934,13 @@ fn build_review(conn: &Connect, request: &ImportInspectRequest) -> Result<Import
                 .into(),
         );
     }
-    let gpu_metadata = if parsed.gpu_mode.is_empty() {
+    if !parsed.host_pci_devices.is_empty() {
+        extra_warnings.push(
+            "Assigned host PCI devices are not imported. Assign a GPU of this computer in the GPU window."
+                .into(),
+        );
+    }
+    let gpu_metadata = if parsed.gpu_mode.is_empty() || parsed.gpu_mode == "permanent-passthrough" {
         "emulated".into()
     } else {
         format!("{} (preserved, not activated)", parsed.gpu_mode)
@@ -1418,7 +1424,8 @@ fn sanitize_export_xml(xml: &str, nvram_placeholder: Option<&str>) -> String {
 }
 
 fn sanitize_import_xml(xml: &str) -> String {
-    strip_tpm_state(&strip_passwords(xml))
+    // PCI addresses name other hardware on another computer.
+    crate::gpu_xml::without_host_pci(&strip_tpm_state(&strip_passwords(xml)))
 }
 
 fn strip_passwords(xml: &str) -> String {

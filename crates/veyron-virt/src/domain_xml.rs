@@ -6,7 +6,7 @@ use veyron_core::vm::config::{
 
 use crate::firmware::FirmwareFiles;
 
-const VEYRON_NS: &str = "https://veyron.local/ns/assignment/1.0";
+pub(crate) const VEYRON_NS: &str = "https://veyron.local/ns/assignment/1.0";
 
 pub fn render_domain_xml(
     config: &VmConfig,

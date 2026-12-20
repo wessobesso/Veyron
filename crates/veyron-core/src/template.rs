@@ -609,8 +609,9 @@ fn adapter_label(adapter: crate::gpu::assignment::EmulatedVideoAdapter) -> &'sta
 
 fn gpu_from_template(template: &VmTemplate) -> GpuAssignment {
     let mut gpu = GpuAssignment::default();
+    // A physical GPU belongs to one machine, so a template cannot hand it to
+    // every machine made from it. Assign it in the GPU window instead.
     gpu.role = match template.gpu_mode.as_str() {
-        "permanent-passthrough" => GpuRole::PermanentPassthrough,
         "dynamic-handoff" => GpuRole::DynamicHandoff,
         _ => GpuRole::Emulated,
     };

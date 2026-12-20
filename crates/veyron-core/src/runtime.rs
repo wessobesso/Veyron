@@ -450,12 +450,139 @@ impl AppRuntime {
         if config.gpu.requires_dynamicgpu() {
             self.ensure_dynamic_gpu_if_needed(&config)?;
         }
-        if config.gpu.uses_host_pci_devices() || !config.host_pci_devices.is_empty() {
-            return Err(crate::error::Error::InvalidConfig(
-                "starting this virtual machine requires host GPU or PCI assignment, which is reserved for a later phase".into(),
-            ));
+        if !config.gpu.uses_host_pci_devices() && config.host_pci_devices.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let assignments = self.vms.pci_assignments()?;
+        let connection = self.vms.uri().unwrap_or_default();
+        let machine = assignments
+            .machines
+            .iter()
+            .find(|machine| machine.vm_id == *id && machine.connection == connection)
+            .ok_or_else(|| {
+                crate::error::Error::InvalidState(
+                    "the host PCI devices of this virtual machine could not be read".into(),
+                )
+            })?;
+        crate::gpu::passthrough::require_startable_definition(machine)?;
+        let inventory = self.gpus.inventory()?;
+        crate::gpu::passthrough::require_ready_to_start(&inventory, machine, &assignments)
+    }
+
+    /// Read the host's GPUs and which virtual machines refer to them.
+    pub fn gpu_overview(
+        &self,
+    ) -> Result<(
+        crate::gpu::GpuInventory,
+        crate::gpu::passthrough::PciAssignments,
+    )> {
+        let inventory = self.gpus.inventory()?;
+        // The inventory is useful without libvirt, so report the gap instead.
+        let assignments = self.vms.pci_assignments().unwrap_or_else(|error| {
+            crate::gpu::passthrough::PciAssignments {
+                machines: Vec::new(),
+                unchecked: vec![error.to_string()],
+            }
+        });
+        Ok((inventory, assignments))
+    }
+
+    /// Check an assignment and show the change. Nothing is saved.
+    pub fn review_gpu_assignment(
+        &self,
+        id: &crate::ids::VmId,
+        gpu: &crate::ids::PciAddress,
+    ) -> Result<crate::gpu::passthrough::GpuReview> {
+        use crate::gpu::passthrough::{self, GpuChange, GpuReview, GpuTarget};
+
+        let config = self.vms.get_config(id)?;
+        let state = self.vms.power_state(id)?;
+        let inventory = self.gpus.inventory()?;
+        // Without this list a conflict would go unnoticed.
+        let assignments = self.vms.pci_assignments()?;
+        let device = inventory.find(gpu).ok_or_else(|| {
+            crate::error::Error::NotFound(format!("GPU {gpu}; refresh the inventory"))
+        })?;
+        let connection = self.vms.uri().unwrap_or_default();
+        let target = GpuTarget {
+            vm_id: id.clone(),
+            vm_name: config.name.clone(),
+            connection: connection.clone(),
+            state,
+            chipset: config.chipset,
+            firmware: config.firmware,
+        };
+        let mut checks = passthrough::check_target(device, &target, &assignments);
+        checks.extend(passthrough::check_gpu(&inventory, device, &assignments));
+        let change = GpuChange::Assign {
+            vm_id: id.clone(),
+            devices: device.passthrough_addresses(),
+        };
+        let preview = match passthrough::first_blocker(&checks) {
+            Some(_) => None,
+            None => Some(self.vms.preview_gpu_change(&change)?),
+        };
+        Ok(GpuReview {
+            change,
+            vm_name: config.name,
+            connection,
+            gpu: Some(gpu.clone()),
+            checks,
+            preview,
+            host_steps: passthrough::host_steps(&inventory, device),
+        })
+    }
+
+    /// Show what removing the GPU from a machine changes. Nothing is saved.
+    pub fn review_gpu_removal(
+        &self,
+        id: &crate::ids::VmId,
+    ) -> Result<crate::gpu::passthrough::GpuReview> {
+        let config = self.vms.get_config(id)?;
+        let change = crate::gpu::passthrough::GpuChange::Remove { vm_id: id.clone() };
+        let preview = self.vms.preview_gpu_change(&change)?;
+        Ok(crate::gpu::passthrough::GpuReview {
+            change,
+            vm_name: config.name,
+            connection: self.vms.uri().unwrap_or_default(),
+            gpu: None,
+            checks: Vec::new(),
+            preview: Some(preview),
+            host_steps: Vec::new(),
+        })
+    }
+
+    /// Save a reviewed change after the user confirmed it.
+    ///
+    /// The checks run again, because the host or another machine may have
+    /// changed while the review was open. Host drivers are not touched.
+    pub fn apply_gpu_review(&self, review: &crate::gpu::passthrough::GpuReview) -> Result<()> {
+        use crate::error::Error;
+
+        let outdated = || {
+            Error::InvalidState(
+                "the situation changed since the review; review the change again".into(),
+            )
+        };
+        if self.vms.uri().unwrap_or_default() != review.connection {
+            return Err(outdated());
+        }
+        let reviewed = review.preview.as_ref().ok_or_else(|| {
+            Error::InvalidState("this assignment was refused by a compatibility check".into())
+        })?;
+        if let Some(gpu) = &review.gpu {
+            let now = self.review_gpu_assignment(review.change.vm_id(), gpu)?;
+            if let Some(blocker) = crate::gpu::passthrough::first_blocker(&now.checks) {
+                return Err(Error::InvalidState(
+                    blocker.detail.trim_end_matches('.').to_string(),
+                ));
+            }
+            if now.change != review.change {
+                return Err(outdated());
+            }
+        }
+        self.vms
+            .apply_gpu_change(&review.change, reviewed.fingerprint)
     }
 
     /// Validate, allocate storage, and define a new inactive virtual machine.

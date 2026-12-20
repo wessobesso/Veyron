@@ -528,6 +528,8 @@ fn rewrite_clone_xml(
         }
     }
     updated = replace_macs(&updated, macs);
+    // Two machines cannot own the same GPU. It stays with the original.
+    updated = crate::gpu_xml::without_host_pci(&updated);
     if !updated.contains(&format!("<name>{}</name>", escape(name)))
         && !updated.contains(&format!("<name>{}</name>", name))
     {
@@ -812,8 +814,8 @@ mod tests {
         assert!(updated.contains("/tmp/clone.qcow2"));
         assert!(updated.contains("/tmp/clone_VARS.fd"));
         assert!(updated.contains("52:54:00:aa:bb:cc"));
-        assert!(updated.contains("permanent-passthrough"));
-        assert!(updated.contains("0000:02:00.0"));
+        assert!(updated.contains("<gpu mode='emulated'"));
+        assert!(!updated.contains("0000:02:00.0"));
         assert!(updated.contains("<tpm model='tpm-crb'>"));
         assert!(!updated.contains("11111111-1111-1111-1111-111111111111"));
         assert!(!updated.contains("/tmp/source.qcow2"));

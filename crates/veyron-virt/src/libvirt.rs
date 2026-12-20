@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use veyron_core::error::{Error, Result};
+use veyron_core::gpu::device::GpuRole;
 use veyron_core::ids::VmId;
 use veyron_core::network::{
     ApplyNicChangesRequest, AttachNicRequest, CreateNetworkRequest, DeleteNetworkRequest,
@@ -856,7 +857,7 @@ impl VmManager for LibvirtHypervisor {
             let domain = Self::lookup(conn, id)?;
             let state = Self::domain_state(&domain)?;
             require_transition(state, LifecycleOp::Start)?;
-            Self::refuse_gpu_start(&domain)?;
+            Self::refuse_gpu_start(conn, &domain)?;
             domain
                 .create()
                 .map_err(|err| map_virt_error(err, "start virtual machine"))?;
@@ -1488,6 +1489,82 @@ impl VmManager for LibvirtHypervisor {
         crate::nvme::list_host_nvme_namespaces()
     }
 
+    fn pci_assignments(&self) -> Result<veyron_core::gpu::passthrough::PciAssignments> {
+        const LOCAL: [&str; 2] = ["qemu:///session", "qemu:///system"];
+        self.read_conn(|conn| {
+            let current = self.lock()?.uri.clone().unwrap_or_default();
+            let mut machines = Self::pci_assignments_of(conn, &current)?;
+            let mut unchecked = Vec::new();
+            for other in LOCAL.into_iter().filter(|uri| *uri != current) {
+                let found = Connect::open_read_only(Some(other))
+                    .map_err(|err| map_virt_error(err, &format!("connect {other}")))
+                    .and_then(|conn| Self::pci_assignments_of(&conn, other));
+                match found {
+                    Ok(found) => machines.extend(found),
+                    Err(error) => unchecked.push(format!("{other}: {error}")),
+                }
+            }
+            Ok(veyron_core::gpu::passthrough::PciAssignments {
+                machines,
+                unchecked,
+            })
+        })
+    }
+
+    fn preview_gpu_change(
+        &self,
+        change: &veyron_core::gpu::passthrough::GpuChange,
+    ) -> Result<veyron_core::gpu::passthrough::GpuChangePreview> {
+        self.read_conn(|conn| {
+            let (_, xml) = Self::offline_gpu_domain(conn, change.vm_id())?;
+            let edit = Self::edit_gpu(&xml, change)?;
+            Ok(veyron_core::gpu::passthrough::GpuChangePreview {
+                added: edit.added,
+                removed: edit.removed,
+                fingerprint: crate::gpu_xml::fingerprint(&xml),
+            })
+        })
+    }
+
+    fn apply_gpu_change(
+        &self,
+        change: &veyron_core::gpu::passthrough::GpuChange,
+        fingerprint: u64,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            let (_, original) = Self::offline_gpu_domain(conn, change.vm_id())?;
+            if crate::gpu_xml::fingerprint(&original) != fingerprint {
+                return Err(Error::InvalidState(
+                    "the virtual machine was changed since the review; review the change again"
+                        .into(),
+                ));
+            }
+            let edit = Self::edit_gpu(&original, change)?;
+            let domain = conn
+                .define_domain_xml_flags(&edit.xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+                .map_err(|err| map_virt_error(err, "save the GPU assignment"))?;
+            let expected = match change {
+                veyron_core::gpu::passthrough::GpuChange::Assign { devices, .. } => {
+                    devices.as_slice()
+                }
+                veyron_core::gpu::passthrough::GpuChange::Remove { .. } => &[],
+            };
+            let saved =
+                inactive_xml(&domain).and_then(|xml| crate::gpu_xml::verify(&xml, expected));
+            if let Err(error) = saved {
+                return Err(
+                    match conn.define_domain_xml_flags(&original, sys::VIR_DOMAIN_DEFINE_VALIDATE) {
+                        Ok(_) => error,
+                        Err(undo) => Error::Hypervisor(format!(
+                            "{error}; the previous definition could not be restored: {undo}"
+                        )),
+                    },
+                );
+            }
+            Ok(())
+        })
+    }
+
     fn list_firmware_configs(&self) -> Result<Vec<veyron_core::hardware::FirmwareConfig>> {
         Ok(list_firmware_configs())
     }
@@ -1642,22 +1719,85 @@ impl LibvirtHypervisor {
         })
     }
 
-    fn refuse_gpu_start(domain: &Domain) -> Result<()> {
+    /// Never start a machine that would make libvirt take a device from the
+    /// host. The runtime also checks the devices themselves.
+    fn refuse_gpu_start(conn: &Connect, domain: &Domain) -> Result<()> {
+        let machine = Self::pci_assignment(domain, &conn.uri().unwrap_or_default())?;
+        veyron_core::gpu::passthrough::require_startable_definition(&machine)
+    }
+
+    fn pci_assignment(
+        domain: &Domain,
+        connection: &str,
+    ) -> Result<veyron_core::gpu::passthrough::VmPciAssignment> {
+        let summary = Self::summary_from_domain(domain)?;
         let xml = domain
             .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
-            .or_else(|_| domain.xml_desc(0))
-            .map_err(|err| map_virt_error(err, "read domain XML before start"))?;
-        let parsed = ParsedDomain::parse(&xml);
-        let stored_gpu = matches!(
-            parsed.gpu_mode.as_str(),
-            "permanent-passthrough" | "dynamic-handoff"
-        );
-        if stored_gpu || !parsed.host_pci_devices.is_empty() {
-            return Err(Error::InvalidConfig(
-                "starting this virtual machine requires host GPU or PCI assignment, which is reserved for a later phase".into(),
+            .map_err(|err| map_virt_error(err, "read domain XML"))?;
+        let mut devices = crate::gpu_xml::assigned_devices(&xml);
+        // A running machine may still use a device that was removed on disk.
+        if matches!(summary.state, VmPowerState::Running | VmPowerState::Paused) {
+            let live = domain
+                .xml_desc(0)
+                .map_err(|err| map_virt_error(err, "read live domain XML"))?;
+            for device in crate::gpu_xml::assigned_devices(&live) {
+                if !devices.iter().any(|known| known.address == device.address) {
+                    devices.push(device);
+                }
+            }
+        }
+        Ok(veyron_core::gpu::passthrough::VmPciAssignment {
+            vm_id: summary.id,
+            vm_name: summary.name,
+            connection: connection.to_string(),
+            state: summary.state,
+            role: crate::gpu_xml::role(&xml),
+            saved_by_veyron: crate::gpu_xml::saved_by_veyron(&xml),
+            devices,
+        })
+    }
+
+    fn pci_assignments_of(
+        conn: &Connect,
+        connection: &str,
+    ) -> Result<Vec<veyron_core::gpu::passthrough::VmPciAssignment>> {
+        let domains = conn
+            .list_all_domains(LIST_FLAGS)
+            .map_err(|err| map_virt_error(err, "list virtual machines"))?;
+        let mut machines = Vec::new();
+        for domain in &domains {
+            match Self::pci_assignment(domain, connection) {
+                Ok(machine) if machine.devices.is_empty() && machine.role == GpuRole::Emulated => {}
+                Ok(machine) => machines.push(machine),
+                // Removed while the list was read.
+                Err(Error::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(machines)
+    }
+
+    fn edit_gpu(
+        xml: &str,
+        change: &veyron_core::gpu::passthrough::GpuChange,
+    ) -> Result<crate::gpu_xml::GpuEdit> {
+        use veyron_core::gpu::passthrough::GpuChange;
+        match change {
+            GpuChange::Assign { devices, .. } => crate::gpu_xml::assign(xml, devices),
+            GpuChange::Remove { .. } => crate::gpu_xml::remove(xml),
+        }
+    }
+
+    fn offline_gpu_domain(conn: &Connect, id: &VmId) -> Result<(Domain, String)> {
+        let domain = Self::lookup(conn, id)?;
+        if Self::domain_state(&domain)? != VmPowerState::ShutOff {
+            return Err(Error::InvalidState(
+                "a GPU can be assigned or removed only while the virtual machine is powered off"
+                    .into(),
             ));
         }
-        Ok(())
+        let xml = inactive_xml(&domain)?;
+        Ok((domain, xml))
     }
 
     fn define_existing_disk(
@@ -3319,7 +3459,7 @@ mod tests {
                     .start_vm(&vm.id)
                     .expect_err("GPU passthrough start must stay refused");
                 assert!(
-                    matches!(start, Error::InvalidConfig(_)),
+                    matches!(start, Error::InvalidState(_)),
                     "unexpected GPU start error for {}: {start}",
                     vm.name
                 );

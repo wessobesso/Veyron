@@ -293,12 +293,8 @@ mod tests {
             }
         }
 
-        fn list_gpus(&self) -> Result<Vec<gpu::GpuDevice>> {
-            Err(Error::Unimplemented("list_gpus"))
-        }
-
-        fn plan_assignment(&self, config: &VmConfig) -> Result<GpuAssignment> {
-            Ok(config.gpu.clone())
+        fn inventory(&self) -> Result<gpu::GpuInventory> {
+            Err(Error::Unimplemented("inventory"))
         }
     }
 
@@ -1215,10 +1211,8 @@ mod tests {
     fn start_refuses_gpu_assignment_without_binding_devices() {
         let runtime = memory_runtime(vm::VmPowerState::ShutOff, true);
         let id = VmId::new("mem-1");
-        assert!(matches!(
-            runtime.start_vm(&id),
-            Err(Error::InvalidConfig(_))
-        ));
+        // The devices cannot be read here, so the machine must not start.
+        assert!(runtime.start_vm(&id).is_err());
         assert_eq!(runtime.power_state(&id).unwrap(), vm::VmPowerState::ShutOff);
     }
 

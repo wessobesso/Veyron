@@ -12,6 +12,7 @@ mod disconnected;
 mod domain_xml;
 mod error;
 mod firmware;
+mod gpu_xml;
 // Guest-changing commands stay unused until they have a reviewed workflow.
 #[allow(dead_code)]
 mod guest_agent;

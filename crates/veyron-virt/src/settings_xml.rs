@@ -308,7 +308,7 @@ fn unsupported_settings(xml: &str, parsed: &ParsedDomain) -> Vec<UnsupportedSett
                     .collect::<Vec<_>>()
                     .join(", ")
             },
-            reason: "GPU binding and PCI assignment stay unchanged in this phase".into(),
+            reason: "assign or remove a host GPU in the GPU window".into(),
         },
     ];
     if let Some(emulator) = child_text_in(first_element(xml, "devices").unwrap_or(""), "emulator") {
@@ -1977,7 +1977,7 @@ fn set_inner_text(block: &str, value: &str) -> Result<String> {
     ))
 }
 
-fn insert_before_close(block: &str, tag: &str, insertion: &str) -> Result<String> {
+pub(crate) fn insert_before_close(block: &str, tag: &str, insertion: &str) -> Result<String> {
     let close = format!("</{tag}>");
     if let Some(index) = block.rfind(&close) {
         let mut updated = block.to_string();
@@ -2004,7 +2004,7 @@ fn insert_before(xml: &str, marker: &str, insertion: &str) -> Result<String> {
     Ok(updated)
 }
 
-fn insert_into_devices(devices: &str, insertion: &str) -> Result<String> {
+pub(crate) fn insert_into_devices(devices: &str, insertion: &str) -> Result<String> {
     if insertion.is_empty() {
         return Ok(devices.to_string());
     }
@@ -2062,7 +2062,7 @@ fn first_top_level<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&xml[domain_start + offset..domain_start + offset + found.len()])
 }
 
-fn child_text(xml: &str, tag: &str) -> Option<String> {
+pub(crate) fn child_text(xml: &str, tag: &str) -> Option<String> {
     first_top_level(xml, tag)
         .or_else(|| first_element(xml, tag))
         .and_then(inner_of)
@@ -2081,7 +2081,7 @@ fn inner_of(block: &str) -> Option<String> {
     Some(block[start..end].trim().to_string())
 }
 
-fn attr_of(block: &str, attr: &str) -> Option<String> {
+pub(crate) fn attr_of(block: &str, attr: &str) -> Option<String> {
     let open_end = block.find('>')?;
     let open = &block[..open_end];
     for quote in ['"', '\''] {
@@ -2113,11 +2113,11 @@ fn find_attr(open: &str, key: &str) -> Option<usize> {
     None
 }
 
-fn first_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+pub(crate) fn first_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     elements(xml, tag).into_iter().next()
 }
 
-fn elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+pub(crate) fn elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     let mut found = Vec::new();
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
