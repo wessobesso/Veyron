@@ -542,10 +542,12 @@ impl AppRuntime {
         id: &crate::ids::VmId,
         name: &str,
         workload: &str,
+        disk_size_gib: u32,
     ) -> Result<crate::template::VmTemplate> {
         let settings = self.vms.get_settings(id)?;
         let config = self.vms.get_config(id)?;
-        let mut template = crate::template::template_from_settings(&settings, name, workload)?;
+        let mut template =
+            crate::template::template_from_settings(&settings, name, workload, disk_size_gib)?;
         template.os_type = config.os_type;
         template.gpu_mode = match config.gpu.role {
             crate::gpu::device::GpuRole::PermanentPassthrough => "permanent-passthrough".into(),

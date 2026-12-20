@@ -20,6 +20,7 @@ use virt::sys;
 use crate::domain_xml::escape;
 use crate::error::map_virt_error;
 use crate::firmware::existing_nvram_path;
+use crate::portability::run_cancellable;
 use crate::state::map_domain_state;
 use crate::storage::{
     activate_storage_pool, inspect_path, pool_directory, refresh_storage_pool,
@@ -156,11 +157,7 @@ pub fn clone_vm(
         let mut disk_paths = Vec::new();
         let total = writable.len().max(1);
         for (index, (disk, target)) in writable.iter().zip(request.disks.iter()).enumerate() {
-            if control.cancelled() {
-                return Err(Error::Interrupted(
-                    "clone was cancelled; created clone resources were removed".into(),
-                ));
-            }
+            check_cancelled(control)?;
             let percent = 18 + ((index as u8).saturating_mul(50) / total as u8);
             control.report(CloneProgress::new(
                 percent,
@@ -187,7 +184,11 @@ pub fn clone_vm(
             };
             let format = match request.kind {
                 CloneKind::Linked => DiskFormat::Qcow2,
-                CloneKind::Full => inspect_path(conn, &source_path).0,
+                // The clone keeps the driver type of the definition.
+                CloneKind::Full => writable
+                    .iter()
+                    .find(|item| item.path == source_path)
+                    .map_or(disk.format, |item| item.format),
             };
             let volume_name = volume_file_name_for(&target.target_name, format);
             validate_volume_name(&volume_name)?;
@@ -207,7 +208,7 @@ pub fn clone_vm(
             }
             let created = match request.kind {
                 CloneKind::Full => {
-                    copy_volume_full(conn, &pool, &volume_name, &source_path, format)?
+                    copy_volume_full(conn, &pool, &volume_name, &source_path, format, control)?
                 }
                 CloneKind::Linked => create_linked_volume(conn, &pool, &volume_name, &source_path)?,
             };
@@ -220,6 +221,7 @@ pub fn clone_vm(
             disk_paths.push(created);
         }
 
+        check_cancelled(control)?;
         control.report(CloneProgress::new(
             74,
             "Generating a new UUID, MAC addresses, and firmware files",
@@ -239,6 +241,7 @@ pub fn clone_vm(
             nvram.as_deref(),
             &macs,
         )?;
+        check_cancelled(control)?;
         if xml.contains(&source_uuid) {
             return Err(Error::Hypervisor(
                 "cloned domain XML still contains the source UUID".into(),
@@ -309,18 +312,74 @@ fn refuse_unsupported_linked(conn: &Connect, disks: &[crate::xml::DiskSummary]) 
     Ok(())
 }
 
+fn check_cancelled(control: &dyn CloneControl) -> Result<()> {
+    if control.cancelled() {
+        return Err(cancelled_error());
+    }
+    Ok(())
+}
+
+fn cancelled_error() -> Error {
+    Error::Interrupted("the clone was cancelled; the disks it had created were removed".into())
+}
+
+/// Claim the destination, when this process can do the copy itself.
+///
+/// That is normal for `qemu:///session`. Files of `qemu:///system` usually
+/// belong to other users, so libvirt has to copy those.
+fn can_copy_directly(source: &str, destination: &Path) -> bool {
+    fs::File::open(source).is_ok()
+        && fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .is_ok()
+}
+
 fn copy_volume_full(
     conn: &Connect,
     pool: &virt::storage_pool::StoragePool,
     name: &str,
     source_path: &str,
     format: DiskFormat,
+    control: &dyn CloneControl,
 ) -> Result<String> {
     let (capacity, _) = volume_capacity(conn, source_path);
     let format_name = match format {
         DiskFormat::Raw => "raw",
         _ => "qcow2",
     };
+    if let Ok(directory) = pool_directory(pool) {
+        let path = Path::new(&directory).join(name);
+        if can_copy_directly(source_path, &path) {
+            let path = path.display().to_string();
+            // Never guess the source format: a guest controls what a raw disk contains.
+            let copied = run_cancellable(
+                Command::new("qemu-img").args([
+                    "convert",
+                    "-f",
+                    format_name,
+                    "-O",
+                    format_name,
+                    source_path,
+                    &path,
+                ]),
+                &|| control.cancelled(),
+            );
+            if let Err(error) = copied {
+                let _ = fs::remove_file(&path);
+                return Err(match error {
+                    Error::Interrupted(_) => cancelled_error(),
+                    other => {
+                        Error::Hypervisor(format!("could not copy disk {source_path}: {other}"))
+                    }
+                });
+            }
+            let _ = refresh_storage_pool(pool);
+            return Ok(path);
+        }
+    }
+    // libvirt cannot abort a copy, so a cancelled clone stops after this disk.
     let xml = format!(
         "<volume>\n  <name>{}</name>\n  <capacity unit='bytes'>{capacity}</capacity>\n  <target>\n    <format type='{format_name}'/>\n  </target>\n</volume>\n",
         escape(name)
@@ -340,16 +399,26 @@ fn copy_volume_full(
     let path = volume
         .path()
         .map_err(|err| map_virt_error(err, "read cloned volume path"))?;
-    let status = Command::new("qemu-img")
-        .args(["convert", "-O", format_name, source_path, &path])
-        .stdin(std::process::Stdio::null())
-        .status()
-        .map_err(|err| Error::Hypervisor(format!("copy disk with qemu-img: {err}")))?;
-    if !status.success() {
+    let copied = run_cancellable(
+        Command::new("qemu-img").args([
+            "convert",
+            "-f",
+            format_name,
+            "-O",
+            format_name,
+            source_path,
+            &path,
+        ]),
+        &|| control.cancelled(),
+    );
+    if let Err(error) = copied {
         let _ = volume.delete(0);
-        return Err(Error::Hypervisor(format!(
-            "full clone could not copy disk {source_path}"
-        )));
+        return Err(match error {
+            Error::Interrupted(_) => cancelled_error(),
+            other => Error::Hypervisor(format!(
+                "full clone could not copy disk {source_path}: {other}"
+            )),
+        });
     }
     Ok(path)
 }

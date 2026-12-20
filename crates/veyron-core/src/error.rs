@@ -20,7 +20,7 @@ pub enum Error {
     DynamicGpuUnavailable(String),
 
     /// The VM configuration is internally inconsistent.
-    #[error("invalid virtual machine configuration: {0}")]
+    #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
     /// The hypervisor connection could not be opened.
@@ -31,8 +31,8 @@ pub enum Error {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
-    /// The requested virtual machine does not exist on this connection.
-    #[error("virtual machine not found: {0}")]
+    /// The requested machine, disk, network, or file does not exist.
+    #[error("not found: {0}")]
     NotFound(String),
 
     /// A mutating hypervisor operation was refused because it is reserved for a later phase.
@@ -135,7 +135,7 @@ impl Error {
                 "DynamicGPU is optional. Ordinary virtual machines can still be managed without it."
             }
             Self::InvalidConfig(_) => {
-                "Correct the highlighted fields and try again. Existing definitions were not overwritten."
+                "Correct the setting and try again. Existing definitions were not overwritten."
             }
             Self::ConnectionFailed(_) => {
                 "Check that libvirt is installed, then reconnect. qemu:///session does not require administrator rights."

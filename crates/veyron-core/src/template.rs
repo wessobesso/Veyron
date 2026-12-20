@@ -49,9 +49,27 @@ pub struct VmTemplate {
     pub boot_order: Vec<String>,
 }
 
+/// Disk size used when the size of the source disk is unknown.
+pub const DEFAULT_DISK_SIZE_GIB: u32 = 32;
+/// Largest disk size a template can ask for.
+pub const MAX_DISK_SIZE_GIB: u32 = 16384;
+
+/// Round a disk capacity up to whole GiB, within the limits of a template.
+pub fn disk_size_gib(capacity_bytes: u64) -> u32 {
+    if capacity_bytes == 0 {
+        return DEFAULT_DISK_SIZE_GIB;
+    }
+    capacity_bytes
+        .div_ceil(1 << 30)
+        .min(u64::from(MAX_DISK_SIZE_GIB)) as u32
+}
+
 impl VmTemplate {
     pub fn validate(&self) -> Result<()> {
-        validate_machine_name(&self.name)?;
+        validate_machine_name(&self.name).map_err(|error| match error {
+            Error::InvalidConfig(detail) => Error::InvalidConfig(format!("template {detail}")),
+            other => other,
+        })?;
         if self.sockets == 0 || self.cores == 0 || self.threads == 0 {
             return Err(Error::InvalidConfig(
                 "template CPU topology must provide at least one vCPU".into(),
@@ -66,6 +84,11 @@ impl VmTemplate {
             return Err(Error::InvalidConfig(
                 "template disk size must be at least 1 GiB".into(),
             ));
+        }
+        if self.disk_size_gib > MAX_DISK_SIZE_GIB {
+            return Err(Error::InvalidConfig(format!(
+                "template disk size must be at most {MAX_DISK_SIZE_GIB} GiB"
+            )));
         }
         match self.disk_format.as_str() {
             "qcow2" | "raw" => {}
@@ -200,11 +223,43 @@ pub fn load_template(id: &str) -> Result<VmTemplate> {
 pub fn save_template(template: &VmTemplate) -> Result<()> {
     template.validate()?;
     reject_sensitive_fields(template)?;
+    let path = template_path(&template.id)?;
+    reject_duplicate_name(template, &path)?;
     let dir = templates_dir()?;
     ensure_dir(&dir)?;
     let json = serde_json::to_string_pretty(template)
         .map_err(|err| Error::InvalidConfig(format!("could not serialize template: {err}")))?;
-    write_atomic(&template_path(&template.id)?, &json)
+    write_atomic(&path, &json)
+}
+
+/// Names are compared without case, as they are sorted and shown side by side.
+///
+/// Templates that already shared a name before this check can still be edited
+/// as long as the name itself does not change.
+fn reject_duplicate_name(template: &VmTemplate, path: &std::path::Path) -> Result<()> {
+    let name = template.name.trim().to_lowercase();
+    if path.is_file()
+        && load_template_file(path).is_ok_and(|stored| stored.name.trim().to_lowercase() == name)
+    {
+        return Ok(());
+    }
+    let Ok(entries) = fs::read_dir(templates_dir()?) else {
+        return Ok(());
+    };
+    let taken = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|other| other != path && other.extension().is_some_and(|ext| ext == "json"))
+        // An unreadable file must not block every other template.
+        .filter_map(|other| load_template_file(&other).ok())
+        .find(|other| other.name.trim().to_lowercase() == name);
+    match taken {
+        Some(other) => Err(Error::AlreadyExists(format!(
+            "a template named {} already exists; choose another name",
+            other.name
+        ))),
+        None => Ok(()),
+    }
 }
 
 pub fn delete_template(request: &DeleteTemplateRequest) -> Result<()> {
@@ -224,8 +279,8 @@ pub fn template_from_settings(
     settings: &VmSettings,
     name: &str,
     workload: &str,
+    disk_size_gib: u32,
 ) -> Result<VmTemplate> {
-    validate_machine_name(name)?;
     let disk = settings.storage.disks.first();
     let network = settings.network.interfaces.first();
     let template = VmTemplate {
@@ -245,7 +300,7 @@ pub fn template_from_settings(
         threads: settings.system.threads.max(1),
         host_passthrough: settings.system.host_passthrough,
         memory_mib: settings.system.memory_mib.max(256),
-        disk_size_gib: 32,
+        disk_size_gib,
         disk_format: disk
             .map(|item| match item.format {
                 DiskFormat::Raw => "raw",
@@ -631,5 +686,69 @@ mod tests {
         .unwrap();
         template.description = "password=hidden".into();
         assert!(reject_sensitive_fields(&template).is_err());
+    }
+
+    fn named(name: &str) -> VmTemplate {
+        template_from_config(&VmConfig::new(VmId::new("src"), "guest"), name, "", 20).unwrap()
+    }
+
+    #[test]
+    fn template_names_must_be_unique() {
+        with_temp_config(|| {
+            let first = named("Desktop");
+            save_template(&first).unwrap();
+            let error = save_template(&named("desktop")).unwrap_err();
+            assert!(matches!(error, Error::AlreadyExists(_)));
+            assert!(error.to_string().contains("Desktop"), "{error}");
+
+            let mut second = named("server");
+            save_template(&second).unwrap();
+            second.name = "Desktop".into();
+            assert!(save_template(&second).is_err());
+            assert_eq!(load_template(&second.id).unwrap().name, "server");
+
+            // Editing without renaming, or changing only the case, is fine.
+            let mut first = first;
+            first.disk_size_gib = 100;
+            save_template(&first).unwrap();
+            first.name = "DESKTOP".into();
+            save_template(&first).unwrap();
+            assert_eq!(load_template(&first.id).unwrap().disk_size_gib, 100);
+        });
+    }
+
+    #[test]
+    fn templates_that_already_share_a_name_stay_editable() {
+        with_temp_config(|| {
+            let first = named("old");
+            save_template(&first).unwrap();
+            let mut second = named("other");
+            second.name = "old".into();
+            let json = serde_json::to_string(&second).unwrap();
+            fs::write(template_path(&second.id).unwrap(), json).unwrap();
+            second.memory_mib = 4096;
+            save_template(&second).unwrap();
+            assert_eq!(list_templates().unwrap().len(), 2);
+        });
+    }
+
+    #[test]
+    fn template_disk_sizes_are_checked_and_rounded_up() {
+        assert_eq!(disk_size_gib(0), DEFAULT_DISK_SIZE_GIB);
+        assert_eq!(disk_size_gib(1), 1);
+        assert_eq!(disk_size_gib(20 << 30), 20);
+        assert_eq!(disk_size_gib((20 << 30) + 1), 21);
+        assert_eq!(disk_size_gib(u64::MAX), MAX_DISK_SIZE_GIB);
+        let mut template = named("disk");
+        for size in [0, MAX_DISK_SIZE_GIB + 1] {
+            template.disk_size_gib = size;
+            let error = template.validate().unwrap_err().to_string();
+            assert!(error.contains("disk size"), "{error}");
+        }
+        template.disk_size_gib = MAX_DISK_SIZE_GIB;
+        template.validate().unwrap();
+        template.name = String::new();
+        let error = template.validate().unwrap_err().to_string();
+        assert!(error.contains("template name"), "{error}");
     }
 }

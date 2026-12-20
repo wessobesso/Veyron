@@ -300,6 +300,8 @@ impl ExportRequest {
 pub struct ExportOutcome {
     pub package_path: String,
     pub files: Vec<String>,
+    /// What the export leaves out or still expects from the target host.
+    pub warnings: Vec<String>,
 }
 
 /// Progress reported by a long-running import or export.

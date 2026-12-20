@@ -55,25 +55,20 @@ impl OperationRecord {
 }
 
 /// Bounded in-memory history of recent operations.
+///
+/// Several operations may run at once, for example a clone and a VM start.
 #[derive(Debug, Clone, Default)]
 pub struct OperationLog {
     next_id: u64,
     records: Vec<OperationRecord>,
-    current: Option<u64>,
+    /// Finished operation to announce until it is dismissed or replaced.
+    notice: Option<u64>,
 }
 
 impl OperationLog {
     pub fn start(&mut self, title: impl Into<String>, detail: impl Into<String>) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
-        if let Some(current) = self.current {
-            self.finish(
-                current,
-                OperationSeverity::Warning,
-                "The previous operation was interrupted by a newer request.",
-                "Refresh inventory before retrying.",
-            );
-        }
         self.records.push(OperationRecord {
             id,
             title: redact_text(&title.into()),
@@ -84,7 +79,6 @@ impl OperationLog {
             timestamp_secs: now_secs(),
         });
         self.trim();
-        self.current = Some(id);
         id
     }
 
@@ -109,26 +103,29 @@ impl OperationLog {
             record.hint = redact_text(&hint.into());
             record.finished = true;
             record.timestamp_secs = now_secs();
-        }
-        if self.current == Some(id) {
-            self.current = None;
+            self.notice = Some(id);
         }
     }
 
-    pub fn interrupt_current(&mut self, reason: &str) {
-        if let Some(id) = self.current {
-            self.finish(
-                id,
-                OperationSeverity::Warning,
-                reason,
-                "Refresh inventory to confirm the current virtual machine state.",
-            );
-        }
-    }
-
+    /// The most recently started operation that is still running.
     pub fn current(&self) -> Option<&OperationRecord> {
-        self.current
-            .and_then(|id| self.records.iter().find(|record| record.id == id))
+        self.records.iter().rev().find(|record| !record.finished)
+    }
+
+    /// The result to announce, if it has not been dismissed.
+    pub fn notice(&self) -> Option<&OperationRecord> {
+        let id = self.notice?;
+        self.records.iter().find(|record| record.id == id)
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.notice = None;
+    }
+
+    /// Forget finished operations. Running ones stay listed.
+    pub fn clear_finished(&mut self) {
+        self.records.retain(|record| !record.finished);
+        self.notice = None;
     }
 
     pub fn latest_finished(&self) -> Option<&OperationRecord> {
@@ -140,9 +137,11 @@ impl OperationLog {
     }
 
     fn trim(&mut self) {
-        if self.records.len() > MAX_HISTORY {
-            let drop = self.records.len() - MAX_HISTORY;
-            self.records.drain(0..drop);
+        while self.records.len() > MAX_HISTORY {
+            let Some(oldest) = self.records.iter().position(|record| record.finished) else {
+                break;
+            };
+            self.records.remove(oldest);
         }
     }
 }
@@ -167,18 +166,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn starting_a_new_operation_interrupts_the_previous_one() {
+    fn operations_can_run_side_by_side() {
         let mut log = OperationLog::default();
-        let first = log.start("Refresh", "qemu:///session");
+        let clone = log.start("Clone", "guest");
+        let start = log.start("Start", "other");
+        log.finish(start, OperationSeverity::Success, "started", "");
+        assert_eq!(log.current().unwrap().id, clone);
+        assert!(!log.current().unwrap().finished);
+        assert_eq!(log.notice().unwrap().id, start);
+    }
+
+    #[test]
+    fn a_dismissed_notice_stays_away_until_the_next_result() {
+        let mut log = OperationLog::default();
+        let first = log.start("Start", "guest");
+        assert!(log.notice().is_none());
+        log.finish(first, OperationSeverity::Failure, "no KVM", "");
+        assert_eq!(log.notice().unwrap().severity, OperationSeverity::Failure);
+        log.dismiss_notice();
+        assert!(log.notice().is_none());
+        assert_eq!(log.records().len(), 1);
         let second = log.start("Start", "guest");
-        let interrupted = log
-            .records()
-            .iter()
-            .find(|record| record.id == first)
-            .unwrap();
-        assert!(interrupted.finished);
-        assert_eq!(interrupted.severity, OperationSeverity::Warning);
-        assert_eq!(log.current().unwrap().id, second);
+        assert!(log.notice().is_none());
+        log.finish(second, OperationSeverity::Success, "running", "");
+        assert_eq!(log.notice().unwrap().id, second);
+    }
+
+    #[test]
+    fn clearing_and_trimming_keep_running_operations() {
+        let mut log = OperationLog::default();
+        let running = log.start("Clone", "guest");
+        for _ in 0..MAX_HISTORY + 5 {
+            let id = log.start("Start", "guest");
+            log.finish(id, OperationSeverity::Success, "", "");
+        }
+        assert_eq!(log.records().len(), MAX_HISTORY);
+        assert_eq!(log.current().unwrap().id, running);
+        log.clear_finished();
+        assert_eq!(log.records().len(), 1);
+        assert!(log.notice().is_none());
     }
 
     #[test]
@@ -189,17 +215,5 @@ mod tests {
         let record = log.latest_finished().unwrap();
         assert!(!record.detail.contains("hidden"));
         assert!(!record.title.contains("hidden"));
-    }
-
-    #[test]
-    fn interrupted_operations_do_not_stay_marked_running() {
-        let mut log = OperationLog::default();
-        log.start("Shut down", "guest");
-        log.interrupt_current("The manager closed before shutdown finished.");
-        assert!(log.current().is_none());
-        assert_eq!(
-            log.latest_finished().unwrap().severity,
-            OperationSeverity::Warning
-        );
     }
 }

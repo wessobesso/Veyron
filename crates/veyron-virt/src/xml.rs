@@ -366,7 +366,7 @@ fn parse_memory_mib(xml: &str) -> Option<u32> {
     Some((kib / 1024) as u32)
 }
 
-fn parse_disk(block: &str) -> DiskSummary {
+pub(crate) fn parse_disk(block: &str) -> DiskSummary {
     let device = attr_of(block, "device").unwrap_or_else(|| "disk".to_string());
     let path = first_element(block, "source")
         .and_then(|source| {
