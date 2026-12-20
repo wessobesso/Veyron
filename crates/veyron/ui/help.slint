@@ -33,14 +33,49 @@ export component HelpWindow inherits Window {
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
-                spacing: 10px;
-                MutedText { text: "Ctrl+N creates a virtual machine. Ctrl+R refreshes inventory. Ctrl+F focuses search. Ctrl+, opens Preferences. F1 opens this help."; }
-                MutedText { text: "The inventory can be searched by name or identifier and filtered by power state. Sort by name or state from the sidebar controls."; }
-                MutedText { text: "qemu:///session is unprivileged and limited. qemu:///system usually needs libvirt group membership or an administrator-approved permission. Veyron never elevates privileges on its own."; }
-                MutedText { text: "Start, pause, shut down, console, clone, and snapshot actions apply to the selected machine. Force stop, snapshot restore, and snapshot delete always ask for confirmation."; }
-                MutedText { text: "Storage, network, and clone changes apply only to powered-off guests. Running machines keep their disk and interface configuration."; }
-                MutedText { text: "If a libvirt connection drops, use Reconnect. Interrupted operations are marked as warnings so the UI does not keep showing a stale running state."; }
-                MutedText { text: "System compatibility reports detect missing QEMU, KVM, OVMF, and viewers. Export excludes passwords, domain XML, and disk contents."; }
+                alignment: start;
+                padding-right: 12px;
+                spacing: 12px;
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Keyboard"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "Up and Down select the previous or next virtual machine. Escape dismisses the notification. Ctrl+N creates a machine, Ctrl+E opens its settings, and Ctrl+Shift+C opens its console. Ctrl+F searches, Ctrl+R refreshes, Ctrl+Shift+R reconnects, Ctrl+, opens Preferences, F1 opens this help, and Ctrl+Q quits."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Connections"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "qemu:///session runs as your user and needs no extra rights, but cannot start virtual networks on most systems. qemu:///system usually needs libvirt group membership or a permission from an administrator. Veyron never raises its own privileges. If the connection drops, use Reconnect."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Power"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "Shut Down asks the guest operating system to power off, so it needs a guest that listens. Force Stop cuts the power and always asks first."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Settings, storage, and networks"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "Most settings need a powered-off machine. Disks and VirtIO network interfaces can also be added while it runs. Removing them needs a powered-off machine."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Clone"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "Cloning needs a powered-off machine. A full clone has independent disks. A linked clone is small but needs the original disk to stay unchanged. Cancel removes everything the clone had created."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Import and export"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "A complete export is a folder that works on another computer. A domain definition has no disks. Import accepts an export package, a libvirt domain XML file, or a qcow2, raw, or VMDK disk image."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "Templates"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "A template stores settings and a default disk size, not disk contents. Every template needs its own name."; }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "When something fails"; color: Palette.foreground; font-weight: 600; }
+                    MutedText { text: "View, Recent operations lists what was done and why something failed. Help, System compatibility checks this computer for missing parts."; }
+                }
             }
         }
 

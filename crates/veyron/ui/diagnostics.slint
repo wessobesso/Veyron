@@ -48,7 +48,7 @@ export component DiagnosticsWindow inherits Window {
                 clicked => { root.refresh-requested(); }
             }
             Button {
-                text: "Export report…";
+                text: "Export report";
                 enabled: !root.busy && root.report-text != "";
                 clicked => { root.export-requested(); }
             }

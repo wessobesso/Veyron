@@ -27,6 +27,8 @@ export component AppWindow inherits Window {
     min-width: 1120px;
     min-height: 600px;
     background: Palette.background;
+    // Arrow keys work in the machine list without clicking it first.
+    forward-focus: inventory-keys;
 
     in property <[VmListItem]> vms: [];
     in-out property <int> selected-index: -1;
@@ -236,10 +238,6 @@ export component AppWindow inherits Window {
                 activated => { root.console-requested(); }
             }
             MenuItem {
-                title: "Add…";
-                enabled: false;
-            }
-            MenuItem {
                 title: "Remove…";
                 enabled: root.remove-enabled;
                 activated => { root.remove-requested(); }
@@ -270,7 +268,7 @@ export component AppWindow inherits Window {
                 activated => { root.focus-search(); }
             }
             MenuItem {
-                title: "Recent operations";
+                title: "Recent operations…";
                 activated => { root.open-operations(); }
             }
             MenuSeparator { }
@@ -320,7 +318,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    FocusScope {
+    inventory-keys := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.DownArrow) {
                 root.move-selection(1);
@@ -582,12 +580,24 @@ export component AppWindow inherits Window {
 
                     if root.vms.length > 0: ListView {
                         vertical-stretch: 1;
+                        property <length> row-height: root.large-text ? 60px : 52px;
+                        property <int> shown-index: root.selected-index;
+                        // Keep the selected machine in view when it is chosen with the keyboard.
+                        changed shown-index => {
+                            if (self.shown-index >= 0) {
+                                if (self.shown-index * self.row-height < -self.content-y) {
+                                    self.content-y = -self.shown-index * self.row-height;
+                                } else if ((self.shown-index + 1) * self.row-height > self.visible-height - self.content-y) {
+                                    self.content-y = self.visible-height - (self.shown-index + 1) * self.row-height;
+                                }
+                            }
+                        }
                         for vm[index] in root.vms: VmRow {
                             item: vm;
                             selected: index == root.selected-index;
                             large-text: root.large-text;
                             clicked => {
-                                root.selected-index = index;
+                                inventory-keys.focus();
                                 root.vm-selected(index);
                             }
                         }
@@ -609,222 +619,234 @@ export component AppWindow inherits Window {
                     body: root.empty-body;
                 }
 
-                if root.has-selection: VerticalLayout {
-                    padding: 16px;
-                    spacing: 12px;
-
-                    HorizontalLayout {
-                        spacing: 10px;
-
-                        VerticalLayout {
-                            alignment: center;
-                            StatusDot {
-                                state-kind: root.selected-state-kind;
-                            }
+                // Typing in the details must not switch to another machine.
+                if root.has-selection: FocusScope {
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                    key-pressed(event) => {
+                        if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                            return accept;
                         }
-
-                        VerticalLayout {
-                            spacing: 2px;
-                            horizontal-stretch: 1;
-
-                            Text {
-                                text: root.selected-name;
-                                color: Palette.foreground;
-                                font-size: root.large-text ? 24px : 22px;
-                                font-weight: 600;
-                            }
-
-                            MutedText {
-                                text: root.selected-state-label;
-                            }
-                        }
+                        reject
                     }
 
-                    TabWidget {
-                        vertical-stretch: 1;
-                        current-index <=> root.details-tab;
-                        changed current-index => {
-                            root.details-tab-changed(self.current-index);
-                        }
+                VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
 
-                        Tab {
-                            title: "Details";
+                        HorizontalLayout {
+                            spacing: 10px;
 
-                            ScrollView {
-                                VerticalBox {
-                                    Panel {
-                                        VerticalLayout {
-                                            padding: 12px;
-                                            spacing: 2px;
+                            VerticalLayout {
+                                alignment: center;
+                                StatusDot {
+                                    state-kind: root.selected-state-kind;
+                                }
+                            }
 
-                                            SectionTitle {
-                                                text: "Configuration summary";
-                                            }
+                            VerticalLayout {
+                                spacing: 2px;
+                                horizontal-stretch: 1;
 
-                                            MutedText {
-                                                text: "Read-only configuration from the selected libvirt connection.";
-                                            }
+                                Text {
+                                    text: root.selected-name;
+                                    color: Palette.foreground;
+                                    font-size: root.large-text ? 24px : 22px;
+                                    font-weight: 600;
+                                }
 
-                                            for entry in root.detail-entries: DetailRow {
-                                                label: entry.label;
-                                                value: entry.value;
-                                            }
-                                        }
-                                    }
+                                MutedText {
+                                    text: root.selected-state-label;
                                 }
                             }
                         }
 
-                        Tab {
-                            title: "Snapshots";
+                        TabWidget {
+                            vertical-stretch: 1;
+                            current-index <=> root.details-tab;
+                            changed current-index => {
+                                root.details-tab-changed(self.current-index);
+                            }
 
-                            ScrollView {
-                                VerticalBox {
-                                    if !root.has-selection: EmptyState {
-                                        title: "No virtual machine selected";
-                                        body: root.snapshots-placeholder;
-                                    }
-                                    if root.has-selection: HorizontalLayout {
-                                        spacing: 10px;
+                            Tab {
+                                title: "Details";
+
+                                ScrollView {
+                                    VerticalBox {
                                         Panel {
-                                            width: 280px;
                                             VerticalLayout {
-                                                padding: 10px;
-                                                spacing: 8px;
-                                                SectionTitle { text: "Snapshot tree"; }
-                                                MutedText { text: root.snapshot-banner; }
-                                                ListView {
-                                                    vertical-stretch: 1;
-                                                    for item[index] in root.snapshot-items: Rectangle {
-                                                        height: 64px;
-                                                        background: index == root.selected-snapshot ? Palette.selection-background : transparent;
-                                                        TouchArea {
-                                                            clicked => { root.snapshot-selected(index); }
-                                                        }
-                                                        VerticalLayout {
-                                                            padding: 6px;
-                                                            spacing: 2px;
-                                                            Text {
-                                                                text: item.name;
-                                                                color: index == root.selected-snapshot ? Palette.selection-foreground : Palette.foreground;
-                                                                overflow: elide;
-                                                            }
-                                                            Text {
-                                                                text: item.summary;
-                                                                color: index == root.selected-snapshot ? Palette.selection-foreground : Palette.foreground;
-                                                                font-size: 12px;
-                                                                overflow: elide;
-                                                            }
-                                                        }
-                                                    }
+                                                padding: 12px;
+                                                spacing: 2px;
+
+                                                SectionTitle {
+                                                    text: "Configuration summary";
                                                 }
-                                            }
-                                        }
-                                        Panel {
-                                            horizontal-stretch: 1;
-                                            VerticalLayout {
-                                                padding: 10px;
-                                                spacing: 8px;
-                                                SectionTitle { text: "Snapshot details"; }
-                                                if root.snapshot-details.length == 0: MutedText {
-                                                    text: "Select a snapshot to inspect disks, memory, and state.";
+
+                                                MutedText {
+                                                    text: "Read-only configuration from the selected libvirt connection.";
                                                 }
-                                                for entry in root.snapshot-details: DetailRow {
+
+                                                for entry in root.detail-entries: DetailRow {
                                                     label: entry.label;
                                                     value: entry.value;
                                                 }
-                                                SectionTitle { text: "Create snapshot"; }
-                                                LineEdit {
-                                                    placeholder-text: "Snapshot name";
-                                                    text <=> root.snapshot-name;
-                                                    enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
-                                                }
-                                                LineEdit {
-                                                    placeholder-text: "Description";
-                                                    text <=> root.snapshot-description;
-                                                    enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
-                                                }
-                                                ComboBox {
-                                                    model: ["Internal snapshot", "External snapshot"];
-                                                    current-index <=> root.snapshot-kind-index;
-                                                    enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
-                                                }
-                                                CheckBox {
-                                                    text: "Include memory state";
-                                                    checked <=> root.snapshot-include-memory;
-                                                    enabled: root.snapshot-actions-enabled && root.snapshot-memory-available && !root.snapshot-busy;
-                                                }
-                                                LineEdit {
-                                                    placeholder-text: "New name for the selected snapshot";
-                                                    text <=> root.snapshot-rename;
-                                                    enabled: root.snapshot-rename-available && !root.snapshot-busy;
-                                                }
-                                                HorizontalLayout {
-                                                    spacing: 8px;
-                                                    Button {
-                                                        text: "Refresh";
-                                                        enabled: !root.snapshot-busy;
-                                                        clicked => { root.snapshot-refresh-requested(); }
-                                                    }
-                                                    Button {
-                                                        text: "Create";
-                                                        enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
-                                                        clicked => { root.snapshot-create-requested(); }
-                                                    }
-                                                    Button {
-                                                        text: "Restore…";
-                                                        enabled: root.selected-snapshot >= 0 && !root.snapshot-busy;
-                                                        clicked => { root.snapshot-restore-requested(); }
-                                                    }
-                                                    Button {
-                                                        text: "Rename";
-                                                        enabled: root.snapshot-rename-available && !root.snapshot-busy;
-                                                        clicked => { root.snapshot-rename-requested(); }
-                                                    }
-                                                    Button {
-                                                        text: "Delete…";
-                                                        enabled: root.selected-snapshot >= 0 && !root.snapshot-busy;
-                                                        clicked => { root.snapshot-delete-requested(); }
-                                                    }
-                                                }
-                                                if root.snapshot-status != "": MutedText { text: root.snapshot-status; }
-                                                if root.snapshot-error != "": MutedText { text: root.snapshot-error; }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        Tab {
-                            title: "Logs";
+                            Tab {
+                                title: "Snapshots";
 
-                            ScrollView {
-                                VerticalBox {
-                                    Panel {
-                                        VerticalLayout {
-                                            padding: 12px;
-                                            spacing: 8px;
-
-                                            SectionTitle {
-                                                text: "Machine log";
+                                ScrollView {
+                                    VerticalBox {
+                                        if !root.has-selection: EmptyState {
+                                            title: "No virtual machine selected";
+                                            body: root.snapshots-placeholder;
+                                        }
+                                        if root.has-selection: HorizontalLayout {
+                                            spacing: 10px;
+                                            Panel {
+                                                width: 280px;
+                                                VerticalLayout {
+                                                    padding: 10px;
+                                                    spacing: 8px;
+                                                    SectionTitle { text: "Snapshot tree"; }
+                                                    MutedText { text: root.snapshot-banner; }
+                                                    ListView {
+                                                        vertical-stretch: 1;
+                                                        for item[index] in root.snapshot-items: Rectangle {
+                                                            height: 64px;
+                                                            background: index == root.selected-snapshot ? Palette.selection-background : transparent;
+                                                            TouchArea {
+                                                                clicked => { root.snapshot-selected(index); }
+                                                            }
+                                                            VerticalLayout {
+                                                                padding: 6px;
+                                                                spacing: 2px;
+                                                                Text {
+                                                                    text: item.name;
+                                                                    color: index == root.selected-snapshot ? Palette.selection-foreground : Palette.foreground;
+                                                                    overflow: elide;
+                                                                }
+                                                                Text {
+                                                                    text: item.summary;
+                                                                    color: index == root.selected-snapshot ? Palette.selection-foreground : Palette.foreground;
+                                                                    font-size: 12px;
+                                                                    overflow: elide;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
-
-                                            MutedText {
-                                                text: root.logs-placeholder;
+                                            Panel {
+                                                horizontal-stretch: 1;
+                                                VerticalLayout {
+                                                    padding: 10px;
+                                                    spacing: 8px;
+                                                    SectionTitle { text: "Snapshot details"; }
+                                                    if root.snapshot-details.length == 0: MutedText {
+                                                        text: "Select a snapshot to inspect disks, memory, and state.";
+                                                    }
+                                                    for entry in root.snapshot-details: DetailRow {
+                                                        label: entry.label;
+                                                        value: entry.value;
+                                                    }
+                                                    SectionTitle { text: "Create snapshot"; }
+                                                    LineEdit {
+                                                        placeholder-text: "Snapshot name";
+                                                        text <=> root.snapshot-name;
+                                                        enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
+                                                    }
+                                                    LineEdit {
+                                                        placeholder-text: "Description";
+                                                        text <=> root.snapshot-description;
+                                                        enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
+                                                    }
+                                                    ComboBox {
+                                                        model: ["Internal snapshot", "External snapshot"];
+                                                        current-index <=> root.snapshot-kind-index;
+                                                        enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
+                                                    }
+                                                    CheckBox {
+                                                        text: "Include memory state";
+                                                        checked <=> root.snapshot-include-memory;
+                                                        enabled: root.snapshot-actions-enabled && root.snapshot-memory-available && !root.snapshot-busy;
+                                                    }
+                                                    LineEdit {
+                                                        placeholder-text: "New name for the selected snapshot";
+                                                        text <=> root.snapshot-rename;
+                                                        enabled: root.snapshot-rename-available && !root.snapshot-busy;
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        Button {
+                                                            text: "Refresh";
+                                                            enabled: !root.snapshot-busy;
+                                                            clicked => { root.snapshot-refresh-requested(); }
+                                                        }
+                                                        Button {
+                                                            text: "Create";
+                                                            enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
+                                                            clicked => { root.snapshot-create-requested(); }
+                                                        }
+                                                        Button {
+                                                            text: "Restore…";
+                                                            enabled: root.selected-snapshot >= 0 && !root.snapshot-busy;
+                                                            clicked => { root.snapshot-restore-requested(); }
+                                                        }
+                                                        Button {
+                                                            text: "Rename";
+                                                            enabled: root.snapshot-rename-available && !root.snapshot-busy;
+                                                            clicked => { root.snapshot-rename-requested(); }
+                                                        }
+                                                        Button {
+                                                            text: "Delete…";
+                                                            enabled: root.selected-snapshot >= 0 && !root.snapshot-busy;
+                                                            clicked => { root.snapshot-delete-requested(); }
+                                                        }
+                                                    }
+                                                    if root.snapshot-status != "": MutedText { text: root.snapshot-status; }
+                                                    if root.snapshot-error != "": MutedText { text: root.snapshot-error; }
+                                                }
                                             }
+                                        }
+                                    }
+                                }
+                            }
 
-                                            MutedText {
-                                                text: "Hypervisor: " + root.hypervisor-status + " — " + root.hypervisor-detail;
-                                            }
+                            Tab {
+                                title: "Logs";
 
-                                            if root.privilege-hint != "": MutedText {
-                                                text: root.privilege-hint;
-                                            }
+                                ScrollView {
+                                    VerticalBox {
+                                        Panel {
+                                            VerticalLayout {
+                                                padding: 12px;
+                                                spacing: 8px;
 
-                                            for entry in root.recent-operations: DetailRow {
-                                                label: entry.label;
-                                                value: entry.value;
+                                                SectionTitle {
+                                                    text: "Machine log";
+                                                }
+
+                                                MutedText {
+                                                    text: root.logs-placeholder;
+                                                }
+
+                                                MutedText {
+                                                    text: "Hypervisor: " + root.hypervisor-status + " — " + root.hypervisor-detail;
+                                                }
+
+                                                if root.privilege-hint != "": MutedText {
+                                                    text: root.privilege-hint;
+                                                }
+
+                                                for entry in root.recent-operations: DetailRow {
+                                                    label: entry.label;
+                                                    value: entry.value;
+                                                }
                                             }
                                         }
                                     }

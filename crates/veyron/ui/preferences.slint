@@ -149,21 +149,6 @@ export component PreferencesWindow inherits Window {
                                 padding: 12px;
                                 spacing: 6px;
                                 Text {
-                                    text: "Default machine folder";
-                                    color: Palette.foreground;
-                                    font-weight: 600;
-                                }
-                                MutedText {
-                                    text: "Not configured yet. Storage locations will be managed after VM operations are implemented.";
-                                }
-                            }
-                        }
-
-                        Panel {
-                            VerticalLayout {
-                                padding: 12px;
-                                spacing: 6px;
-                                Text {
                                     text: "Hypervisor status";
                                     color: Palette.foreground;
                                     font-weight: 600;
@@ -184,7 +169,7 @@ export component PreferencesWindow inherits Window {
                         }
 
                         MutedText {
-                            text: "Theme changes apply immediately to the manager and this window.";
+                            text: "Changes apply immediately and are remembered.";
                         }
 
                         Text {

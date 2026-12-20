@@ -26,6 +26,7 @@ export component TemplatesWindow inherits Window {
     in property <bool> has-selected-vm: false;
     in-out property <string> save-name: "";
     in-out property <string> save-workload: "general";
+    in-out property <int> save-disk-size-gib: 32;
     in-out property <string> name: "";
     in-out property <string> description: "";
     in-out property <string> os-type: "other";
@@ -136,6 +137,9 @@ export component TemplatesWindow inherits Window {
                             LineEdit { text <=> root.save-name; enabled: !root.busy; }
                             Text { text: "Workload"; color: Palette.foreground; }
                             LineEdit { text <=> root.save-workload; enabled: !root.busy; }
+                            Text { text: "Default disk size (GiB)"; color: Palette.foreground; }
+                            SpinBox { value <=> root.save-disk-size-gib; minimum: 1; maximum: 16384; enabled: !root.busy; }
+                            MutedText { text: "Starts with the size of the source disk. New machines get an empty disk of this size."; }
                             Button {
                                 text: "Save as template";
                                 enabled: !root.busy && root.has-selected-vm;

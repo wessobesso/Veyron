@@ -11,7 +11,7 @@ import { DetailEntry } from "types.slint";
 import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
 
 export component NetworkWindow inherits Window {
-    title: "Network Management";
+    title: root.vm-name == "" ? "Network Management" : "Network Management: " + root.vm-name;
     preferred-width: 1320px;
     preferred-height: 900px;
     min-width: 1180px;

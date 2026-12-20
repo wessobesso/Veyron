@@ -140,19 +140,6 @@ pub fn cd_bus_from_index(index: i32) -> StorageControllerKind {
     }
 }
 
-pub fn browse_iso() -> Option<String> {
-    crate::portability_ui::pick_path(&[
-        (
-            "kdialog",
-            &["--getopenfilename", ".", "*.iso *.ISO|ISO images"],
-        ),
-        (
-            "zenity",
-            &["--file-selection", "--file-filter=ISO images | *.iso *.ISO"],
-        ),
-    ])
-}
-
 fn format_label(format: DiskFormat) -> &'static str {
     match format {
         DiskFormat::Qcow2 => "qcow2",

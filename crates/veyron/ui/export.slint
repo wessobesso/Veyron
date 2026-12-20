@@ -30,6 +30,7 @@ export component ExportWindow inherits Window {
     in property <int> progress: 0;
     in property <string> status-text: "";
     in property <string> error-text: "";
+    in property <string> warning-text: "";
 
     callback browse-destination();
     callback export-requested();
@@ -60,7 +61,7 @@ export component ExportWindow inherits Window {
         }
 
         MutedText {
-            text: "Export writes a new definition or a portable package. The source virtual machine and its disks stay unchanged. TPM secrets, credentials, and NVRAM contents are omitted.";
+            text: "A complete export is a package that works on another computer. A domain definition contains no disks and still refers to the disk files on this one. The source virtual machine stays unchanged. TPM secrets, credentials, and NVRAM contents are omitted.";
         }
 
         MutedText { text: root.connection-uri; }
@@ -103,7 +104,7 @@ export component ExportWindow inherits Window {
                             current-index <=> root.convert-index;
                             enabled: !root.busy && root.kind-index == 1;
                         }
-                        MutedText { text: "Paths of the disks to include, separated by commas. Leave empty to include every disk."; }
+                        MutedText { text: "Paths of the disks to include, separated by commas. Leave empty to include every disk. Disks you leave out are removed from the exported definition. The disk the machine boots from is always required."; }
                         LineEdit {
                             text <=> root.selected-disks;
                             enabled: !root.busy && root.kind-index == 1;
@@ -127,6 +128,13 @@ export component ExportWindow inherits Window {
             text: root.busy
                 ? ("Progress: " + root.progress + "% — " + root.status-text)
                 : root.status-text;
+        }
+
+        if root.warning-text != "": Text {
+            text: root.warning-text;
+            color: Palette.foreground;
+            font-weight: 600;
+            wrap: word-wrap;
         }
 
         if root.error-text != "": Text {

@@ -1,6 +1,8 @@
+mod activity;
 mod clone_form;
 mod compose;
 mod diagnostics;
+mod file_dialog;
 mod network;
 mod portability_ui;
 mod session;

@@ -1,15 +1,19 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use veyron_core::ids::VmId;
 use veyron_core::inventory::{visible_vm_indices, InventoryQuery, VmSortKey, VmStateFilter};
+use veyron_core::prefs::{load_preferences, save_preferences, AppPreferences};
 use veyron_core::vm::{LifecycleOp, VmPowerState, VmSummary};
 use veyron_core::AppRuntime;
 
+use crate::activity::{failure_texts, Activity};
 use crate::clone_form::{
     disk_entries as clone_disk_entries, disk_lines, disk_targets,
     kind_from_index as clone_kind_from_index, linked_supported, suggested_name,
 };
+use crate::file_dialog::{browse, Pick};
 use crate::network::{
     attachment_from_index, mode_from_index, mode_index, model_from_index, network_details,
     network_entries, nic_draft_from, nic_entries,
@@ -30,14 +34,14 @@ use crate::snapshots::{
 };
 use crate::state_lock::StateGuard;
 use crate::storage::{
-    attached_media, browse_iso, cd_bus_from_index, disk_bus_from_index, disk_entries,
-    format_from_index, host_nvme_entries, pool_entries, volume_entries,
+    attached_media, cd_bus_from_index, disk_bus_from_index, disk_entries, format_from_index,
+    host_nvme_entries, pool_entries, volume_entries,
 };
 use crate::wizard::{step_title, CreateDraft};
 use crate::{
-    AboutWindow, AppWindow, CloneWindow, ConfirmWindow, CreateWindow, DetailEntry, ExportWindow,
-    ImportWindow, NetworkWindow, PreferencesWindow, SettingsWindow, SnapshotItem, StorageWindow,
-    TemplatesWindow, VmListItem,
+    AboutWindow, AppWindow, CloneWindow, ConfirmWindow, CreateWindow, DetailEntry,
+    DiagnosticsWindow, ExportWindow, HelpWindow, ImportWindow, NetworkWindow, OperationsWindow,
+    PreferencesWindow, SettingsWindow, SnapshotItem, StorageWindow, TemplatesWindow, VmListItem,
 };
 
 #[derive(Clone, Copy)]
@@ -110,6 +114,8 @@ struct UiState {
     storage_error: String,
     storage_open: bool,
     confirm_kind: ConfirmKind,
+    /// What the open confirmation is about, see `confirm_subject`.
+    confirm_subject: Vec<String>,
     removal_preview: Option<veyron_core::vm::VmRemovalPreview>,
     open_storage_on_load: bool,
     networks: Vec<veyron_core::network::VirtualNetworkSummary>,
@@ -165,8 +171,15 @@ struct UiState {
     clone_progress: i32,
     clone_status: String,
     clone_error: String,
+    /// Set while a clone runs. Storing `true` cancels it.
+    clone_cancel: Option<Arc<AtomicBool>>,
     clone_window: slint::Weak<CloneWindow>,
     portability: Arc<Mutex<PortabilityState>>,
+    preferences: AppPreferences,
+    activity: Activity,
+    operations_window: slint::Weak<OperationsWindow>,
+    diagnostics_window: slint::Weak<DiagnosticsWindow>,
+    help_window: slint::Weak<HelpWindow>,
 }
 
 enum WorkerResult {
@@ -208,6 +221,84 @@ enum WorkerResult {
     },
 }
 
+impl UiState {
+    /// Select a row and forget what was loaded for the previous machine.
+    fn select(&mut self, index: i32) {
+        let id = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.machines.get(index))
+            .map(|machine| machine.id.clone());
+        self.selected_index = if id.is_some() { index } else { -1 };
+        self.change_selected_id(id);
+        if self.preview {
+            self.details = placeholder_details();
+        }
+    }
+
+    /// Select a machine that the next inventory refresh will list.
+    fn select_id(&mut self, id: String) {
+        self.change_selected_id(Some(id));
+    }
+
+    fn change_selected_id(&mut self, id: Option<String>) {
+        if self.selected_id != id {
+            self.selected_id = id;
+            self.details.clear();
+            // Snapshot actions use the selected machine, so the list must too.
+            self.snapshots = None;
+            self.selected_snapshot = -1;
+            self.snapshot_rename.clear();
+            self.snapshot_status.clear();
+            self.snapshot_error.clear();
+        }
+    }
+
+    /// Remember what a confirmation is about. The main window stays usable
+    /// while it is open, so the selection can change before the answer.
+    fn ask_to_confirm(&mut self, kind: ConfirmKind) {
+        self.confirm_subject = self.confirm_subject_now(kind);
+        self.confirm_kind = kind;
+    }
+
+    /// Everything the confirmed request would act on.
+    fn confirm_subject_now(&self, kind: ConfirmKind) -> Vec<String> {
+        let machine = |id: Option<VmId>| id.map(|id| id.as_str().to_string());
+        let target = match kind {
+            ConfirmKind::ForceStop | ConfirmKind::DiscardSavedState => {
+                vec![self.selected_id.clone()]
+            }
+            ConfirmKind::RemoveVm => vec![
+                self.selected_id.clone(),
+                self.removal_preview
+                    .as_ref()
+                    .map(|preview| preview.id.as_str().to_string()),
+            ],
+            ConfirmKind::RestoreSnapshot | ConfirmKind::DeleteSnapshot => vec![
+                self.selected_id.clone(),
+                selected_snapshot_summary(self).map(|snapshot| snapshot.name),
+            ],
+            ConfirmKind::DeleteVolume => {
+                vec![selected_volume(self).map(|volume| volume.path.clone())]
+            }
+            ConfirmKind::DetachDisk => vec![
+                machine(storage_machine(self)),
+                selected_disk(self).map(|disk| format!("{} {}", disk.target, disk.path)),
+            ],
+            ConfirmKind::DeleteNetwork => {
+                vec![selected_network(self).map(|network| network.name.clone())]
+            }
+            ConfirmKind::DetachNic => vec![
+                machine(network_machine(self)),
+                selected_draft_nic(self).map(|nic| format!("{} {}", nic.index, nic.mac_address)),
+            ],
+            ConfirmKind::AttachLiveNic => vec![machine(network_machine(self))],
+        };
+        std::iter::once(self.connection.uri().to_string())
+            .chain(target.into_iter().map(Option::unwrap_or_default))
+            .collect()
+    }
+}
+
 #[track_caller]
 fn lock_state(state: &Arc<Mutex<UiState>>) -> StateGuard<'_, UiState> {
     crate::state_lock::lock(state)
@@ -234,6 +325,10 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
     let import = ImportWindow::new()?;
     let export = ExportWindow::new()?;
     let templates = TemplatesWindow::new()?;
+    let operations = OperationsWindow::new()?;
+    let diagnostics = DiagnosticsWindow::new()?;
+    let help = HelpWindow::new()?;
+    let activity = Activity::new(&window, &operations);
     let portability = Arc::new(Mutex::new(PortabilityState::default()));
 
     let preview = std::env::var("VEYRON_UI_PREVIEW").ok().as_deref() == Some("1");
@@ -248,13 +343,25 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         -1
     };
 
-    let theme = match std::env::var("VEYRON_UI_THEME").ok().as_deref() {
-        Some("light") => ThemeChoice::Light,
-        Some("dark") => ThemeChoice::Dark,
+    let preferred = if preview {
+        AppPreferences::default()
+    } else {
+        load_preferences()
+    };
+    // The environment wins over the stored preferences.
+    let theme = match std::env::var("VEYRON_UI_THEME")
+        .unwrap_or_else(|_| preferred.theme.clone())
+        .as_str()
+    {
+        "light" => ThemeChoice::Light,
+        "dark" => ThemeChoice::Dark,
         _ => ThemeChoice::System,
     };
-    let connection = match std::env::var("VEYRON_UI_CONNECTION").ok().as_deref() {
-        Some("system") => ConnectionChoice::System,
+    let connection = match std::env::var("VEYRON_UI_CONNECTION")
+        .unwrap_or_else(|_| preferred.connection.clone())
+        .as_str()
+    {
+        "system" => ConnectionChoice::System,
         _ => ConnectionChoice::Session,
     };
 
@@ -323,6 +430,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         storage_error: String::new(),
         storage_open: false,
         confirm_kind: ConfirmKind::ForceStop,
+        confirm_subject: Vec::new(),
         removal_preview: None,
         open_storage_on_load: std::env::var("VEYRON_UI_OPEN_STORAGE").ok().as_deref() == Some("1"),
         networks: Vec::new(),
@@ -377,8 +485,14 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         clone_progress: 0,
         clone_status: String::new(),
         clone_error: String::new(),
+        clone_cancel: None,
         clone_window: clone.as_weak(),
         portability: Arc::clone(&portability),
+        preferences: preferred,
+        activity: activity.clone(),
+        operations_window: operations.as_weak(),
+        diagnostics_window: diagnostics.as_weak(),
+        help_window: help.as_weak(),
     }));
 
     if let Ok(tab) = std::env::var("VEYRON_UI_TAB") {
@@ -436,6 +550,13 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         Arc::clone(&state),
     );
     bind_about_window(&about);
+    bind_information_windows(
+        &window,
+        &operations,
+        &diagnostics,
+        &help,
+        Arc::clone(&state),
+    );
     bind_create_window(
         &window,
         &preferences,
@@ -502,6 +623,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
             Arc::clone(&portability),
             selection,
             refresh_inventory,
+            activity.clone(),
         );
     }
     bind_storage_window(
@@ -522,8 +644,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
     window.window().on_close_requested({
         let state = Arc::clone(&state);
         move || {
-            let runtime = Arc::clone(&lock_state(&state).runtime);
-            run_shutdown_on_quit(&runtime);
+            prepare_to_quit(&state);
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
         }
@@ -623,26 +744,44 @@ fn bind_main_window(
         let window_weak = window_weak.clone();
         let preferences_weak = preferences_weak.clone();
         move |index| {
-            let preview = {
-                let mut state = lock_state(&state);
-                state.selected_index = index;
-                state.selected_id = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| state.machines.get(index))
-                    .map(|machine| machine.id.clone());
-                if state.preview {
-                    state.details = placeholder_details();
-                }
-                state.preview
-            };
-            if let Some(window) = window_weak.upgrade() {
-                refresh_main(&window, &lock_state(&state));
-                if !preview {
-                    request_details(&window, &preferences_weak, Arc::clone(&state));
-                    request_snapshots(&window, Arc::clone(&state));
+            lock_state(&state).select(index);
+            load_selection(&window_weak, &preferences_weak, &state);
+        }
+    });
+
+    window.on_move_selection({
+        let state = Arc::clone(&state);
+        let window_weak = window_weak.clone();
+        let preferences_weak = preferences_weak.clone();
+        // A held key passes many machines. Only the last one is loaded.
+        let settle = slint::Timer::default();
+        move |step| {
+            {
+                let mut ui = lock_state(&state);
+                let Some(index) =
+                    moved_selection(ui.selected_index, step, ui.machines.len() as i32)
+                else {
+                    return;
+                };
+                ui.select(index);
+                if let Some(window) = window_weak.upgrade() {
+                    refresh_main(&window, &ui);
                 }
             }
+            let state = Arc::clone(&state);
+            let window_weak = window_weak.clone();
+            let preferences_weak = preferences_weak.clone();
+            settle.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(150),
+                move || load_selection(&window_weak, &preferences_weak, &state),
+            );
         }
+    });
+
+    window.on_dismiss_notification({
+        let activity = lock_state(&state).activity.clone();
+        move || activity.dismiss()
     });
 
     window.on_connection_changed({
@@ -870,7 +1009,7 @@ fn bind_main_window(
             confirm.set_delete_storage(false);
             confirm.set_confirm_label("Force Stop".into());
             drop(ui);
-            lock_state(&state).confirm_kind = ConfirmKind::ForceStop;
+            lock_state(&state).ask_to_confirm(ConfirmKind::ForceStop);
             let _ = confirm.show();
         }
     });
@@ -913,7 +1052,7 @@ fn bind_main_window(
             confirm.set_show_delete_storage(false);
             confirm.set_delete_storage(false);
             drop(ui);
-            lock_state(&state).confirm_kind = ConfirmKind::DiscardSavedState;
+            lock_state(&state).ask_to_confirm(ConfirmKind::DiscardSavedState);
             let _ = confirm.show();
         }
     });
@@ -940,7 +1079,6 @@ fn bind_main_window(
             }
             open_import(
                 &window,
-                &ui.runtime,
                 &ui.portability,
                 ui.connection.uri(),
                 ui.theme.index(),
@@ -985,11 +1123,9 @@ fn bind_main_window(
                 return;
             };
             let ui = lock_state(&state);
-            let selected = ui.selected_id.as_ref().and_then(|id| {
-                ui.machines
-                    .iter()
-                    .find(|machine| &machine.id == id)
-                    .map(|machine| machine.name.as_str())
+            let selected = ui.selected_id.clone().map(|id| {
+                let name = machine_name(&ui, Some(&VmId::new(id.clone())));
+                (id, name, ui.connection.uri().to_string())
             });
             open_templates(
                 &window,
@@ -1171,11 +1307,39 @@ fn bind_main_window(
     window.on_quit_app({
         let state = Arc::clone(&state);
         move || {
-            let runtime = Arc::clone(&lock_state(&state).runtime);
-            run_shutdown_on_quit(&runtime);
+            prepare_to_quit(&state);
             let _ = slint::quit_event_loop();
         }
     });
+}
+
+/// Row after moving the selection, or `None` when it does not move.
+fn moved_selection(current: i32, step: i32, rows: i32) -> Option<i32> {
+    if rows == 0 {
+        return None;
+    }
+    let next = match current {
+        ..0 if step < 0 => rows - 1,
+        ..0 => 0,
+        _ => (current + step).clamp(0, rows - 1),
+    };
+    (next != current).then_some(next)
+}
+
+/// Show the selected machine and load its details and snapshots.
+fn load_selection(
+    window_weak: &slint::Weak<AppWindow>,
+    preferences_weak: &slint::Weak<PreferencesWindow>,
+    state: &Arc<Mutex<UiState>>,
+) {
+    let Some(window) = window_weak.upgrade() else {
+        return;
+    };
+    refresh_main(&window, &lock_state(state));
+    if !lock_state(state).preview {
+        request_details(&window, preferences_weak, Arc::clone(state));
+        request_snapshots(&window, Arc::clone(state));
+    }
 }
 
 fn bind_preferences_window(
@@ -1229,6 +1393,24 @@ fn bind_preferences_window(
                 &confirm_weak,
                 &settings_weak,
             );
+        }
+    });
+
+    preferences.on_appearance_changed({
+        let state = Arc::clone(&state);
+        let window_weak = window_weak.clone();
+        let preferences_weak = preferences_weak.clone();
+        move || {
+            let Some(preferences) = preferences_weak.upgrade() else {
+                return;
+            };
+            store_preferences(&state, |stored| {
+                stored.compact_ui = preferences.get_compact_ui();
+                stored.large_text = preferences.get_large_text();
+            });
+            if let Some(window) = window_weak.upgrade() {
+                refresh_main(&window, &lock_state(&state));
+            }
         }
     });
 
@@ -1380,7 +1562,17 @@ fn bind_confirm_window(
                 let _ = confirm.hide();
             }
             // Release the lock first: the requests below take it again.
-            let kind = lock_state(&state).confirm_kind;
+            let kind = {
+                let ui = lock_state(&state);
+                if ui.confirm_subject != ui.confirm_subject_now(ui.confirm_kind) {
+                    ui.activity.fail(
+                        "Confirmation",
+                        "The selection changed after the question was asked, so nothing was done. Select the item and try again.",
+                    );
+                    return;
+                }
+                ui.confirm_kind
+            };
             match kind {
                 ConfirmKind::ForceStop => {
                     request_lifecycle(
@@ -1757,6 +1949,163 @@ fn bind_settings_window(
     });
 }
 
+/// Stop running copies, so that no half-written disk stays behind, and run the
+/// shutdown automation.
+fn prepare_to_quit(state: &Arc<Mutex<UiState>>) {
+    let (runtime, activity) = {
+        let ui = lock_state(state);
+        (Arc::clone(&ui.runtime), ui.activity.clone())
+    };
+    activity.cancel_copies(std::time::Duration::from_secs(20));
+    run_shutdown_on_quit(&runtime);
+}
+
+fn bind_information_windows(
+    window: &AppWindow,
+    operations: &OperationsWindow,
+    diagnostics: &DiagnosticsWindow,
+    help: &HelpWindow,
+    state: Arc<Mutex<UiState>>,
+) {
+    let activity = lock_state(&state).activity.clone();
+    window.on_open_operations({
+        let activity = activity.clone();
+        let operations = operations.as_weak();
+        let state = Arc::clone(&state);
+        move || {
+            if let Some(operations) = operations.upgrade() {
+                operations.set_theme_index(lock_state(&state).theme.index());
+                activity.publish();
+                let _ = operations.show();
+            }
+        }
+    });
+    operations.on_clear_requested(move || activity.clear());
+    operations.on_close_requested({
+        let operations = operations.as_weak();
+        move || {
+            if let Some(operations) = operations.upgrade() {
+                let _ = operations.hide();
+            }
+        }
+    });
+
+    window.on_open_help({
+        let help = help.as_weak();
+        let state = Arc::clone(&state);
+        move || {
+            if let Some(help) = help.upgrade() {
+                help.set_theme_index(lock_state(&state).theme.index());
+                let _ = help.show();
+            }
+        }
+    });
+    help.on_close_requested({
+        let help = help.as_weak();
+        move || {
+            if let Some(help) = help.upgrade() {
+                let _ = help.hide();
+            }
+        }
+    });
+
+    window.on_open_diagnostics({
+        let diagnostics = diagnostics.as_weak();
+        let state = Arc::clone(&state);
+        move || {
+            if let Some(diagnostics) = diagnostics.upgrade() {
+                diagnostics.set_theme_index(lock_state(&state).theme.index());
+                let _ = diagnostics.show();
+                run_diagnostics(&diagnostics, &state);
+            }
+        }
+    });
+    diagnostics.on_refresh_requested({
+        let diagnostics = diagnostics.as_weak();
+        move || {
+            if let Some(diagnostics) = diagnostics.upgrade() {
+                run_diagnostics(&diagnostics, &state);
+            }
+        }
+    });
+    diagnostics.on_export_requested({
+        let diagnostics = diagnostics.as_weak();
+        move || {
+            let Some(diagnostics) = diagnostics.upgrade() else {
+                return;
+            };
+            match crate::diagnostics::export_report(diagnostics.get_report_text().as_str()) {
+                Ok(path) => {
+                    diagnostics.set_export_path(path.into());
+                    diagnostics.set_error_text("".into());
+                }
+                Err(error) => diagnostics.set_error_text(error.into()),
+            }
+        }
+    });
+    diagnostics.on_close_requested({
+        let diagnostics = diagnostics.as_weak();
+        move || {
+            if let Some(diagnostics) = diagnostics.upgrade() {
+                let _ = diagnostics.hide();
+            }
+        }
+    });
+}
+
+/// Check the host in the background and show the result.
+fn run_diagnostics(window: &DiagnosticsWindow, state: &Arc<Mutex<UiState>>) {
+    if window.get_busy() {
+        return;
+    }
+    window.set_busy(true);
+    window.set_status_text("Checking this computer…".into());
+    window.set_error_text("".into());
+    let (runtime, connection, logs) = {
+        let ui = lock_state(state);
+        (Arc::clone(&ui.runtime), ui.connection, ui.activity.lines())
+    };
+    let window = window.as_weak();
+    std::thread::spawn(move || {
+        let report = crate::diagnostics::collect_report(Some(&runtime), connection, &logs);
+        let checks = crate::diagnostics::check_entries(&report);
+        let missing: Vec<String> = report
+            .missing_required()
+            .iter()
+            .map(|check| check.name.clone())
+            .collect();
+        let text = report.render();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            window.set_busy(false);
+            window.set_checks(detail_model(checks));
+            window.set_report_text(text.into());
+            if missing.is_empty() {
+                window.set_status_text("All required components are available.".into());
+            } else {
+                window.set_status_text("".into());
+                window.set_error_text(
+                    format!("Missing required components: {}.", missing.join(", ")).into(),
+                );
+            }
+        });
+    });
+}
+
+/// Remember a changed preference.
+fn store_preferences(state: &Arc<Mutex<UiState>>, change: impl FnOnce(&mut AppPreferences)) {
+    let mut ui = lock_state(state);
+    change(&mut ui.preferences);
+    if ui.preview {
+        return;
+    }
+    if let Err(error) = save_preferences(&ui.preferences) {
+        ui.activity.fail("Preferences", &error_message(&error));
+    }
+}
+
 fn bind_about_window(about: &AboutWindow) {
     about.on_close_requested({
         let about_weak = about.as_weak();
@@ -1776,15 +2125,20 @@ fn apply_connection(
     settings_weak: slint::Weak<SettingsWindow>,
     storage_weak: slint::Weak<StorageWindow>,
 ) {
+    store_preferences(state, |preferences| {
+        preferences.connection = match connection {
+            ConnectionChoice::Session => "session",
+            ConnectionChoice::System => "system",
+        }
+        .into();
+    });
     let preview = {
         let mut state = lock_state(state);
         state.connection = connection;
         if !state.preview {
             state.inventory.clear();
             state.machines.clear();
-            state.selected_index = -1;
-            state.selected_id = None;
-            state.details.clear();
+            state.select(-1);
             state.inventory_message = format!("Connecting to {}…", connection.uri());
             state.operation_status.clear();
         }
@@ -1820,6 +2174,31 @@ fn apply_theme(
     settings_weak: &slint::Weak<SettingsWindow>,
 ) {
     lock_state(state).theme = theme;
+    store_preferences(state, |preferences| {
+        preferences.theme = match theme {
+            ThemeChoice::System => "system",
+            ThemeChoice::Light => "light",
+            ThemeChoice::Dark => "dark",
+        }
+        .into();
+    });
+    let (operations, diagnostics, help) = {
+        let ui = lock_state(state);
+        (
+            ui.operations_window.upgrade(),
+            ui.diagnostics_window.upgrade(),
+            ui.help_window.upgrade(),
+        )
+    };
+    if let Some(window) = operations {
+        window.set_theme_index(theme.index());
+    }
+    if let Some(window) = diagnostics {
+        window.set_theme_index(theme.index());
+    }
+    if let Some(window) = help {
+        window.set_theme_index(theme.index());
+    }
     if let Some(window) = window_weak.upgrade() {
         window.set_theme_index(theme.index());
         window.invoke_apply_theme();
@@ -2027,6 +2406,10 @@ fn apply_worker_result(
                     return;
                 }
                 state.busy = false;
+                match &summaries {
+                    Ok(_) => state.activity.resolve("Connection"),
+                    Err(error) => state.activity.fail("Connection", error),
+                }
                 match summaries {
                     Ok(vms) => {
                         state.inventory = vms;
@@ -2066,9 +2449,7 @@ fn apply_worker_result(
                     Err(error) => {
                         state.inventory.clear();
                         state.machines.clear();
-                        state.selected_index = -1;
-                        state.selected_id = None;
-                        state.details.clear();
+                        state.select(-1);
                         state.inventory_message = error;
                     }
                 }
@@ -2097,7 +2478,7 @@ fn apply_worker_result(
                     Ok((id, message)) => {
                         state.create_status = message;
                         state.create_error.clear();
-                        state.selected_id = Some(id);
+                        state.select_id(id);
                         state.inventory_message = state.create_status.clone();
                     }
                     Err(error) => {
@@ -2242,9 +2623,7 @@ fn restore_selection(state: &mut UiState) {
             return;
         }
     }
-    state.selected_id = None;
-    state.selected_index = -1;
-    state.details.clear();
+    state.select(-1);
 }
 
 fn refresh_main(window: &AppWindow, state: &UiState) {
@@ -2264,6 +2643,9 @@ fn refresh_main(window: &AppWindow, state: &UiState) {
     window.set_connection_index(state.connection.index());
     window.set_connection_uri(state.connection.uri().into());
     window.set_theme_index(state.theme.index());
+    window.set_compact_ui(state.preferences.compact_ui);
+    window.set_large_text(state.preferences.large_text);
+    window.set_privilege_hint(privilege_hint(state.connection).into());
     let hypervisor_ready = matches!(status.virtualization, veyron_core::BackendReadiness::Ready);
     let actions_blocked = state.preview || state.busy || state.create_busy || state.lifecycle_busy;
     window.set_refresh_enabled(!state.preview && !state.busy && !state.lifecycle_busy);
@@ -2313,11 +2695,12 @@ fn refresh_main(window: &AppWindow, state: &UiState) {
     );
     window.set_console_enabled(actions.console);
     window.set_clone_enabled(
-        !actions_blocked
-            && hypervisor_ready
-            && selected_state == Some(VmPowerState::ShutOff)
-            && !state.clone_busy
-            && !state.snapshot_busy,
+        state.clone_cancel.is_some()
+            || (!actions_blocked
+                && hypervisor_ready
+                && selected_state == Some(VmPowerState::ShutOff)
+                && !state.clone_busy
+                && !state.snapshot_busy),
     );
     window.set_export_enabled(
         !actions_blocked && hypervisor_ready && selected_state == Some(VmPowerState::ShutOff),
@@ -2365,10 +2748,17 @@ fn refresh_main(window: &AppWindow, state: &UiState) {
     }
 }
 
+fn privilege_hint(connection: ConnectionChoice) -> &'static str {
+    veyron_core::permissions::ConnectionPrivilege::from_uri(connection.uri()).explanation()
+}
+
 fn refresh_preferences(window: &PreferencesWindow, state: &UiState) {
     let status = state.runtime.status();
     window.set_connection_index(state.connection.index());
     window.set_theme_index(state.theme.index());
+    window.set_compact_ui(state.preferences.compact_ui);
+    window.set_large_text(state.preferences.large_text);
+    window.set_privilege_hint(privilege_hint(state.connection).into());
     window.set_hypervisor_status(status.virtualization.label().into());
     window.set_hypervisor_detail(hypervisor_detail(state).into());
     window.set_gpu_status(status.gpu.label().into());
@@ -2451,14 +2841,15 @@ fn request_create(
     settings_weak: slint::Weak<SettingsWindow>,
     state: Arc<Mutex<UiState>>,
 ) {
-    let request = {
+    let (request, operation) = {
         let mut ui = lock_state(&state);
         match ui.create_draft.request() {
             Ok(request) => {
                 ui.create_busy = true;
                 ui.create_error.clear();
                 ui.create_status = "Creating storage and defining the virtual machine…".into();
-                request
+                let operation = ui.activity.begin("Create", &ui.create_draft.name);
+                (request, operation)
             }
             Err(error) => {
                 ui.create_error = error;
@@ -2492,6 +2883,10 @@ fn request_create(
                 )
             })
             .map_err(|error| crate::session::error_message(&error));
+        match &result {
+            Ok((_, message)) => operation.succeed(message),
+            Err(message) => operation.fail(message),
+        }
         let created_ok = result.is_ok();
         let _ = slint::invoke_from_event_loop(move || {
             apply_worker_result(
@@ -2610,7 +3005,7 @@ fn request_vm_removal_preview(
                     format!("Also delete the {eligible} verified Veyron-owned disk volume(s) listed above").into(),
                 );
                 confirm.set_confirm_label("Unregister VM".into());
-                lock_state(&state_for_ui).confirm_kind = ConfirmKind::RemoveVm;
+                lock_state(&state_for_ui).ask_to_confirm(ConfirmKind::RemoveVm);
                 let _ = confirm.show();
             }
         });
@@ -2745,6 +3140,15 @@ fn run_vm_cleanup(
     }
     let window_weak = window_weak.clone();
     let preferences_weak = preferences_weak.clone();
+    let record = {
+        let ui = lock_state(&state);
+        match &operation {
+            VmCleanup::Remove { name, .. } => ui.activity.begin("Remove", name),
+            VmCleanup::DiscardSavedState { name, .. } => {
+                ui.activity.begin("Discard saved state", name)
+            }
+        }
+    };
     std::thread::spawn(move || {
         let result = runtime.connect_hypervisor(&uri).map_err(|error| error_message(&error)).and_then(|()| {
             match operation {
@@ -2779,6 +3183,7 @@ fn run_vm_cleanup(
                 }
             }
         });
+        record.record(&result);
         let state_for_ui = Arc::clone(&state);
         let _ = slint::invoke_from_event_loop(move || {
             apply_worker_result(
@@ -2811,7 +3216,7 @@ fn request_lifecycle(
     op: LifecycleOp,
     confirmed: bool,
 ) {
-    let (id, name, uri, runtime) = {
+    let (id, name, uri, runtime, operation) = {
         let mut ui = lock_state(&state);
         if ui.preview || ui.busy || ui.create_busy || ui.lifecycle_busy {
             return;
@@ -2828,11 +3233,13 @@ fn request_lifecycle(
         ui.lifecycle_busy = true;
         ui.operation_status = lifecycle_progress(op, &name);
         ui.inventory_message = ui.operation_status.clone();
+        let operation = ui.activity.begin(lifecycle_title(op), &name);
         (
             id,
             name,
             ui.connection.uri().to_string(),
             Arc::clone(&ui.runtime),
+            operation,
         )
     };
     if let Some(window) = window_weak.upgrade() {
@@ -2846,6 +3253,20 @@ fn request_lifecycle(
 
     std::thread::spawn(move || {
         let result = run_lifecycle(&runtime, &uri, &id, &name, op, confirmed);
+        let result = match result {
+            Ok(Outcome::Done(message)) => {
+                operation.succeed(&message);
+                Ok(message)
+            }
+            Ok(Outcome::Unanswered(message)) => {
+                operation.warn(&message);
+                Ok(message)
+            }
+            Err(message) => {
+                operation.fail(&message);
+                Err(message)
+            }
+        };
         let _ = slint::invoke_from_event_loop({
             let window_weak = window_weak.clone();
             let preferences_weak = preferences_weak.clone();
@@ -2876,6 +3297,12 @@ fn request_lifecycle(
     });
 }
 
+enum Outcome {
+    Done(String),
+    /// The guest was asked to shut down and has not done so yet.
+    Unanswered(String),
+}
+
 fn run_lifecycle(
     runtime: &AppRuntime,
     uri: &str,
@@ -2883,7 +3310,7 @@ fn run_lifecycle(
     name: &str,
     op: LifecycleOp,
     confirmed: bool,
-) -> Result<String, String> {
+) -> Result<Outcome, String> {
     runtime
         .connect_hypervisor(uri)
         .map_err(|error| error_message(&error))?;
@@ -2902,25 +3329,25 @@ fn run_lifecycle(
             std::thread::sleep(std::time::Duration::from_millis(500));
             match runtime.power_state(&vm_id) {
                 Ok(VmPowerState::ShutOff) => {
-                    return Ok(format!("{name} shut down."));
+                    return Ok(Outcome::Done(format!("{name} shut down.")));
                 }
                 Ok(_) => {}
                 Err(error) => return Err(error_message(&error)),
             }
         }
-        return Ok(format!(
+        return Ok(Outcome::Unanswered(format!(
             "Shutdown requested for {name}. The guest is still running; force stop was not used."
-        ));
+        )));
     }
 
     let state = runtime
         .power_state(&vm_id)
         .map_err(|error| error_message(&error))?;
-    Ok(format!(
+    Ok(Outcome::Done(format!(
         "{} is now {}.",
         name,
         crate::session::power_state_label(state)
-    ))
+    )))
 }
 
 fn request_console(
@@ -2928,7 +3355,7 @@ fn request_console(
     preferences_weak: &slint::Weak<PreferencesWindow>,
     state: Arc<Mutex<UiState>>,
 ) {
-    let (id, name, uri, runtime) = {
+    let (id, name, uri, runtime, operation) = {
         let mut ui = lock_state(&state);
         if ui.preview || ui.busy || ui.create_busy || ui.lifecycle_busy {
             return;
@@ -2942,6 +3369,7 @@ fn request_console(
             .find(|machine| machine.id == id)
             .map(|machine| machine.name.clone())
             .unwrap_or_else(|| id.clone());
+        let name_for_log = name.clone();
         ui.lifecycle_busy = true;
         ui.operation_status = format!("Opening graphical console for {name}…");
         ui.inventory_message = ui.operation_status.clone();
@@ -2950,6 +3378,7 @@ fn request_console(
             name,
             ui.connection.uri().to_string(),
             Arc::clone(&ui.runtime),
+            ui.activity.begin("Console", &name_for_log),
         )
     };
     if let Some(window) = window_weak.upgrade() {
@@ -2962,6 +3391,7 @@ fn request_console(
 
     std::thread::spawn(move || {
         let result = open_console(&runtime, &uri, &id, &name);
+        operation.record(&result);
         let _ = slint::invoke_from_event_loop(move || {
             apply_worker_result(
                 &state_for_ui,
@@ -2992,6 +3422,16 @@ fn open_console(runtime: &AppRuntime, uri: &str, id: &str, name: &str) -> Result
         viewer.name,
         endpoint.display_target()
     ))
+}
+
+fn lifecycle_title(op: LifecycleOp) -> &'static str {
+    match op {
+        LifecycleOp::Start => "Start",
+        LifecycleOp::Pause => "Pause",
+        LifecycleOp::Resume => "Resume",
+        LifecycleOp::Shutdown => "Shut down",
+        LifecycleOp::ForceStop => "Force stop",
+    }
 }
 
 fn lifecycle_progress(op: LifecycleOp, name: &str) -> String {
@@ -3052,12 +3492,12 @@ fn request_settings(
                 refresh_settings(&settings, &lock_state(&state_for_ui));
             }
             let ui = lock_state(&state_for_ui);
-            if let (Some(id), Some(draft)) = (ui.selected_id.clone(), ui.settings_draft.as_ref()) {
+            if let Some(draft) = ui.settings_draft.as_ref() {
                 load_vm_automation(
                     &ui.runtime,
                     &mut crate::portability_ui::lock_portability(&ui.portability),
                     ui.connection.uri(),
-                    &id,
+                    draft.original.id.as_str(),
                     &draft.original.general.name,
                 );
                 if let Some(settings) = settings_weak.upgrade() {
@@ -3077,7 +3517,7 @@ fn request_save_settings(
     settings_weak: &slint::Weak<SettingsWindow>,
     state: Arc<Mutex<UiState>>,
 ) {
-    let (update, uri, runtime) = {
+    let (update, uri, runtime, operation) = {
         let mut ui = lock_state(&state);
         if ui.settings_busy {
             return;
@@ -3116,6 +3556,7 @@ fn request_save_settings(
         ui.settings_busy = true;
         ui.settings_error.clear();
         ui.settings_status = "Saving settings…".into();
+        let name = draft.original.general.name.clone();
         (
             veyron_core::vm::VmSettingsUpdate {
                 original: draft.original,
@@ -3124,6 +3565,7 @@ fn request_save_settings(
             },
             ui.connection.uri().to_string(),
             Arc::clone(&ui.runtime),
+            ui.activity.begin("Settings", &name),
         )
     };
     if let Some(settings) = settings_weak.upgrade() {
@@ -3134,17 +3576,13 @@ fn request_save_settings(
     let preferences_weak = preferences_weak.clone();
     let settings_weak = settings_weak.clone();
     let state_for_ui = Arc::clone(&state);
+    let id = update.original.id.clone();
     std::thread::spawn(move || {
         let result = save_settings(&runtime, &uri, update);
         let saved_ok = result.is_ok();
-        let id = {
-            lock_state(&state_for_ui)
-                .selected_id
-                .clone()
-                .unwrap_or_default()
-        };
+        operation.record(&result);
         let reloaded = if saved_ok {
-            load_settings(&runtime, &uri, &id).ok()
+            load_settings(&runtime, &uri, id.as_str()).ok()
         } else {
             None
         };
@@ -3599,7 +4037,7 @@ fn bind_storage_window(
             confirm.set_delete_storage(false);
             confirm.set_confirm_label("Delete Volume".into());
             drop(ui);
-            lock_state(&state).confirm_kind = ConfirmKind::DeleteVolume;
+            lock_state(&state).ask_to_confirm(ConfirmKind::DeleteVolume);
             let _ = confirm.show();
         }
     });
@@ -3654,7 +4092,7 @@ fn bind_storage_window(
             confirm.set_show_delete_storage(false);
             confirm.set_confirm_label("Detach disk".into());
             drop(ui);
-            lock_state(&state).confirm_kind = ConfirmKind::DetachDisk;
+            lock_state(&state).ask_to_confirm(ConfirmKind::DetachDisk);
             let _ = confirm.show();
         }
     });
@@ -3695,20 +4133,19 @@ fn bind_storage_window(
         move || {
             let storage_weak = storage_weak.clone();
             let state_for_ui = Arc::clone(&state);
-            std::thread::spawn(move || {
-                let path = browse_iso();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(path) = path {
-                        lock_state(&state_for_ui).storage_iso_path = path;
-                    } else {
-                        lock_state(&state_for_ui).storage_error =
-                            "ISO browse needs kdialog or zenity, or enter an absolute ISO path."
-                                .into();
+            browse(Pick::Iso, move |picked| {
+                let mut ui = lock_state(&state_for_ui);
+                match picked {
+                    Ok(Some(path)) => {
+                        ui.storage_iso_path = path;
+                        ui.storage_error.clear();
                     }
-                    if let Some(storage) = storage_weak.upgrade() {
-                        refresh_storage(&storage, &lock_state(&state_for_ui));
-                    }
-                });
+                    Ok(None) => return,
+                    Err(error) => ui.storage_error = error,
+                }
+                if let Some(storage) = storage_weak.upgrade() {
+                    refresh_storage(&storage, &ui);
+                }
             });
         }
     });
@@ -3997,13 +4434,13 @@ fn request_attach_volume(
 ) {
     let request = {
         let ui = lock_state(&state);
-        let Some(vm_id) = ui.selected_id.clone() else {
+        let Some(vm_id) = storage_machine(&ui) else {
             return;
         };
         let bus = disk_bus_from_index(ui.storage_disk_bus_index);
         if create_new {
             veyron_core::storage::AttachDiskRequest {
-                vm_id: VmId::new(vm_id),
+                vm_id,
                 path: String::new(),
                 format: format_from_index(ui.storage_volume_format_index),
                 bus,
@@ -4020,7 +4457,7 @@ fn request_attach_volume(
                 return;
             };
             veyron_core::storage::AttachDiskRequest {
-                vm_id: VmId::new(vm_id),
+                vm_id,
                 path: volume.path.clone(),
                 format: volume.format,
                 bus,
@@ -4056,14 +4493,14 @@ fn request_detach_disk(
 ) {
     let request = {
         let ui = lock_state(&state);
-        let Some(vm_id) = ui.selected_id.clone() else {
+        let Some(vm_id) = storage_machine(&ui) else {
             return;
         };
         let Some(disk) = selected_disk(&ui) else {
             return;
         };
         veyron_core::storage::DetachDiskRequest {
-            vm_id: VmId::new(vm_id),
+            vm_id,
             target: disk.target.clone(),
             confirmed: true,
         }
@@ -4091,11 +4528,11 @@ fn request_add_cdrom(
 ) {
     let request = {
         let ui = lock_state(&state);
-        let Some(vm_id) = ui.selected_id.clone() else {
+        let Some(vm_id) = storage_machine(&ui) else {
             return;
         };
         veyron_core::storage::AddCdromRequest {
-            vm_id: VmId::new(vm_id),
+            vm_id,
             bus: cd_bus_from_index(ui.storage_cd_bus_index),
         }
     };
@@ -4122,14 +4559,14 @@ fn request_remove_cdrom(
 ) {
     let request = {
         let ui = lock_state(&state);
-        let Some(vm_id) = ui.selected_id.clone() else {
+        let Some(vm_id) = storage_machine(&ui) else {
             return;
         };
         let Some(disk) = selected_optical(&ui) else {
             return;
         };
         veyron_core::storage::RemoveCdromRequest {
-            vm_id: VmId::new(vm_id),
+            vm_id,
             target: disk.target.clone(),
         }
     };
@@ -4156,14 +4593,14 @@ fn request_attach_iso(
 ) {
     let request = {
         let ui = lock_state(&state);
-        let Some(vm_id) = ui.selected_id.clone() else {
+        let Some(vm_id) = storage_machine(&ui) else {
             return;
         };
         let Some(disk) = selected_optical(&ui) else {
             return;
         };
         veyron_core::storage::AttachIsoRequest {
-            vm_id: VmId::new(vm_id),
+            vm_id,
             target: disk.target.clone(),
             iso_path: ui.storage_iso_path.clone(),
         }
@@ -4191,14 +4628,14 @@ fn request_detach_iso(
 ) {
     let request = {
         let ui = lock_state(&state);
-        let Some(vm_id) = ui.selected_id.clone() else {
+        let Some(vm_id) = storage_machine(&ui) else {
             return;
         };
         let Some(disk) = selected_optical(&ui) else {
             return;
         };
         veyron_core::storage::DetachIsoRequest {
-            vm_id: VmId::new(vm_id),
+            vm_id,
             target: disk.target.clone(),
         }
     };
@@ -4225,7 +4662,7 @@ fn run_storage_mutation(
     status: &str,
     op: impl FnOnce(&AppRuntime, &str) -> Result<String, String> + Send + 'static,
 ) {
-    let (runtime, uri) = {
+    let (runtime, uri, operation) = {
         let mut ui = lock_state(&state);
         if ui.preview || ui.storage_busy {
             return;
@@ -4233,7 +4670,11 @@ fn run_storage_mutation(
         ui.storage_busy = true;
         ui.storage_error.clear();
         ui.storage_status = status.into();
-        (Arc::clone(&ui.runtime), ui.connection.uri().to_string())
+        (
+            Arc::clone(&ui.runtime),
+            ui.connection.uri().to_string(),
+            ui.activity.begin("Storage", status),
+        )
     };
     if let Some(storage) = storage_weak.upgrade() {
         refresh_storage(&storage, &lock_state(&state));
@@ -4247,6 +4688,7 @@ fn run_storage_mutation(
             .connect_hypervisor(&uri)
             .map_err(|error| error_message(&error))
             .and_then(|_| op(&runtime, &uri));
+        operation.record(&result);
         let _ = slint::invoke_from_event_loop(move || {
             {
                 let mut ui = lock_state(&state_for_ui);
@@ -4316,9 +4758,7 @@ fn refresh_storage(window: &StorageWindow, state: &UiState) {
     window.set_volume_format_index(state.storage_volume_format_index);
     window.set_resize_size_gib(state.storage_resize_size_gib);
     window.set_create_confirmed(state.storage_create_confirmed);
-    let machine = usize::try_from(state.selected_index)
-        .ok()
-        .and_then(|index| state.machines.get(index));
+    let machine = find_machine(state, storage_machine(state).as_ref());
     window.set_disk_bus_index(
         if machine.is_some_and(|item| item.state == VmPowerState::Running) {
             0 // Live disk hotplug currently supports the verified VirtIO bus only.
@@ -4553,7 +4993,7 @@ fn bind_network_window(
             confirm.set_delete_storage(false);
             confirm.set_confirm_label("Delete Network".into());
             drop(ui);
-            lock_state(&state).confirm_kind = ConfirmKind::DeleteNetwork;
+            lock_state(&state).ask_to_confirm(ConfirmKind::DeleteNetwork);
             let _ = confirm.show();
         }
     });
@@ -4644,7 +5084,7 @@ fn bind_network_window(
             confirm.set_delete_storage(false);
             confirm.set_confirm_label("Detach Interface".into());
             drop(ui);
-            lock_state(&state).confirm_kind = ConfirmKind::DetachNic;
+            lock_state(&state).ask_to_confirm(ConfirmKind::DetachNic);
             let _ = confirm.show();
         }
     });
@@ -4673,7 +5113,7 @@ fn bind_network_window(
             confirm.set_show_delete_storage(false);
             confirm.set_delete_storage(false);
             confirm.set_confirm_label("Attach Interface".into());
-            ui.confirm_kind = ConfirmKind::AttachLiveNic;
+            ui.ask_to_confirm(ConfirmKind::AttachLiveNic);
             drop(ui);
             let _ = confirm.show();
         }
@@ -5023,11 +5463,41 @@ fn request_delete_network(
     );
 }
 
-fn running_machine(state: &UiState) -> Option<&MachineRow> {
-    usize::try_from(state.selected_index)
-        .ok()
-        .and_then(|index| state.machines.get(index))
-        .filter(|machine| machine.state == VmPowerState::Running)
+/// The machine whose disks the storage window lists. Its actions apply to this
+/// one, even when another machine has been selected in the meantime.
+fn storage_machine(state: &UiState) -> Option<VmId> {
+    state
+        .storage_vm
+        .as_ref()
+        .map(|inventory| inventory.id.clone())
+}
+
+/// The machine whose interfaces the network window lists.
+fn network_machine(state: &UiState) -> Option<VmId> {
+    state
+        .network_nics
+        .as_ref()
+        .map(|inventory| inventory.id.clone())
+}
+
+fn find_machine<'a>(state: &'a UiState, id: Option<&VmId>) -> Option<&'a VmSummary> {
+    let id = id?;
+    state.inventory.iter().find(|vm| vm.id == *id)
+}
+
+fn machine_name(state: &UiState, id: Option<&VmId>) -> String {
+    find_machine(state, id)
+        .map(|vm| vm.name.clone())
+        .unwrap_or_default()
+}
+
+/// The machine of the network window, while it runs.
+fn running_machine(state: &UiState) -> Option<&VmSummary> {
+    let id = network_machine(state)?;
+    state
+        .inventory
+        .iter()
+        .find(|vm| vm.id == id && vm.state == VmPowerState::Running)
 }
 
 fn request_attach_live_nic(
@@ -5042,7 +5512,7 @@ fn request_attach_live_nic(
     // The editor stays locked while the guest runs, so its MAC field describes
     // an existing interface. A new address is always generated.
     let request = veyron_core::network::AttachNicRequest {
-        vm_id: VmId::new(vm_id),
+        vm_id,
         attachment: veyron_core::vm::config::NetworkAttachment::Isolated,
         source: String::new(),
         model: veyron_core::vm::config::NetworkModel::Virtio,
@@ -5078,7 +5548,7 @@ fn request_detach_nic(
 ) {
     let request = {
         let mut ui = lock_state(&state);
-        let Some(vm_id) = ui.selected_id.clone() else {
+        let Some(vm_id) = network_machine(&ui) else {
             return;
         };
         let Some(nic) = selected_draft_nic(&ui).cloned() else {
@@ -5111,7 +5581,7 @@ fn request_detach_nic(
             return;
         }
         veyron_core::network::DetachNicRequest {
-            vm_id: VmId::new(vm_id),
+            vm_id,
             index: nic.index,
             confirmed: true,
         }
@@ -5144,7 +5614,7 @@ fn request_apply_nics(
 ) {
     let request = {
         let ui = lock_state(&state);
-        let Some(vm_id) = ui.selected_id.clone() else {
+        let Some(vm_id) = network_machine(&ui) else {
             return;
         };
         let original = ui
@@ -5153,7 +5623,7 @@ fn request_apply_nics(
             .map(|inventory| inventory.interfaces.clone())
             .unwrap_or_default();
         veyron_core::network::ApplyNicChangesRequest {
-            vm_id: VmId::new(vm_id),
+            vm_id,
             original,
             edited: ui.network_nic_draft.clone(),
             confirmed: ui.nic_confirmed,
@@ -5187,7 +5657,7 @@ fn run_network_mutation(
     status: &str,
     op: impl FnOnce(&AppRuntime, &str) -> Result<String, String> + Send + 'static,
 ) {
-    let (runtime, uri) = {
+    let (runtime, uri, operation) = {
         let mut ui = lock_state(&state);
         if ui.preview || ui.network_busy {
             return;
@@ -5195,7 +5665,11 @@ fn run_network_mutation(
         ui.network_busy = true;
         ui.network_error.clear();
         ui.network_status = status.to_string();
-        (Arc::clone(&ui.runtime), ui.connection.uri().to_string())
+        (
+            Arc::clone(&ui.runtime),
+            ui.connection.uri().to_string(),
+            ui.activity.begin("Network", status),
+        )
     };
     if let Some(network) = network_weak.upgrade() {
         refresh_network(&network, &lock_state(&state));
@@ -5209,6 +5683,7 @@ fn run_network_mutation(
             .connect_hypervisor(&uri)
             .map_err(|error| error_message(&error))
             .and_then(|_| op(&runtime, &uri));
+        operation.record(&result);
         let _ = slint::invoke_from_event_loop(move || {
             {
                 let mut ui = lock_state(&state_for_ui);
@@ -5301,9 +5776,7 @@ fn refresh_network(window: &NetworkWindow, state: &UiState) {
     window.set_nic_confirmed(state.nic_confirmed);
     window.set_bridged_available(!state.host_bridges.is_empty());
     window.set_network_editable(selected_network(state).is_some_and(|network| !network.active));
-    let machine = usize::try_from(state.selected_index)
-        .ok()
-        .and_then(|index| state.machines.get(index));
+    let machine = find_machine(state, network_machine(state).as_ref());
     window.set_vm_selected(machine.is_some());
     window.set_vm_name(machine.map(|item| item.name.as_str()).unwrap_or("").into());
     window.set_editable(machine.is_some_and(|item| item.state == VmPowerState::ShutOff));
@@ -5677,7 +6150,9 @@ fn request_snapshots(window: &AppWindow, state: Arc<Mutex<UiState>>) {
                 ui.snapshot_busy = false;
                 if ui.selected_id.as_deref() != Some(id.as_str()) {
                     drop(ui);
+                    // This request kept the one for the new selection waiting.
                     if let Some(window) = window_weak.upgrade() {
+                        request_snapshots(&window, Arc::clone(&state_for_ui));
                         refresh_main(&window, &lock_state(&state_for_ui));
                     }
                     return;
@@ -5832,7 +6307,7 @@ fn show_restore_confirmation(
     confirm.set_delete_storage(false);
     confirm.set_confirm_label("Restore Snapshot".into());
     drop(ui);
-    lock_state(&state).confirm_kind = ConfirmKind::RestoreSnapshot;
+    lock_state(&state).ask_to_confirm(ConfirmKind::RestoreSnapshot);
     let _ = confirm.show();
 }
 
@@ -5870,7 +6345,7 @@ fn show_delete_snapshot_confirmation(
     confirm.set_delete_storage(false);
     confirm.set_confirm_label("Delete Snapshot".into());
     drop(ui);
-    lock_state(&state).confirm_kind = ConfirmKind::DeleteSnapshot;
+    lock_state(&state).ask_to_confirm(ConfirmKind::DeleteSnapshot);
     let _ = confirm.show();
 }
 
@@ -5959,7 +6434,7 @@ fn run_snapshot_mutation(
         + 'static,
     refresh_inventory: bool,
 ) {
-    let (runtime, uri) = {
+    let (runtime, uri, operation) = {
         let mut ui = lock_state(&state);
         if ui.preview || ui.snapshot_busy || ui.clone_busy {
             return;
@@ -5967,7 +6442,11 @@ fn run_snapshot_mutation(
         ui.snapshot_busy = true;
         ui.snapshot_error.clear();
         ui.snapshot_status = status.to_string();
-        (Arc::clone(&ui.runtime), ui.connection.uri().to_string())
+        (
+            Arc::clone(&ui.runtime),
+            ui.connection.uri().to_string(),
+            ui.activity.begin("Snapshot", status),
+        )
     };
     if let Some(window) = window_weak.upgrade() {
         refresh_main(&window, &lock_state(&state));
@@ -5980,13 +6459,20 @@ fn run_snapshot_mutation(
             .connect_hypervisor(&uri)
             .map_err(|error| error_message(&error))
             .and_then(|_| op(&runtime));
+        match &result {
+            Ok((_, message)) => operation.succeed(message),
+            Err(message) => operation.fail(message),
+        }
         let _ = slint::invoke_from_event_loop(move || {
             {
                 let mut ui = lock_state(&state_for_ui);
                 ui.snapshot_busy = false;
                 match result {
                     Ok((inventory, message)) => {
-                        ui.snapshots = Some(inventory);
+                        // Another machine may have been selected in the meantime.
+                        if ui.selected_id.as_deref() == Some(inventory.vm_id.as_str()) {
+                            ui.snapshots = Some(inventory);
+                        }
                         ui.snapshot_status = message.clone();
                         ui.snapshot_error.clear();
                         ui.operation_status = message.clone();
@@ -5995,6 +6481,7 @@ fn run_snapshot_mutation(
                         ui.snapshot_description.clear();
                     }
                     Err(error) => {
+                        ui.snapshot_status.clear();
                         ui.snapshot_error = error;
                     }
                 }
@@ -6045,6 +6532,12 @@ fn refresh_clone(window: &CloneWindow, state: &UiState) {
     window.set_disk_names(state.clone_disk_names.as_str().into());
     window.set_confirmed(state.clone_confirmed);
     window.set_busy(state.clone_busy);
+    window.set_cancellable(
+        state
+            .clone_cancel
+            .as_ref()
+            .is_some_and(|cancel| !cancel.load(Ordering::SeqCst)),
+    );
     window.set_progress(state.clone_progress);
     window.set_status_text(state.clone_status.as_str().into());
     window.set_error_text(state.clone_error.as_str().into());
@@ -6067,6 +6560,14 @@ fn open_clone_window(
 ) {
     let (id, name, runtime, uri) = {
         let ui = lock_state(&state);
+        if ui.clone_cancel.is_some() {
+            // Back to the running clone and its Cancel button.
+            if let Some(clone) = clone_weak.upgrade() {
+                refresh_clone(&clone, &ui);
+                let _ = clone.show();
+            }
+            return;
+        }
         if ui.preview || ui.clone_busy {
             return;
         }
@@ -6195,6 +6696,21 @@ fn bind_clone_window(
             lock_state(&state).clone_pool_index = index;
         }
     });
+    clone.on_cancel_requested({
+        let state = Arc::clone(&state);
+        let clone_weak = clone_weak.clone();
+        move || {
+            let mut ui = lock_state(&state);
+            let Some(cancel) = ui.clone_cancel.clone() else {
+                return;
+            };
+            cancel.store(true, Ordering::SeqCst);
+            ui.clone_status = "Cancelling and removing copied disks…".into();
+            if let Some(clone) = clone_weak.upgrade() {
+                refresh_clone(&clone, &ui);
+            }
+        }
+    });
     clone.on_clone_requested({
         let state = Arc::clone(&state);
         let window_weak = window_weak.clone();
@@ -6217,10 +6733,18 @@ fn bind_clone_window(
 struct UiCloneControl {
     state: Arc<Mutex<UiState>>,
     clone_weak: slint::Weak<CloneWindow>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl veyron_core::clone::CloneControl for UiCloneControl {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
     fn report(&self, progress: veyron_core::clone::CloneProgress) {
+        if self.cancelled() {
+            return;
+        }
         let state = Arc::clone(&self.state);
         let clone_weak = self.clone_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -6242,12 +6766,12 @@ fn request_clone_vm(
     clone_weak: &slint::Weak<CloneWindow>,
     state: Arc<Mutex<UiState>>,
 ) {
-    let request = {
+    let (request, source_name) = {
         let ui = lock_state(&state);
         if ui.preview || ui.clone_busy {
             return;
         }
-        let Some((id, _)) = ui.clone_source.clone() else {
+        let Some((id, source_name)) = ui.clone_source.clone() else {
             return;
         };
         let Some(storage) = ui.clone_storage.as_ref() else {
@@ -6269,24 +6793,36 @@ fn request_clone_vm(
             .get(ui.clone_pool_index.max(0) as usize)
             .map(|pool| pool.name.clone())
             .unwrap_or_default();
-        veyron_core::clone::CloneVmRequest {
+        let request = veyron_core::clone::CloneVmRequest {
             source_id: VmId::new(id),
             name: ui.clone_name.clone(),
             kind: clone_kind_from_index(ui.clone_kind_index),
             pool,
             disks,
             confirmed: ui.clone_confirmed,
-        }
+        };
+        (request, source_name)
     };
-    {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let operation = {
         let mut ui = lock_state(&state);
+        ui.clone_cancel = Some(Arc::clone(&cancel));
         ui.clone_busy = true;
         ui.clone_progress = 0;
         ui.clone_error.clear();
         ui.clone_status = "Starting clone…".into();
-    }
+        ui.activity
+            .begin("Clone", &format!("{} to {}", source_name, request.name))
+    };
+    operation.cancel_with({
+        let cancel = Arc::clone(&cancel);
+        move || cancel.store(true, Ordering::SeqCst)
+    });
     if let Some(clone) = clone_weak.upgrade() {
         refresh_clone(&clone, &lock_state(&state));
+    }
+    if let Some(window) = window_weak.upgrade() {
+        refresh_main(&window, &lock_state(&state));
     }
     let (runtime, uri) = {
         let ui = lock_state(&state);
@@ -6299,20 +6835,21 @@ fn request_clone_vm(
     let control = UiCloneControl {
         state: Arc::clone(&state),
         clone_weak: clone_weak.clone(),
+        cancel,
     };
     std::thread::spawn(move || {
         let result = runtime
             .connect_hypervisor(&uri)
-            .map_err(|error| error_message(&error))
-            .and_then(|_| {
-                runtime
-                    .clone_vm_with_control(request, &control)
-                    .map_err(|error| error_message(&error))
-            });
+            .and_then(|_| runtime.clone_vm_with_control(request, &control));
+        match &result {
+            Ok(outcome) => operation.succeed(&format!("Created {}.", outcome.summary.name)),
+            Err(error) => operation.record_error(error),
+        }
         let _ = slint::invoke_from_event_loop(move || {
             {
                 let mut ui = lock_state(&state_for_ui);
                 ui.clone_busy = false;
+                ui.clone_cancel = None;
                 match result {
                     Ok(outcome) => {
                         ui.clone_progress = 100;
@@ -6325,11 +6862,12 @@ fn request_clone_vm(
                         ui.clone_confirmed = false;
                         ui.operation_status = ui.clone_status.clone();
                         ui.inventory_message = ui.clone_status.clone();
-                        ui.selected_id = Some(outcome.summary.id.as_str().to_string());
+                        ui.select_id(outcome.summary.id.as_str().to_string());
                     }
                     Err(error) => {
-                        ui.clone_status = "The clone was not created.".into();
-                        ui.clone_error = error;
+                        ui.clone_progress = 0;
+                        (ui.clone_status, ui.clone_error) =
+                            failure_texts(&error, "The clone was not created.");
                     }
                 }
             }
@@ -6351,4 +6889,19 @@ fn request_clone_vm(
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moved_selection;
+
+    #[test]
+    fn arrow_keys_stay_inside_the_list() {
+        assert_eq!(moved_selection(-1, 1, 0), None);
+        assert_eq!(moved_selection(-1, 1, 3), Some(0));
+        assert_eq!(moved_selection(-1, -1, 3), Some(2));
+        assert_eq!(moved_selection(0, 1, 3), Some(1));
+        assert_eq!(moved_selection(0, -1, 3), None);
+        assert_eq!(moved_selection(2, 1, 3), None);
+    }
 }

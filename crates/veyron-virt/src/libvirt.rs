@@ -427,24 +427,6 @@ impl LibvirtHypervisor {
         }
     }
 
-    /// Read-only storage and network backend summary for diagnostics.
-    ///
-    /// This lists existing pools and networks. It does not define, start, or
-    /// modify any libvirt object.
-    pub fn diagnostic_backends(&self) -> Result<(Vec<String>, Vec<String>)> {
-        self.read_conn(|conn| {
-            let storage = crate::storage::list_pools(conn)?
-                .into_iter()
-                .map(|pool| format!("{} ({})", pool.name, pool.state.label()))
-                .collect();
-            let network = crate::network::list_networks(conn)?
-                .into_iter()
-                .map(|item| format!("{} ({})", item.name, item.mode.label()))
-                .collect();
-            Ok((storage, network))
-        })
-    }
-
     fn lookup<'a>(conn: &'a Connect, id: &VmId) -> Result<Domain> {
         conn.lookup_domain_by_uuid_string(id.as_str())
             .or_else(|_| conn.lookup_domain_by_name(id.as_str()))

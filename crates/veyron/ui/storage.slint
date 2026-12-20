@@ -12,7 +12,7 @@ import { DetailEntry } from "types.slint";
 import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
 
 export component StorageWindow inherits Window {
-    title: "Storage Management";
+    title: root.vm-name == "" ? "Storage Management" : "Storage Management: " + root.vm-name;
     preferred-width: 1240px;
     preferred-height: 860px;
     min-width: 1100px;

@@ -17,6 +17,7 @@ veyron-core.workspace = true
 veyron-virt.workspace = true
 veyron-gpu.workspace = true
 veyron-ipc.workspace = true
+zbus.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true

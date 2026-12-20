@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -11,10 +10,14 @@ use veyron_core::portability::{
     ExportDiskChoice, ExportKind, ExportRequest, ImportInspectRequest, ImportRequest,
     OperationControl, SharedControl,
 };
-use veyron_core::template::{DeleteTemplateRequest, VmTemplate};
+use veyron_core::template::{
+    disk_size_gib, DeleteTemplateRequest, VmTemplate, DEFAULT_DISK_SIZE_GIB,
+};
 use veyron_core::vm::config::DiskFormat;
 use veyron_core::AppRuntime;
 
+use crate::activity::{failure_texts, Activity};
+use crate::file_dialog::{browse, Pick};
 use crate::session::error_message;
 use crate::state_lock::StateGuard;
 use crate::{
@@ -53,6 +56,7 @@ pub struct PortabilityState {
     pub export_progress: i32,
     pub export_status: String,
     pub export_error: String,
+    pub export_warning: String,
     pub export_control: Option<SharedControl>,
     pub templates: Vec<VmTemplate>,
     pub template_index: i32,
@@ -60,6 +64,9 @@ pub struct PortabilityState {
     pub template_selected_id: Option<String>,
     pub template_save_name: String,
     pub template_save_workload: String,
+    pub template_save_disk_gib: i32,
+    /// The VM the templates window was opened for: identifier, name, and URI.
+    pub template_source: Option<(String, String, String)>,
     pub template_create_name: String,
     pub template_create_confirmed: bool,
     pub template_delete_confirmed: bool,
@@ -106,12 +113,15 @@ impl Default for PortabilityState {
             export_progress: 0,
             export_status: String::new(),
             export_error: String::new(),
+            export_warning: String::new(),
             export_control: None,
             templates: Vec::new(),
             template_index: -1,
             template_selected_id: None,
             template_save_name: String::new(),
             template_save_workload: "general".into(),
+            template_save_disk_gib: DEFAULT_DISK_SIZE_GIB as i32,
+            template_source: None,
             template_create_name: String::new(),
             template_create_confirmed: false,
             template_delete_confirmed: false,
@@ -131,52 +141,6 @@ impl Default for PortabilityState {
 #[track_caller]
 pub fn lock_portability(state: &Arc<Mutex<PortabilityState>>) -> StateGuard<'_, PortabilityState> {
     crate::state_lock::lock(state)
-}
-
-/// Run a file picker without blocking the event loop. Only one is open at a time.
-pub fn browse_async(
-    pick: impl FnOnce() -> Option<String> + Send + 'static,
-    done: impl FnOnce(Option<String>) + Send + 'static,
-) {
-    static OPEN: AtomicBool = AtomicBool::new(false);
-    if OPEN.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    thread::spawn(move || {
-        let path = pick();
-        OPEN.store(false, Ordering::SeqCst);
-        let _ = slint::invoke_from_event_loop(move || done(path));
-    });
-}
-
-/// Return the path chosen in the first picker that is installed.
-pub fn pick_path(commands: &[(&str, &[&str])]) -> Option<String> {
-    let output = commands
-        .iter()
-        .find_map(|(binary, args)| std::process::Command::new(binary).args(*args).output().ok())?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (output.status.success() && !path.is_empty()).then_some(path)
-}
-
-fn browse_path(directory: bool) -> Option<String> {
-    if directory {
-        pick_path(&[
-            ("kdialog", &["--getexistingdirectory", "."]),
-            ("zenity", &["--file-selection", "--directory"]),
-        ])
-    } else {
-        pick_path(&[
-            (
-                "kdialog",
-                &[
-                    "--getopenfilename",
-                    ".",
-                    "*.xml *.qcow2 *.img *.raw *.vmdk|Import sources",
-                ],
-            ),
-            ("zenity", &["--file-selection"]),
-        ])
-    }
 }
 
 fn detail_model(entries: Vec<(String, String)>) -> ModelRc<DetailEntry> {
@@ -233,15 +197,11 @@ pub fn refresh_export(window: &ExportWindow, state: &PortabilityState, theme: i3
     window.set_progress(state.export_progress);
     window.set_status_text(state.export_status.as_str().into());
     window.set_error_text(state.export_error.as_str().into());
+    window.set_warning_text(state.export_warning.as_str().into());
     window.invoke_apply_theme();
 }
 
-pub fn refresh_templates(
-    window: &TemplatesWindow,
-    state: &PortabilityState,
-    theme: i32,
-    selected_vm: Option<&str>,
-) {
+pub fn refresh_templates(window: &TemplatesWindow, state: &PortabilityState, theme: i32) {
     window.set_theme_index(theme);
     window.set_template_names(string_model(
         state
@@ -251,8 +211,13 @@ pub fn refresh_templates(
             .collect(),
     ));
     window.set_selected_index(state.template_index);
-    window.set_has_selected_vm(selected_vm.is_some());
-    window.set_selected_vm_name(selected_vm.unwrap_or("").into());
+    window.set_has_selected_vm(state.template_source.is_some());
+    let source_name = state
+        .template_source
+        .as_ref()
+        .map_or("", |(_, name, _)| name);
+    window.set_selected_vm_name(source_name.into());
+    window.set_save_disk_size_gib(state.template_save_disk_gib);
     window.set_save_name(state.template_save_name.as_str().into());
     window.set_save_workload(state.template_save_workload.as_str().into());
     window.set_create_name(state.template_create_name.as_str().into());
@@ -266,49 +231,23 @@ pub fn refresh_templates(
         window.set_description(template.description.as_str().into());
         window.set_os_type(template.os_type.as_str().into());
         window.set_workload(template.workload.as_str().into());
-        window.set_firmware_index(match template.firmware.as_str() {
-            "uefi" => 1,
-            "uefi-secure-boot" => 2,
-            _ => 0,
-        });
-        window.set_chipset_index(if template.chipset == "i440fx" { 1 } else { 0 });
+        window.set_firmware_index(choice_index(FIRMWARES, &template.firmware));
+        window.set_chipset_index(choice_index(CHIPSETS, &template.chipset));
         window.set_sockets(i32::from(template.sockets));
         window.set_cores(i32::from(template.cores));
         window.set_threads(i32::from(template.threads));
         window.set_memory_mib(template.memory_mib as i32);
         window.set_disk_size_gib(template.disk_size_gib as i32);
-        window.set_disk_format_index(if template.disk_format == "raw" { 1 } else { 0 });
-        window.set_disk_bus_index(match template.disk_bus.as_str() {
-            "sata" => 1,
-            "scsi" => 2,
-            "ide" => 3,
-            "nvme" => 4,
-            _ => 0,
-        });
-        window.set_network_attachment_index(match template.network_attachment.as_str() {
-            "bridged" => 1,
-            "host-only" => 2,
-            "isolated" => 3,
-            _ => 0,
-        });
-        window.set_network_model_index(match template.network_model.as_str() {
-            "e1000" => 1,
-            "rtl8139" => 2,
-            _ => 0,
-        });
+        window.set_disk_format_index(choice_index(DISK_FORMATS, &template.disk_format));
+        window.set_disk_bus_index(choice_index(DISK_BUSES, &template.disk_bus));
+        window
+            .set_network_attachment_index(choice_index(ATTACHMENTS, &template.network_attachment));
+        window.set_network_model_index(choice_index(NIC_MODELS, &template.network_model));
         window.set_network_source(template.network_source.as_str().into());
-        window.set_usb_index(match template.usb.as_str() {
-            "none" => 0,
-            "usb2" => 1,
-            _ => 2,
-        });
+        window.set_usb_index(choice_index(USB_CONTROLLERS, &template.usb));
         window.set_audio_enabled(template.audio);
         window.set_tpm_device(template.tpm_device);
-        window.set_display_index(match template.display.as_str() {
-            "vnc" => 1,
-            "none" => 2,
-            _ => 0,
-        });
+        window.set_display_index(choice_index(DISPLAYS, &template.display));
         window.set_review_entries(detail_model(vec![
             ("Firmware".into(), template.firmware.clone()),
             ("Chipset".into(), template.chipset.clone()),
@@ -337,6 +276,12 @@ pub fn refresh_templates(
             ),
         ]));
     } else {
+        // Do not leave the values of a deleted template in the form.
+        window.set_name("".into());
+        window.set_description("".into());
+        window.set_os_type("".into());
+        window.set_workload("".into());
+        window.set_network_source("".into());
         window.set_review_entries(detail_model(Vec::new()));
     }
     window.invoke_apply_theme();
@@ -386,64 +331,73 @@ fn inspect_request(state: &PortabilityState) -> ImportInspectRequest {
     }
 }
 
+/// Position of a stored value in a drop-down list. The first entry is the fallback.
+fn choice_index(values: &[&str], stored: &str) -> i32 {
+    values
+        .iter()
+        .position(|value| *value == stored)
+        .unwrap_or(0) as i32
+}
+
+/// Value of a drop-down list. A stored value that the list does not offer is
+/// kept until another entry is chosen.
+fn chosen(values: &[&str], index: i32, stored: &str) -> String {
+    if index == choice_index(values, stored) {
+        return stored.to_string();
+    }
+    values
+        .get(index.max(0) as usize)
+        .unwrap_or(&values[0])
+        .to_string()
+}
+
+const FIRMWARES: &[&str] = &["bios", "uefi", "uefi-secure-boot"];
+const CHIPSETS: &[&str] = &["q35", "i440fx"];
+const DISK_FORMATS: &[&str] = &["qcow2", "raw"];
+const DISK_BUSES: &[&str] = &["virtio", "sata", "scsi", "ide", "nvme"];
+const ATTACHMENTS: &[&str] = &["nat", "bridged", "host-only", "isolated"];
+const NIC_MODELS: &[&str] = &["virtio", "e1000", "rtl8139"];
+const USB_CONTROLLERS: &[&str] = &["none", "usb2", "usb3"];
+const DISPLAYS: &[&str] = &["spice", "vnc", "none"];
+
 fn template_from_window(window: &TemplatesWindow, original: &VmTemplate) -> VmTemplate {
-    let mut template = original.clone();
-    template.name = window.get_name().to_string();
-    template.description = window.get_description().to_string();
-    template.os_type = window.get_os_type().to_string();
-    template.workload = window.get_workload().to_string();
-    template.firmware = match window.get_firmware_index() {
-        1 => "uefi".into(),
-        2 => "uefi-secure-boot".into(),
-        _ => "bios".into(),
-    };
-    template.chipset = if window.get_chipset_index() == 1 {
-        "i440fx".into()
-    } else {
-        "q35".into()
-    };
-    template.sockets = window.get_sockets().max(1) as u16;
-    template.cores = window.get_cores().max(1) as u16;
-    template.threads = window.get_threads().max(1) as u16;
-    template.memory_mib = window.get_memory_mib().max(256) as u32;
-    template.disk_size_gib = window.get_disk_size_gib().max(1) as u32;
-    template.disk_format = if window.get_disk_format_index() == 1 {
-        "raw".into()
-    } else {
-        "qcow2".into()
-    };
-    template.disk_bus = match window.get_disk_bus_index() {
-        1 => "sata".into(),
-        2 => "scsi".into(),
-        3 => "ide".into(),
-        4 => "nvme".into(),
-        _ => "virtio".into(),
-    };
-    template.network_attachment = match window.get_network_attachment_index() {
-        1 => "bridged".into(),
-        2 => "host-only".into(),
-        3 => "isolated".into(),
-        _ => "nat".into(),
-    };
-    template.network_model = match window.get_network_model_index() {
-        1 => "e1000".into(),
-        2 => "rtl8139".into(),
-        _ => "virtio".into(),
-    };
-    template.network_source = window.get_network_source().to_string();
-    template.usb = match window.get_usb_index() {
-        0 => "none".into(),
-        1 => "usb2".into(),
-        _ => "usb3".into(),
-    };
-    template.audio = window.get_audio_enabled();
-    template.tpm_device = window.get_tpm_device();
-    template.display = match window.get_display_index() {
-        1 => "vnc".into(),
-        2 => "none".into(),
-        _ => "spice".into(),
-    };
-    template
+    let was = original;
+    VmTemplate {
+        id: was.id.clone(),
+        name: window.get_name().trim().to_string(),
+        description: window.get_description().to_string(),
+        os_type: window.get_os_type().to_string(),
+        workload: window.get_workload().to_string(),
+        firmware: chosen(FIRMWARES, window.get_firmware_index(), &was.firmware),
+        chipset: chosen(CHIPSETS, window.get_chipset_index(), &was.chipset),
+        sockets: window.get_sockets().max(1) as u16,
+        cores: window.get_cores().max(1) as u16,
+        threads: window.get_threads().max(1) as u16,
+        memory_mib: window.get_memory_mib().max(256) as u32,
+        disk_size_gib: window.get_disk_size_gib().max(1) as u32,
+        disk_format: chosen(
+            DISK_FORMATS,
+            window.get_disk_format_index(),
+            &was.disk_format,
+        ),
+        disk_bus: chosen(DISK_BUSES, window.get_disk_bus_index(), &was.disk_bus),
+        network_attachment: chosen(
+            ATTACHMENTS,
+            window.get_network_attachment_index(),
+            &was.network_attachment,
+        ),
+        network_model: chosen(
+            NIC_MODELS,
+            window.get_network_model_index(),
+            &was.network_model,
+        ),
+        network_source: window.get_network_source().to_string(),
+        usb: chosen(USB_CONTROLLERS, window.get_usb_index(), &was.usb),
+        audio: window.get_audio_enabled(),
+        tpm_device: window.get_tpm_device(),
+        display: chosen(DISPLAYS, window.get_display_index(), &was.display),
+        ..was.clone()
+    }
 }
 
 fn poll_import(window: slint::Weak<ImportWindow>, control: SharedControl) {
@@ -587,6 +541,7 @@ pub fn bind_portability_windows(
     state: Arc<Mutex<PortabilityState>>,
     selection: Arc<dyn Fn() -> (Option<String>, String, String, i32) + Send + Sync>,
     refresh_inventory: Arc<dyn Fn() + Send + Sync>,
+    activity: Activity,
 ) {
     let import_weak = import.as_weak();
     let export_weak = export.as_weak();
@@ -599,28 +554,38 @@ pub fn bind_portability_windows(
         let import_weak = import_weak.clone();
         move || {
             let import_weak = import_weak.clone();
-            browse_async(
-                || browse_path(false),
-                move |path| {
-                    if let (Some(path), Some(window)) = (path, import_weak.upgrade()) {
+            browse(Pick::ImportSource, move |picked| {
+                let Some(window) = import_weak.upgrade() else {
+                    return;
+                };
+                match picked {
+                    Ok(Some(path)) => {
                         window.set_source_path(path.into());
+                        window.set_error_text("".into());
                     }
-                },
-            );
+                    Ok(None) => {}
+                    Err(error) => window.set_error_text(error.into()),
+                }
+            });
         }
     });
     import.on_browse_destination({
         let import_weak = import_weak.clone();
         move || {
             let import_weak = import_weak.clone();
-            browse_async(
-                || browse_path(true),
-                move |path| {
-                    if let (Some(path), Some(window)) = (path, import_weak.upgrade()) {
+            browse(Pick::Folder, move |picked| {
+                let Some(window) = import_weak.upgrade() else {
+                    return;
+                };
+                match picked {
+                    Ok(Some(path)) => {
                         window.set_destination_dir(path.into());
+                        window.set_error_text("".into());
                     }
-                },
-            );
+                    Ok(None) => {}
+                    Err(error) => window.set_error_text(error.into()),
+                }
+            });
         }
     });
     import.on_inspect_requested({
@@ -747,6 +712,7 @@ pub fn bind_portability_windows(
         let runtime = Arc::clone(&runtime);
         let selection = Arc::clone(&selection);
         let refresh_inventory = Arc::clone(&refresh_inventory);
+        let activity = activity.clone();
         move || {
             let Some(window) = import_weak.upgrade() else {
                 return;
@@ -771,6 +737,11 @@ pub fn bind_portability_windows(
                 refresh_import(&window, &ui, theme, &uri);
             }
             poll_import(import_weak.clone(), control.clone());
+            let operation = activity.begin("Import", window.get_source_path().as_str());
+            operation.cancel_with({
+                let control = control.clone();
+                move || control.cancel()
+            });
             let state = Arc::clone(&state);
             let runtime = Arc::clone(&runtime);
             let import_weak = import_weak.clone();
@@ -785,6 +756,12 @@ pub fn bind_portability_windows(
                 let result = runtime
                     .connect_hypervisor(&uri)
                     .and_then(|_| runtime.import_vm(request, &control));
+                match &result {
+                    Ok(outcome) => {
+                        operation.succeed(&format!("{} was imported.", outcome.summary.name));
+                    }
+                    Err(error) => operation.record_error(error),
+                }
                 control.report(veyron_core::portability::OperationProgress {
                     stage: "done".into(),
                     message: match &result {
@@ -811,8 +788,8 @@ pub fn bind_portability_windows(
                             ui.import_can_import = false;
                         }
                         Err(error) => {
-                            ui.import_status = "The import did not complete.".into();
-                            ui.import_error = error_message(&error);
+                            (ui.import_status, ui.import_error) =
+                                failure_texts(&error, "The import did not complete.");
                         }
                     }
                     if let Some(window) = import_weak.upgrade() {
@@ -875,14 +852,19 @@ pub fn bind_portability_windows(
         let export_weak = export_weak.clone();
         move || {
             let export_weak = export_weak.clone();
-            browse_async(
-                || browse_path(true),
-                move |path| {
-                    if let (Some(path), Some(window)) = (path, export_weak.upgrade()) {
+            browse(Pick::Folder, move |picked| {
+                let Some(window) = export_weak.upgrade() else {
+                    return;
+                };
+                match picked {
+                    Ok(Some(path)) => {
                         window.set_destination(path.into());
+                        window.set_error_text("".into());
                     }
-                },
-            );
+                    Ok(None) => {}
+                    Err(error) => window.set_error_text(error.into()),
+                }
+            });
         }
     });
     export.on_export_requested({
@@ -890,12 +872,13 @@ pub fn bind_portability_windows(
         let state = Arc::clone(&state);
         let runtime = Arc::clone(&runtime);
         let selection = Arc::clone(&selection);
+        let activity = activity.clone();
         move || {
             let Some(window) = export_weak.upgrade() else {
                 return;
             };
             let theme = selection().3;
-            let Some((id, _, uri)) = lock_portability(&state).export_source.clone() else {
+            let Some((id, name, uri)) = lock_portability(&state).export_source.clone() else {
                 window.set_error_text("Select a virtual machine to export.".into());
                 return;
             };
@@ -916,10 +899,16 @@ pub fn bind_portability_windows(
                 ui.export_progress = 0;
                 ui.export_status = "Exporting…".into();
                 ui.export_error.clear();
+                ui.export_warning.clear();
                 ui.export_control = Some(control.clone());
                 refresh_export(&window, &ui, theme);
             }
             poll_export(export_weak.clone(), control.clone());
+            let operation = activity.begin("Export", &name);
+            operation.cancel_with({
+                let control = control.clone();
+                move || control.cancel()
+            });
             let state = Arc::clone(&state);
             let runtime = Arc::clone(&runtime);
             let export_weak = export_weak.clone();
@@ -972,6 +961,17 @@ pub fn bind_portability_windows(
                         .connect_hypervisor(&uri)
                         .and_then(|_| runtime.export_vm(request, &control)),
                 };
+                match &result {
+                    Ok(outcome) if outcome.warnings.is_empty() => {
+                        operation.succeed(&format!("Exported {name} to {}.", outcome.package_path));
+                    }
+                    Ok(outcome) => operation.warn(&format!(
+                        "Exported {name} to {}. {}",
+                        outcome.package_path,
+                        outcome.warnings.join(" ")
+                    )),
+                    Err(error) => operation.record_error(error),
+                }
                 control.report(veyron_core::portability::OperationProgress {
                     stage: "done".into(),
                     message: match &result {
@@ -991,11 +991,12 @@ pub fn bind_portability_windows(
                             ui.export_status = format!("Exported to {}.", outcome.package_path);
                             ui.export_progress = 100;
                             ui.export_error.clear();
+                            ui.export_warning = outcome.warnings.join("\n");
                             ui.export_confirmed = false;
                         }
                         Err(error) => {
-                            ui.export_status = "The export did not complete.".into();
-                            ui.export_error = error_message(&error);
+                            (ui.export_status, ui.export_error) =
+                                failure_texts(&error, "The export did not complete.");
                         }
                     }
                     if let Some(window) = export_weak.upgrade() {
@@ -1040,12 +1041,7 @@ pub fn bind_portability_windows(
             lock_portability(&state).template_index = index;
             if let Some(window) = templates_weak.upgrade() {
                 let selected = selection();
-                refresh_templates(
-                    &window,
-                    &lock_portability(&state),
-                    selected.3,
-                    selected.0.as_ref().map(|_| selected.1.as_str()),
-                );
+                refresh_templates(&window, &lock_portability(&state), selected.3);
             }
         }
     });
@@ -1054,12 +1050,13 @@ pub fn bind_portability_windows(
         let state = Arc::clone(&state);
         let runtime = Arc::clone(&runtime);
         let selection = Arc::clone(&selection);
+        let activity = activity.clone();
         move || {
             let Some(window) = templates_weak.upgrade() else {
                 return;
             };
             let selected = selection();
-            let Some(id) = selected.0.clone() else {
+            let Some((id, _, uri)) = lock_portability(&state).template_source.clone() else {
                 window.set_error_text("Select a virtual machine before saving a template.".into());
                 return;
             };
@@ -1067,27 +1064,34 @@ pub fn bind_portability_windows(
                 let mut ui = lock_portability(&state);
                 ui.template_save_name = window.get_save_name().to_string();
                 ui.template_save_workload = window.get_save_workload().to_string();
+                ui.template_save_disk_gib = window.get_save_disk_size_gib();
                 ui.template_busy = true;
                 ui.template_error.clear();
-                refresh_templates(&window, &ui, selected.3, Some(selected.1.as_str()));
+                refresh_templates(&window, &ui, selected.3);
             }
+            let operation = activity.begin("Template", window.get_save_name().as_str());
             let state = Arc::clone(&state);
             let runtime = Arc::clone(&runtime);
             let templates_weak = templates_weak.clone();
             let selection = Arc::clone(&selection);
             thread::spawn(move || {
-                let (name, workload, uri) = {
+                let (name, workload, disk_gib) = {
                     let ui = lock_portability(&state);
-                    let selected = selection();
                     (
                         ui.template_save_name.clone(),
                         ui.template_save_workload.clone(),
-                        selected.2,
+                        ui.template_save_disk_gib.max(0) as u32,
                     )
                 };
-                let result = runtime
-                    .connect_hypervisor(&uri)
-                    .and_then(|_| runtime.save_template_from_vm(&VmId::new(id), &name, &workload));
+                let result = runtime.connect_hypervisor(&uri).and_then(|_| {
+                    runtime.save_template_from_vm(&VmId::new(id), &name, &workload, disk_gib)
+                });
+                match &result {
+                    Ok(template) => {
+                        operation.succeed(&format!("Saved template {}.", template.name));
+                    }
+                    Err(error) => operation.record_error(error),
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     let mut ui = lock_portability(&state);
                     ui.template_busy = false;
@@ -1096,6 +1100,7 @@ pub fn bind_portability_windows(
                             ui.template_status = format!("Saved template {}.", template.name);
                             ui.template_error.clear();
                             ui.template_selected_id = Some(template.id);
+                            ui.template_save_name.clear();
                         }
                         Err(error) => {
                             ui.template_status.clear();
@@ -1113,6 +1118,7 @@ pub fn bind_portability_windows(
         let state = Arc::clone(&state);
         let runtime = Arc::clone(&runtime);
         let selection = Arc::clone(&selection);
+        let activity = activity.clone();
         move || {
             let Some(window) = templates_weak.upgrade() else {
                 return;
@@ -1122,7 +1128,13 @@ pub fn bind_portability_windows(
                 return;
             };
             let template = template_from_window(&window, &original);
-            match runtime.save_template(&template) {
+            let result = runtime.save_template(&template);
+            let operation = activity.begin("Template", &original.name);
+            match &result {
+                Ok(()) => operation.succeed(&format!("Updated template {}.", template.name)),
+                Err(error) => operation.record_error(error),
+            }
+            match result {
                 Ok(()) => {
                     let mut ui = lock_portability(&state);
                     ui.template_status = format!("Updated template {}.", template.name);
@@ -1148,6 +1160,7 @@ pub fn bind_portability_windows(
         let runtime = Arc::clone(&runtime);
         let selection = Arc::clone(&selection);
         let refresh_inventory = Arc::clone(&refresh_inventory);
+        let activity = activity.clone();
         move || {
             let Some(window) = templates_weak.upgrade() else {
                 return;
@@ -1160,6 +1173,13 @@ pub fn bind_portability_windows(
                 let mut ui = lock_portability(&state);
                 ui.template_create_name = window.get_create_name().to_string();
                 ui.template_create_confirmed = window.get_create_confirmed();
+                // The new machine uses the stored template, not the open form.
+                if template_from_window(&window, &template) != template {
+                    let message = "The template has unsaved changes. Save them first, or select the template again to discard them.";
+                    window.set_status_text("".into());
+                    window.set_error_text(message.into());
+                    return;
+                }
                 if !ui.template_create_confirmed {
                     ui.template_error =
                         "Confirm creating a virtual machine from this template.".into();
@@ -1167,8 +1187,7 @@ pub fn bind_portability_windows(
                         &window,
                         &ui,
                         selected.3,
-                        selected.0.as_ref().map(|_| selected.1.as_str()),
-                    );
+);
                     return;
                 }
                 ui.template_busy = true;
@@ -1178,9 +1197,9 @@ pub fn bind_portability_windows(
                     &window,
                     &ui,
                     selected.3,
-                    selected.0.as_ref().map(|_| selected.1.as_str()),
-                );
+);
             }
+            let operation = activity.begin("Create", window.get_create_name().as_str());
             let state = Arc::clone(&state);
             let runtime = Arc::clone(&runtime);
             let templates_weak = templates_weak.clone();
@@ -1194,6 +1213,13 @@ pub fn bind_portability_windows(
                 let result = runtime
                     .connect_hypervisor(&uri)
                     .and_then(|_| runtime.create_vm_from_template(&template.id, &name, true));
+                match &result {
+                    Ok(outcome) => operation.succeed(&format!(
+                        "Created {} from template {}.",
+                        outcome.summary.name, template.name
+                    )),
+                    Err(error) => operation.record_error(error),
+                }
                 let _ = slint::invoke_from_event_loop(move || {
                     let mut ui = lock_portability(&state);
                     ui.template_busy = false;
@@ -1215,8 +1241,7 @@ pub fn bind_portability_windows(
                             &window,
                             &ui,
                             selected.3,
-                            selected.0.as_ref().map(|_| selected.1.as_str()),
-                        );
+);
                     }
                     // Refreshing reads this state again.
                     drop(ui);
@@ -1230,6 +1255,7 @@ pub fn bind_portability_windows(
         let state = Arc::clone(&state);
         let runtime = Arc::clone(&runtime);
         let selection = Arc::clone(&selection);
+        let activity = activity.clone();
         move || {
             let Some(window) = templates_weak.upgrade() else {
                 return;
@@ -1238,19 +1264,27 @@ pub fn bind_portability_windows(
             let Some(template) = selected_template(&lock_portability(&state)).cloned() else {
                 return;
             };
-            match runtime.delete_template(DeleteTemplateRequest {
+            let result = runtime.delete_template(DeleteTemplateRequest {
                 id: template.id,
                 confirmed,
-            }) {
+            });
+            let operation = activity.begin("Template", &template.name);
+            match &result {
+                Ok(()) => operation.succeed(&format!("Deleted template {}.", template.name)),
+                Err(error) => operation.record_error(error),
+            }
+            match result {
                 Ok(()) => {
                     let mut ui = lock_portability(&state);
-                    ui.template_status = "Template deleted.".into();
+                    ui.template_status = format!("Deleted template {}.", template.name);
                     ui.template_error.clear();
                     ui.template_index = -1;
                     ui.template_delete_confirmed = false;
                 }
                 Err(error) => {
-                    lock_portability(&state).template_error = error_message(&error);
+                    let mut ui = lock_portability(&state);
+                    ui.template_status.clear();
+                    ui.template_error = error_message(&error);
                 }
             }
             reload_templates(&templates_weak, &state, &runtime, &selection);
@@ -1316,19 +1350,19 @@ pub fn bind_portability_windows(
         let settings_weak = settings_weak.clone();
         let state = Arc::clone(&state);
         let runtime = Arc::clone(&runtime);
-        let selection = Arc::clone(&selection);
         move || {
             let Some(window) = settings_weak.upgrade() else {
                 return;
             };
-            let selected = selection();
-            let Some(id) = selected.0.clone() else {
+            // The machine these settings were opened for.
+            let shown = lock_portability(&state).vm_automation.clone();
+            if shown.vm_id.is_empty() {
                 return;
-            };
+            }
             let entry = VmAutomation {
-                uri: selected.2.clone(),
-                vm_id: id,
-                vm_name: selected.1.clone(),
+                uri: shown.uri,
+                vm_id: shown.vm_id,
+                vm_name: shown.vm_name,
                 autostart: window.get_autostart(),
                 autoshutdown: window.get_autoshutdown(),
                 start_order: window.get_start_order(),
@@ -1411,32 +1445,28 @@ fn reload_templates(
     }
     if let Some(window) = templates_weak.upgrade() {
         let selected = selection();
-        refresh_templates(
-            &window,
-            &lock_portability(state),
-            selected.3,
-            selected.0.as_ref().map(|_| selected.1.as_str()),
-        );
+        refresh_templates(&window, &lock_portability(state), selected.3);
     }
 }
 
 pub fn open_import(
     window: &ImportWindow,
-    runtime: &AppRuntime,
     state: &Arc<Mutex<PortabilityState>>,
     uri: &str,
     theme: i32,
 ) {
     {
         let mut ui = lock_portability(state);
-        ui.import_step = 0;
-        ui.import_confirmed = false;
-        ui.import_review.clear();
-        ui.import_can_import = false;
-        ui.import_error.clear();
-        ui.import_status = "Choose a domain XML file, disk image, or export package.".into();
-        let _ = runtime;
-        let _ = uri;
+        // A running import keeps its progress and its Cancel button.
+        if !ui.import_busy {
+            ui.import_step = 0;
+            ui.import_progress = 0;
+            ui.import_confirmed = false;
+            ui.import_review.clear();
+            ui.import_can_import = false;
+            ui.import_error.clear();
+            ui.import_status = "Choose a domain XML file, disk image, or export package.".into();
+        }
     }
     refresh_import(window, &lock_portability(state), theme, uri);
     let _ = window.show();
@@ -1458,6 +1488,7 @@ pub fn open_export(
             ui.export_source = Some(source.clone());
             ui.export_confirmed = false;
             ui.export_error.clear();
+            ui.export_warning.clear();
             ui.export_disks.clear();
             ui.export_disk_paths.clear();
             ui.export_selected_disks.clear();
@@ -1530,22 +1561,73 @@ fn export_paths(text: &str) -> Vec<String> {
 
 pub fn open_templates(
     window: &TemplatesWindow,
-    runtime: &AppRuntime,
+    runtime: &Arc<AppRuntime>,
     state: &Arc<Mutex<PortabilityState>>,
-    selected_vm: Option<&str>,
+    source: Option<(String, String, String)>,
     theme: i32,
 ) {
-    match runtime.list_templates() {
-        Ok(templates) => {
-            let mut ui = lock_portability(state);
-            ui.templates = templates;
-            ui.template_error.clear();
-            if ui.template_index < 0 && !ui.templates.is_empty() {
-                ui.template_index = 0;
+    let templates = runtime.list_templates();
+    {
+        let mut ui = lock_portability(state);
+        ui.template_error.clear();
+        if !ui.template_busy {
+            ui.template_status.clear();
+            if ui.template_source != source {
+                ui.template_save_disk_gib = DEFAULT_DISK_SIZE_GIB as i32;
+                if let Some(source) = &source {
+                    load_template_disk_size(
+                        window.as_weak(),
+                        Arc::clone(runtime),
+                        Arc::clone(state),
+                        source.clone(),
+                    );
+                }
             }
+            ui.template_source = source;
         }
-        Err(error) => lock_portability(state).template_error = error_message(&error),
+        match templates {
+            Ok(templates) => {
+                ui.templates = templates;
+                if ui.template_index >= ui.templates.len() as i32 {
+                    ui.template_index = -1;
+                }
+                if ui.template_index < 0 && !ui.templates.is_empty() {
+                    ui.template_index = 0;
+                }
+            }
+            Err(error) => ui.template_error = error_message(&error),
+        }
+        refresh_templates(window, &ui, theme);
     }
-    refresh_templates(window, &lock_portability(state), theme, selected_vm);
     let _ = window.show();
+}
+
+/// Suggest the size of the source disk for a new template.
+fn load_template_disk_size(
+    window: slint::Weak<TemplatesWindow>,
+    runtime: Arc<AppRuntime>,
+    state: Arc<Mutex<PortabilityState>>,
+    source: (String, String, String),
+) {
+    thread::spawn(move || {
+        let storage = runtime
+            .connect_hypervisor(&source.2)
+            .and_then(|_| runtime.vm_storage(&VmId::new(source.0.clone())));
+        let Some(capacity) = storage
+            .ok()
+            .and_then(|storage| storage.disks.first().map(|disk| disk.capacity_bytes))
+        else {
+            return;
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let mut ui = lock_portability(&state);
+            if ui.template_source.as_ref() != Some(&source) {
+                return;
+            }
+            ui.template_save_disk_gib = disk_size_gib(capacity) as i32;
+            if let Some(window) = window.upgrade() {
+                window.set_save_disk_size_gib(ui.template_save_disk_gib);
+            }
+        });
+    });
 }

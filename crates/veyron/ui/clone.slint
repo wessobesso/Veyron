@@ -32,8 +32,11 @@ export component CloneWindow inherits Window {
     in property <string> status-text: "";
     in property <string> error-text: "";
     in property <bool> linked-supported: true;
+    /// A clone is running and has not been cancelled yet.
+    in property <bool> cancellable: false;
 
     callback clone-requested();
+    callback cancel-requested();
     callback close-requested();
     callback kind-changed(int);
     callback pool-changed(int);
@@ -147,6 +150,11 @@ export component CloneWindow inherits Window {
                 text: "Close";
                 enabled: !root.busy;
                 clicked => { root.close-requested(); }
+            }
+            Button {
+                text: "Cancel";
+                enabled: root.cancellable;
+                clicked => { root.cancel-requested(); }
             }
             Button {
                 text: "Clone";
