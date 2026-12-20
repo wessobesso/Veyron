@@ -1,0 +1,158 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    Palette,
+    ScrollView,
+} from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+export component ExportWindow inherits Window {
+    title: "Export Virtual Machine";
+    preferred-width: 760px;
+    preferred-height: 680px;
+    min-width: 680px;
+    min-height: 580px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <string> source-name: "";
+    in property <string> connection-uri: "qemu:///session";
+    in-out property <int> kind-index: 0;
+    in-out property <string> destination: "";
+    in-out property <int> convert-index: 0;
+    in property <[DetailEntry]> disk-entries: [];
+    in-out property <string> selected-disks: "";
+    in-out property <bool> confirmed: false;
+    in property <bool> busy: false;
+    in property <int> progress: 0;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+
+    callback browse-destination();
+    callback export-requested();
+    callback cancel-requested();
+    callback close-requested();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        SectionTitle {
+            text: "Export " + root.source-name;
+            font-size: 20px;
+        }
+
+        MutedText {
+            text: "Export writes a new definition or a portable package. The source virtual machine and its disks stay unchanged. TPM secrets, credentials, and NVRAM contents are omitted.";
+        }
+
+        MutedText { text: root.connection-uri; }
+
+        // The form scrolls so that the buttons below always stay visible.
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: start;
+                padding-right: 8px;
+
+                Panel {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text { text: "Export type"; color: Palette.foreground; }
+                        ComboBox {
+                            model: ["Domain definition", "Complete virtual machine"];
+                            current-index <=> root.kind-index;
+                            enabled: !root.busy;
+                        }
+                        Text { text: "Destination directory"; color: Palette.foreground; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.destination;
+                                enabled: !root.busy;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Browse…";
+                                enabled: !root.busy;
+                                clicked => { root.browse-destination(); }
+                            }
+                        }
+                        Text { text: "Disk conversion"; color: Palette.foreground; }
+                        ComboBox {
+                            model: ["Keep original format", "Convert to qcow2", "Convert to raw"];
+                            current-index <=> root.convert-index;
+                            enabled: !root.busy && root.kind-index == 1;
+                        }
+                        MutedText { text: "Paths of the disks to include, separated by commas. Leave empty to include every disk."; }
+                        LineEdit {
+                            text <=> root.selected-disks;
+                            enabled: !root.busy && root.kind-index == 1;
+                        }
+                        for entry in root.disk-entries: DetailRow {
+                            label: entry.label;
+                            value: entry.value;
+                        }
+                    }
+                }
+            }
+        }
+
+        CheckBox {
+            text: "I confirm this export writes new files and does not modify the source virtual machine.";
+            checked <=> root.confirmed;
+            enabled: !root.busy;
+        }
+
+        MutedText {
+            text: root.busy
+                ? ("Progress: " + root.progress + "% — " + root.status-text)
+                : root.status-text;
+        }
+
+        if root.error-text != "": Text {
+            text: root.error-text;
+            color: #da3633;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Close";
+                enabled: !root.busy;
+                clicked => { root.close-requested(); }
+            }
+            Button {
+                text: "Cancel";
+                enabled: root.busy;
+                clicked => { root.cancel-requested(); }
+            }
+            Button {
+                text: "Export";
+                enabled: !root.busy && root.confirmed;
+                clicked => { root.export-requested(); }
+            }
+        }
+    }
+}

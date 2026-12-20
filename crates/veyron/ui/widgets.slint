@@ -1,0 +1,160 @@
+import { Palette } from "std-widgets.slint";
+import { VmListItem } from "types.slint";
+
+export component StatusDot inherits Rectangle {
+    in property <string> state-kind: "undefined";
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    background:
+        state-kind == "running" ? #2ea043
+        : state-kind == "paused" ? #d29922
+        : state-kind == "saved" ? #388bfd
+        : state-kind == "crashed" ? #da3633
+        : #8b949e;
+}
+
+export component SectionTitle inherits Text {
+    color: Palette.foreground;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+export component MutedText inherits Text {
+    color: Palette.foreground;
+    opacity: 0.72;
+    wrap: word-wrap;
+}
+
+export component DetailRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 16px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+
+    Text {
+        text: root.label;
+        width: 160px;
+        color: Palette.foreground;
+        opacity: 0.72;
+        vertical-alignment: center;
+    }
+
+    Text {
+        text: root.value;
+        color: Palette.foreground;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+        vertical-alignment: center;
+    }
+}
+
+export component EmptyState inherits VerticalLayout {
+    in property <string> title;
+    in property <string> body;
+    alignment: center;
+    spacing: 8px;
+    padding: 32px;
+
+    Text {
+        text: root.title;
+        color: Palette.foreground;
+        font-size: 20px;
+        font-weight: 600;
+        horizontal-alignment: center;
+    }
+
+    MutedText {
+        text: root.body;
+        horizontal-alignment: center;
+        font-size: 13px;
+    }
+}
+
+export component VmRow inherits Rectangle {
+    in property <VmListItem> item;
+    in property <bool> selected: false;
+    in property <bool> large-text: false;
+    callback clicked;
+
+    height: large-text ? 60px : 52px;
+    background: selected ? Palette.selection-background : (touch.has-hover ? Palette.alternate-background : transparent);
+    accessible-role: button;
+    accessible-label: root.item.name + ", " + root.item.state-label;
+    accessible-action-default => { root.clicked(); }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+            StatusDot {
+                state-kind: root.item.state-kind;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+
+            Text {
+                text: root.item.name;
+                color: selected ? Palette.selection-foreground : Palette.foreground;
+                font-size: root.large-text ? 16px : 14px;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.item.state-label;
+                color: selected ? Palette.selection-foreground : Palette.foreground;
+                opacity: selected ? 0.86 : 0.68;
+                font-size: 12px;
+            }
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+    callback clicked;
+
+    height: 36px;
+    background: selected ? Palette.selection-background : (touch.has-hover ? Palette.alternate-background : transparent);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+
+        Text {
+            text: root.text;
+            color: selected ? Palette.selection-foreground : Palette.foreground;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component Panel inherits Rectangle {
+    background: Palette.alternate-background;
+    border-width: 1px;
+    border-color: Palette.border;
+}

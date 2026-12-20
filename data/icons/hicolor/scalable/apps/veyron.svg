@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Veyron">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1d4e6b"/>
+      <stop offset="1" stop-color="#0f2740"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="36" y1="28" x2="96" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7ee0c3"/>
+      <stop offset="1" stop-color="#3aa0c8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <rect x="28" y="30" width="72" height="52" rx="8" fill="#e8f4f8" opacity="0.16"/>
+  <rect x="34" y="36" width="60" height="40" rx="5" fill="none" stroke="#d7eef4" stroke-width="3"/>
+  <path d="M40 96 L64 40 L88 96" fill="none" stroke="url(#mark)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="64" cy="78" r="5" fill="#f4c56d"/>
+</svg>

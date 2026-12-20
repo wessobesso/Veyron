@@ -1,0 +1,210 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    Palette,
+    ScrollView,
+} from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+export component ImportWindow inherits Window {
+    title: "Import Virtual Machine";
+    preferred-width: 780px;
+    preferred-height: 720px;
+    min-width: 700px;
+    min-height: 620px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <string> connection-uri: "qemu:///session";
+    in-out property <int> step: 0;
+    in-out property <string> source-path: "";
+    in-out property <string> vm-name: "";
+    in property <[string]> pool-names: [];
+    in-out property <int> pool-index: 0;
+    in-out property <string> destination-dir: "";
+    in-out property <int> dest-format-index: 0;
+    in-out property <bool> copy-disks: true;
+    in-out property <bool> generate-new-identity: true;
+    in property <[DetailEntry]> review-entries: [];
+    in property <bool> can-import: false;
+    in-out property <bool> confirmed: false;
+    in property <bool> busy: false;
+    in property <int> progress: 0;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+
+    callback browse-source();
+    callback browse-destination();
+    callback inspect-requested();
+    callback import-requested();
+    callback back-requested();
+    callback cancel-requested();
+    callback close-requested();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        SectionTitle {
+            text: "Import a virtual machine";
+            font-size: 20px;
+        }
+
+        MutedText {
+            text: "Import domain XML, a disk image, or a Veyron export package. Source files stay unchanged. The imported guest is defined only after review and confirmation.";
+        }
+
+        MutedText {
+            text: root.connection-uri;
+        }
+
+        if root.step == 0: Panel {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                Text { text: "Source path"; color: Palette.foreground; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        text <=> root.source-path;
+                        enabled: !root.busy;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Browse…";
+                        enabled: !root.busy;
+                        clicked => { root.browse-source(); }
+                    }
+                }
+                MutedText { text: "Use an absolute path to XML, QCOW2, RAW, VMDK, or an export package directory."; }
+            }
+        }
+
+        if root.step == 1: Panel {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                Text { text: "Imported name"; color: Palette.foreground; }
+                LineEdit { text <=> root.vm-name; enabled: !root.busy; }
+                Text { text: "Storage pool"; color: Palette.foreground; }
+                ComboBox {
+                    model: root.pool-names;
+                    current-index <=> root.pool-index;
+                    enabled: !root.busy && root.copy-disks;
+                }
+                Text { text: "Destination directory"; color: Palette.foreground; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        text <=> root.destination-dir;
+                        enabled: !root.busy && root.copy-disks;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Browse…";
+                        enabled: !root.busy && root.copy-disks;
+                        clicked => { root.browse-destination(); }
+                    }
+                }
+                Text { text: "Destination disk format"; color: Palette.foreground; }
+                ComboBox {
+                    model: ["qcow2", "raw"];
+                    current-index <=> root.dest-format-index;
+                    enabled: !root.busy;
+                }
+                CheckBox {
+                    text: "Copy or convert disks into the selected storage";
+                    checked <=> root.copy-disks;
+                    enabled: !root.busy;
+                }
+                CheckBox {
+                    text: "Generate a new UUID and MAC addresses";
+                    checked <=> root.generate-new-identity;
+                    enabled: !root.busy;
+                }
+            }
+        }
+
+        if root.step >= 2: ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: start;
+                padding-right: 8px;
+                spacing: 6px;
+                for entry in root.review-entries: DetailRow {
+                    label: entry.label;
+                    value: entry.value;
+                }
+            }
+        }
+
+        if root.step >= 2: CheckBox {
+            text: "I confirm this import defines a new virtual machine.";
+            checked <=> root.confirmed;
+            enabled: !root.busy && root.can-import;
+        }
+
+        MutedText {
+            text: root.busy
+                ? ("Progress: " + root.progress + "% — " + root.status-text)
+                : root.status-text;
+        }
+
+        if root.error-text != "": Text {
+            text: root.error-text;
+            color: #da3633;
+            wrap: word-wrap;
+        }
+
+        if root.step < 2: Rectangle { vertical-stretch: 1; }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Close";
+                enabled: !root.busy;
+                clicked => { root.close-requested(); }
+            }
+            Button {
+                text: "Cancel";
+                enabled: root.busy;
+                clicked => { root.cancel-requested(); }
+            }
+            Button {
+                text: "Back";
+                enabled: !root.busy && root.step > 0;
+                clicked => { root.back-requested(); }
+            }
+            Button {
+                text: root.step == 0 ? "Continue" : (root.step == 1 ? "Review" : "Import");
+                enabled: !root.busy && (root.step < 2 || (root.confirmed && root.can-import));
+                clicked => {
+                    if (root.step < 2) {
+                        root.inspect-requested();
+                    } else {
+                        root.import-requested();
+                    }
+                }
+            }
+        }
+    }
+}

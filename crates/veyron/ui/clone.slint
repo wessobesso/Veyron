@@ -1,0 +1,158 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    Palette,
+    ScrollView,
+} from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+export component CloneWindow inherits Window {
+    title: "Clone Virtual Machine";
+    preferred-width: 720px;
+    preferred-height: 640px;
+    min-width: 640px;
+    min-height: 560px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <string> source-name: "";
+    in property <string> connection-uri: "qemu:///session";
+    in-out property <string> clone-name: "";
+    in-out property <int> kind-index: 0;
+    in-out property <int> pool-index: 0;
+    in property <[string]> pool-names: [];
+    in property <[DetailEntry]> disk-entries: [];
+    in-out property <string> disk-names: "";
+    in-out property <bool> confirmed: false;
+    in property <bool> busy: false;
+    in property <int> progress: 0;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+    in property <bool> linked-supported: true;
+
+    callback clone-requested();
+    callback close-requested();
+    callback kind-changed(int);
+    callback pool-changed(int);
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        SectionTitle {
+            text: "Clone " + root.source-name;
+            font-size: 20px;
+        }
+
+        MutedText {
+            text: "A clone is defined as a new powered-off virtual machine. The source definition and original disks stay unchanged. GPU assignment metadata is copied without binding devices.";
+        }
+
+        MutedText {
+            text: root.connection-uri;
+        }
+
+        // The form scrolls so that the buttons below always stay visible.
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: start;
+                padding-right: 8px;
+
+                Panel {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        Text { text: "New virtual machine name"; color: Palette.foreground; }
+                        LineEdit {
+                            text <=> root.clone-name;
+                            enabled: !root.busy;
+                        }
+
+                        Text { text: "Clone type"; color: Palette.foreground; }
+                        ComboBox {
+                            model: root.linked-supported
+                                ? ["Full clone — independent disks", "Linked clone — overlay disks"]
+                                : ["Full clone — independent disks"];
+                            current-index <=> root.kind-index;
+                            enabled: !root.busy;
+                            selected(value) => { root.kind-changed(self.current-index); }
+                        }
+
+                        Text { text: "Storage pool"; color: Palette.foreground; }
+                        ComboBox {
+                            model: root.pool-names;
+                            current-index <=> root.pool-index;
+                            enabled: !root.busy;
+                            selected(value) => { root.pool-changed(self.current-index); }
+                        }
+
+                        Text { text: "Destination disk names, separated by commas"; color: Palette.foreground; }
+                        LineEdit {
+                            text <=> root.disk-names;
+                            enabled: !root.busy;
+                            placeholder-text: "clone-disk.qcow2";
+                        }
+
+                        for entry in root.disk-entries: DetailRow {
+                            label: entry.label;
+                            value: entry.value;
+                        }
+                    }
+                }
+            }
+        }
+
+        CheckBox {
+            text: "I confirm this clone creates new disks and a new virtual machine definition.";
+            checked <=> root.confirmed;
+            enabled: !root.busy;
+        }
+
+        MutedText {
+            text: root.busy
+                ? ("Progress: " + root.progress + "% — " + root.status-text)
+                : root.status-text;
+        }
+
+        if root.error-text != "": Text {
+            text: root.error-text;
+            color: #da3633;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Close";
+                enabled: !root.busy;
+                clicked => { root.close-requested(); }
+            }
+            Button {
+                text: "Clone";
+                enabled: !root.busy && root.confirmed;
+                clicked => { root.clone-requested(); }
+            }
+        }
+    }
+}

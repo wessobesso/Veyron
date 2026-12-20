@@ -1,0 +1,665 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    Palette,
+    ScrollView,
+    SpinBox,
+} from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { DetailRow, MutedText, NavItem, Panel, SectionTitle } from "widgets.slint";
+
+export component SettingsWindow inherits Window {
+    title: "Virtual Machine Settings";
+    preferred-width: 980px;
+    preferred-height: 820px;
+    min-width: 860px;
+    min-height: 700px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in-out property <int> category: 0;
+    in property <string> vm-name: "";
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+    in property <bool> busy: false;
+    in property <bool> editable: false;
+    in property <string> offline-message: "";
+    in property <[DetailEntry]> unsupported-entries: [];
+    in property <[DetailEntry]> review-entries: [];
+    in property <[DetailEntry]> disk-entries: [];
+    in property <[DetailEntry]> host-usb-entries: [];
+    in property <[DetailEntry]> assigned-usb-entries: [];
+    in property <[DetailEntry]> shared-folder-entries: [];
+    in-out property <int> selected-shared-folder: -1;
+    in property <string> firmware-status: "";
+    in property <string> hardware-notes: "";
+    in property <string> tpm-status: "";
+
+    in-out property <string> name: "";
+    in-out property <string> description: "";
+    in-out property <int> vcpus: 2;
+    in-out property <int> sockets: 1;
+    in-out property <int> cores: 2;
+    in-out property <int> threads: 1;
+    in-out property <bool> host-passthrough: true;
+    in-out property <int> cpu-model-index: 0;
+    in-out property <string> cpu-pinning: "";
+    in-out property <string> numa-config: "";
+    in-out property <int> memory-mib: 1024;
+    in-out property <int> current-memory-mib: 1024;
+    in-out property <bool> ballooning: true;
+    in-out property <bool> scsi-controller: false;
+    in-out property <bool> sata-controller: true;
+    in-out property <int> chipset-index: 0;
+    in-out property <int> firmware-index: 0;
+    in-out property <int> boot1-index: 0;
+    in-out property <int> boot2-index: 1;
+    in-out property <int> display-index: 0;
+    in-out property <int> video-index: 0;
+    in-out property <int> disk-bus-index: 0;
+    in-out property <string> iso-path: "";
+    in-out property <bool> audio-enabled: true;
+    in-out property <int> audio-index: 0;
+    in-out property <int> network-attachment-index: 0;
+    in-out property <int> network-model-index: 0;
+    in-out property <string> network-source: "";
+    in-out property <string> network-mac: "";
+    in-out property <int> usb-index: 2;
+    in-out property <int> selected-host-usb: -1;
+    in-out property <int> selected-assigned-usb: -1;
+    in-out property <bool> tpm-enabled: false;
+    in-out property <int> tpm-model-index: 0;
+    in-out property <int> clock-index: 0;
+    in-out property <int> rtc-index: 0;
+    in-out property <int> pit-index: 1;
+    in-out property <bool> hpet-present: false;
+    in-out property <int> pointing-index: 0;
+    in-out property <int> serial-ports: 0;
+    in-out property <int> parallel-ports: 0;
+    in-out property <int> watchdog-index: 0;
+    in-out property <int> watchdog-action-index: 0;
+    in-out property <bool> rng-enabled: false;
+    in-out property <string> on-poweroff: "destroy";
+    in-out property <string> on-reboot: "restart";
+    in-out property <string> on-crash: "destroy";
+    in-out property <bool> confirmed: false;
+    in-out property <string> shared-folder-host-path: "";
+    in-out property <string> shared-folder-mount-tag: "share";
+    in-out property <int> shared-folder-access-index: 0;
+    in-out property <int> shared-folder-transport-index: 0;
+    in-out property <bool> guest-clipboard-enabled: false;
+    in-out property <bool> guest-agent-enabled: false;
+    in-out property <bool> spice-agent-enabled: false;
+    in-out property <bool> guest-time-sync: false;
+    in-out property <bool> autostart: false;
+    in-out property <bool> autoshutdown: false;
+    in-out property <int> start-order: 100;
+    in-out property <int> start-delay-secs: 0;
+    in-out property <string> start-hook: "";
+    in-out property <string> stop-hook: "";
+    in property <string> automation-status: "";
+    in property <string> automation-error: "";
+
+    callback category-selected(int);
+    callback draft-changed();
+    callback review-requested();
+    callback save-requested();
+    callback save-automation();
+    callback close-requested();
+    callback usb-host-selected(int);
+    callback usb-assigned-selected(int);
+    callback usb-attach-requested();
+    callback usb-detach-requested();
+    callback usb-refresh-requested();
+    callback shared-folder-add-requested();
+    callback shared-folder-remove-requested();
+    callback shared-folder-selected(int);
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            Rectangle {
+                width: 210px;
+                background: Palette.alternate-background;
+
+                VerticalLayout {
+                    // Keeps the fixed rows from limiting the window height.
+                    alignment: start;
+                    padding-top: 12px;
+                    spacing: 2px;
+
+                    NavItem { text: "General"; selected: root.category == 0; clicked => { root.category-selected(0); } }
+                    NavItem { text: "System"; selected: root.category == 1; clicked => { root.category-selected(1); } }
+                    NavItem { text: "Display"; selected: root.category == 2; clicked => { root.category-selected(2); } }
+                    NavItem { text: "Storage"; selected: root.category == 3; clicked => { root.category-selected(3); } }
+                    NavItem { text: "Audio"; selected: root.category == 4; clicked => { root.category-selected(4); } }
+                    NavItem { text: "Network"; selected: root.category == 5; clicked => { root.category-selected(5); } }
+                    NavItem { text: "USB"; selected: root.category == 6; clicked => { root.category-selected(6); } }
+                    NavItem { text: "Advanced"; selected: root.category == 7; clicked => { root.category-selected(7); } }
+                    NavItem { text: "Shared Folders"; selected: root.category == 10; clicked => { root.category-selected(10); } }
+                    NavItem { text: "Review"; selected: root.category == 8; clicked => { root.category-selected(8); } }
+                    NavItem { text: "Automation"; selected: root.category == 9; clicked => { root.category-selected(9); } }
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                background: Palette.border;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    SectionTitle {
+                        text: root.vm-name == "" ? "Settings" : "Settings for " + root.vm-name;
+                        font-size: 18px;
+                    }
+
+                    MutedText {
+                        text: root.offline-message;
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        min-height: 280px;
+
+                        VerticalLayout {
+                            spacing: 12px;
+                            padding-right: 8px;
+                            alignment: start;
+
+                            if root.category == 0: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Name"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.name;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                                Text { text: "Description"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.description;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.category == 1: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Processors"; color: Palette.foreground; }
+                                SpinBox {
+                                    minimum: 1;
+                                    maximum: 64;
+                                    value <=> root.vcpus;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                                Text { text: "Sockets / cores / threads"; color: Palette.foreground; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    SpinBox { minimum: 1; maximum: 16; value <=> root.sockets; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
+                                    SpinBox { minimum: 1; maximum: 64; value <=> root.cores; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
+                                    SpinBox { minimum: 1; maximum: 8; value <=> root.threads; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
+                                }
+                                CheckBox {
+                                    text: "Host CPU passthrough";
+                                    checked <=> root.host-passthrough;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                Text { text: "CPU model"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["host-passthrough", "host-model", "qemu64", "kvm64", "max"];
+                                    current-index <=> root.cpu-model-index;
+                                    enabled: root.editable && !root.busy && !root.host-passthrough;
+                                    selected => { root.draft-changed(); }
+                                }
+                                Text { text: "CPU pinning (vcpu:cpuset, e.g. 0:0-1,1:2)"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.cpu-pinning;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                                Text { text: "NUMA cells (id:cpus:memoryMiB; ...)"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.numa-config;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                                Text { text: "Memory (MiB)"; color: Palette.foreground; }
+                                SpinBox {
+                                    minimum: 256;
+                                    maximum: 1048576;
+                                    value <=> root.memory-mib;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                                CheckBox {
+                                    text: "Memory ballooning";
+                                    checked <=> root.ballooning;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                Text { text: "Current memory (MiB)"; color: Palette.foreground; }
+                                SpinBox {
+                                    minimum: 256;
+                                    maximum: 1048576;
+                                    value <=> root.current-memory-mib;
+                                    enabled: root.editable && !root.busy && root.ballooning;
+                                    edited => { root.draft-changed(); }
+                                }
+                                Text { text: "Chipset"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["Q35", "i440FX"];
+                                    current-index <=> root.chipset-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                CheckBox {
+                                    text: "virtio-scsi controller";
+                                    checked <=> root.scsi-controller;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                CheckBox {
+                                    text: "SATA controller";
+                                    checked <=> root.sata-controller;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                Text { text: "Firmware"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["BIOS", "UEFI", "UEFI with Secure Boot"];
+                                    current-index <=> root.firmware-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                MutedText { text: root.firmware-status; }
+                                Text { text: "Boot order"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["Disk", "Optical", "Network"];
+                                    current-index <=> root.boot1-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                ComboBox {
+                                    model: ["None", "Disk", "Optical", "Network"];
+                                    current-index <=> root.boot2-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                MutedText { text: root.hardware-notes; }
+                            }
+
+                            if root.category == 2: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Console channel"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["SPICE", "VNC", "None"];
+                                    current-index <=> root.display-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                Text { text: "Video adapter"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["virtio", "vga", "qxl", "vmvga"];
+                                    current-index <=> root.video-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.category == 3: VerticalLayout {
+                                spacing: 10px;
+                                MutedText { text: "Disk buses and ISO paths can be edited here. Create, attach, detach, resize, and delete volumes from the Storage view."; }
+                                for entry in root.disk-entries: DetailRow {
+                                    label: entry.label;
+                                    value: entry.value;
+                                }
+                                Text { text: "Primary disk bus"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["virtio", "sata", "scsi", "ide", "NVMe (virtual)"];
+                                    current-index <=> root.disk-bus-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                Text { text: "ISO path"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.iso-path;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.category == 4: VerticalLayout {
+                                spacing: 10px;
+                                CheckBox {
+                                    text: "Enable audio";
+                                    checked <=> root.audio-enabled;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                ComboBox {
+                                    model: ["spice", "none"];
+                                    current-index <=> root.audio-index;
+                                    enabled: root.editable && !root.busy && root.audio-enabled;
+                                    selected => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.category == 5: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Attachment"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["Isolated", "NAT", "Bridged", "Host-only"];
+                                    current-index <=> root.network-attachment-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                Text { text: "Model"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["virtio", "e1000", "rtl8139"];
+                                    current-index <=> root.network-model-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                Text { text: "Source"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.network-source;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                                Text { text: "MAC address"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.network-mac;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.category == 6: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "USB controller"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["None", "USB 2.0", "USB 3.0"];
+                                    current-index <=> root.usb-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                MutedText { text: "Host USB discovery does not change physical USB configuration. Devices already assigned to another virtual machine cannot be attached."; }
+                                SectionTitle { text: "Assigned devices"; }
+                                for entry[index] in root.assigned-usb-entries: Rectangle {
+                                    background: index == root.selected-assigned-usb ? Palette.alternate-background : transparent;
+                                    TouchArea { clicked => { root.usb-assigned-selected(index); } }
+                                    DetailRow { label: entry.label; value: entry.value; }
+                                }
+                                SectionTitle { text: "Available host devices"; }
+                                for entry[index] in root.host-usb-entries: Rectangle {
+                                    background: index == root.selected-host-usb ? Palette.alternate-background : transparent;
+                                    TouchArea { clicked => { root.usb-host-selected(index); } }
+                                    DetailRow { label: entry.label; value: entry.value; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Button {
+                                        text: "Refresh devices";
+                                        enabled: !root.busy;
+                                        clicked => { root.usb-refresh-requested(); }
+                                    }
+                                    Button {
+                                        text: "Attach selected";
+                                        enabled: root.editable && !root.busy;
+                                        clicked => { root.usb-attach-requested(); }
+                                    }
+                                    Button {
+                                        text: "Detach selected";
+                                        enabled: root.editable && !root.busy;
+                                        clicked => { root.usb-detach-requested(); }
+                                    }
+                                }
+                            }
+
+                            if root.category == 7: VerticalLayout {
+                                spacing: 10px;
+                                CheckBox {
+                                    text: "Virtual TPM 2.0";
+                                    checked <=> root.tpm-enabled;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                Text { text: "TPM model"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["tpm-crb", "tpm-tis"];
+                                    current-index <=> root.tpm-model-index;
+                                    enabled: root.editable && !root.busy && root.tpm-enabled;
+                                    selected => { root.draft-changed(); }
+                                }
+                                MutedText { text: root.tpm-status; }
+                                Text { text: "Clock"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["utc", "localtime", "timezone", "variable"];
+                                    current-index <=> root.clock-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                Text { text: "RTC / PIT timers"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["catchup", "delay", "merge", "discard"];
+                                    current-index <=> root.rtc-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                ComboBox {
+                                    model: ["catchup", "delay", "merge", "discard"];
+                                    current-index <=> root.pit-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                CheckBox {
+                                    text: "HPET timer";
+                                    checked <=> root.hpet-present;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                Text { text: "Pointing device"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["None", "USB tablet", "virtio tablet", "PS/2 mouse"];
+                                    current-index <=> root.pointing-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                Text { text: "Serial ports"; color: Palette.foreground; }
+                                SpinBox {
+                                    minimum: 0;
+                                    maximum: 4;
+                                    value <=> root.serial-ports;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                                Text { text: "Parallel ports"; color: Palette.foreground; }
+                                SpinBox {
+                                    minimum: 0;
+                                    maximum: 2;
+                                    value <=> root.parallel-ports;
+                                    enabled: root.editable && !root.busy;
+                                    edited => { root.draft-changed(); }
+                                }
+                                Text { text: "Watchdog"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["None", "i6300esb", "ib700", "itco"];
+                                    current-index <=> root.watchdog-index;
+                                    enabled: root.editable && !root.busy;
+                                    selected => { root.draft-changed(); }
+                                }
+                                ComboBox {
+                                    model: ["reset", "shutdown", "poweroff", "pause", "none"];
+                                    current-index <=> root.watchdog-action-index;
+                                    enabled: root.editable && !root.busy && root.watchdog-index != 0;
+                                    selected => { root.draft-changed(); }
+                                }
+                                CheckBox {
+                                    text: "virtio random number generator";
+                                    checked <=> root.rng-enabled;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                Text { text: "On power off"; color: Palette.foreground; }
+                                LineEdit { text <=> root.on-poweroff; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
+                                Text { text: "On reboot"; color: Palette.foreground; }
+                                LineEdit { text <=> root.on-reboot; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
+                                Text { text: "On crash"; color: Palette.foreground; }
+                                LineEdit { text <=> root.on-crash; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
+                            }
+
+                            if root.category == 9: VerticalLayout {
+                                spacing: 10px;
+                                MutedText { text: "Automation is optional and disabled until it is enabled in Preferences. Hooks must be absolute, executable, and not writable by group or others."; }
+                                CheckBox {
+                                    text: "Start this virtual machine automatically";
+                                    checked <=> root.autostart;
+                                    enabled: !root.busy;
+                                }
+                                CheckBox {
+                                    text: "Shut down this virtual machine when Veyron quits";
+                                    checked <=> root.autoshutdown;
+                                    enabled: !root.busy;
+                                }
+                                Text { text: "Startup order"; color: Palette.foreground; }
+                                SpinBox { value <=> root.start-order; minimum: 0; maximum: 1000; enabled: !root.busy; }
+                                Text { text: "Delay before start (seconds)"; color: Palette.foreground; }
+                                SpinBox { value <=> root.start-delay-secs; minimum: 0; maximum: 3600; enabled: !root.busy; }
+                                Text { text: "Startup hook"; color: Palette.foreground; }
+                                LineEdit { text <=> root.start-hook; enabled: !root.busy; }
+                                Text { text: "Shutdown hook"; color: Palette.foreground; }
+                                LineEdit { text <=> root.stop-hook; enabled: !root.busy; }
+                                if root.automation-status != "": MutedText { text: root.automation-status; }
+                                if root.automation-error != "": Text {
+                                    text: root.automation-error;
+                                    color: #da3633;
+                                    wrap: word-wrap;
+                                }
+                                Button {
+                                    text: "Save automation";
+                                    enabled: !root.busy;
+                                    clicked => { root.save-automation(); }
+                                }
+                            }
+
+                            if root.category == 8: VerticalLayout {
+                                spacing: 10px;
+                                MutedText { text: "Review the pending changes, then confirm before saving. Disk volumes, TPM state, and firmware variable files are not overwritten."; }
+                                for entry in root.review-entries: DetailRow {
+                                    label: entry.label;
+                                    value: entry.value;
+                                }
+                                CheckBox {
+                                    text: "I confirm these settings changes";
+                                    checked <=> root.confirmed;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                Panel {
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 4px;
+                                        SectionTitle { text: "Unsupported or preserved settings"; }
+                                        MutedText { text: "These values stay unchanged when settings are saved."; }
+                                        for entry in root.unsupported-entries: Text {
+                                            text: entry.label + ": " + entry.value;
+                                            color: Palette.foreground;
+                                            wrap: word-wrap;
+                                            font-size: 12px;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.category == 10: VerticalLayout {
+                                spacing: 10px;
+                                MutedText { text: "VirtIO-FS shares are added to the powered-off VM definition. The host needs virtiofsd, and the guest must mount each configured tag."; }
+                                for entry[index] in root.shared-folder-entries: Rectangle {
+                                    background: root.selected-shared-folder == index ? Palette.alternate-background : Palette.background;
+                                    border-width: 1px;
+                                    border-color: Palette.alternate-background;
+                                    border-radius: 4px;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        Text { text: entry.label; color: Palette.foreground; wrap: word-wrap; }
+                                        MutedText { text: entry.value; }
+                                    }
+                                    TouchArea { clicked => { root.shared-folder-selected(index); } }
+                                }
+                                LineEdit { placeholder-text: "Absolute host directory path"; text <=> root.shared-folder-host-path; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
+                                LineEdit { placeholder-text: "Guest mount tag"; text <=> root.shared-folder-mount-tag; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
+                                ComboBox { model: ["Read-only", "Read-write"]; current-index <=> root.shared-folder-access-index; enabled: root.editable && !root.busy; selected => { root.draft-changed(); } }
+                                ComboBox { model: ["VirtIO-FS"]; current-index: 0; enabled: false; }
+                                HorizontalLayout {
+                                    Button { text: "Add shared folder"; enabled: root.editable && !root.busy; clicked => { root.shared-folder-add-requested(); } }
+                                    Button { text: "Remove selected"; enabled: root.editable && !root.busy && root.selected-shared-folder >= 0; clicked => { root.shared-folder-remove-requested(); } }
+                                }
+                                CheckBox { text: "Enable QEMU guest agent channel"; checked <=> root.guest-agent-enabled; enabled: root.editable && !root.busy; toggled => { root.draft-changed(); } }
+                                CheckBox { text: "Enable SPICE agent channel"; checked <=> root.spice-agent-enabled; enabled: root.editable && !root.busy; toggled => { root.draft-changed(); } }
+                                CheckBox { text: "Enable SPICE clipboard sharing"; checked <=> root.guest-clipboard-enabled; enabled: root.editable && !root.busy; toggled => { root.draft-changed(); } }
+                            }
+
+                            if root.category != 8: MutedText {
+                                text: "Unsupported and preserved settings are listed on Review and stay unchanged.";
+                            }
+                        }
+                    }
+
+                    if root.error-text != "": Text {
+                        text: root.error-text;
+                        color: #da3633;
+                        wrap: word-wrap;
+                    }
+                    if root.status-text != "": MutedText { text: root.status-text; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "Close";
+                            clicked => { root.close-requested(); }
+                        }
+                        Button {
+                            text: "Review";
+                            enabled: !root.busy;
+                            clicked => { root.review-requested(); }
+                        }
+                        Button {
+                            text: "Save";
+                            enabled: root.editable && !root.busy;
+                            clicked => { root.save-requested(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

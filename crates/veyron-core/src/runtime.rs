@@ -1,0 +1,769 @@
+use crate::error::Result;
+use crate::gpu::GpuManager;
+use crate::integration::{DynamicGpuAvailability, DynamicGpuIntegration, GpuHandoffIntent};
+use crate::status::AppStatus;
+use crate::vm::config::VmConfig;
+use crate::vm::VmManager;
+
+/// Composition of Veyron's application ports.
+///
+/// The desktop crate constructs this with concrete adapters. Core never
+/// depends on Slint, libvirt, or DynamicGPU.
+pub struct AppRuntime {
+    vms: Box<dyn VmManager>,
+    gpus: Box<dyn GpuManager>,
+    dynamic_gpu: Box<dyn DynamicGpuIntegration>,
+}
+
+impl AppRuntime {
+    pub fn new(
+        vms: Box<dyn VmManager>,
+        gpus: Box<dyn GpuManager>,
+        dynamic_gpu: Box<dyn DynamicGpuIntegration>,
+    ) -> Self {
+        Self {
+            vms,
+            gpus,
+            dynamic_gpu,
+        }
+    }
+
+    pub fn status(&self) -> AppStatus {
+        AppStatus {
+            virtualization: self.vms.readiness(),
+            gpu: self.gpus.readiness(),
+            dynamic_gpu: self.dynamic_gpu.readiness(),
+        }
+    }
+
+    pub fn vm_manager(&self) -> &dyn VmManager {
+        self.vms.as_ref()
+    }
+
+    pub fn connect_hypervisor(&self, uri: &str) -> Result<()> {
+        self.vms.connect(uri)
+    }
+
+    pub fn disconnect_hypervisor(&self) {
+        self.vms.disconnect();
+    }
+
+    pub fn hypervisor_uri(&self) -> Option<String> {
+        self.vms.uri()
+    }
+
+    pub fn refresh_inventory(&self) -> Result<Vec<crate::vm::VmSummary>> {
+        self.vms.list_vms()
+    }
+
+    pub fn vm_details(&self, id: &crate::ids::VmId) -> Result<crate::vm::VmDetails> {
+        self.vms.get_details(id)
+    }
+
+    pub fn guest_information(
+        &self,
+        id: &crate::ids::VmId,
+    ) -> Result<crate::guest::GuestInformation> {
+        self.vms.guest_information(id)
+    }
+
+    pub fn start_vm(&self, id: &crate::ids::VmId) -> Result<()> {
+        let state = self.vms.power_state(id)?;
+        crate::vm::require_transition(state, crate::vm::LifecycleOp::Start)?;
+        self.ensure_start_is_safe(id)?;
+        self.vms.start_vm(id)
+    }
+
+    pub fn pause_vm(&self, id: &crate::ids::VmId) -> Result<()> {
+        let state = self.vms.power_state(id)?;
+        crate::vm::require_transition(state, crate::vm::LifecycleOp::Pause)?;
+        self.vms.pause_vm(id)
+    }
+
+    pub fn resume_vm(&self, id: &crate::ids::VmId) -> Result<()> {
+        let state = self.vms.power_state(id)?;
+        crate::vm::require_transition(state, crate::vm::LifecycleOp::Resume)?;
+        self.vms.resume_vm(id)
+    }
+
+    pub fn shutdown_vm(&self, id: &crate::ids::VmId) -> Result<()> {
+        let state = self.vms.power_state(id)?;
+        crate::vm::require_transition(state, crate::vm::LifecycleOp::Shutdown)?;
+        self.vms.shutdown_vm(id)
+    }
+
+    pub fn force_stop_vm(&self, id: &crate::ids::VmId, confirmed: bool) -> Result<()> {
+        crate::vm::require_force_stop_confirmation(confirmed)?;
+        let state = self.vms.power_state(id)?;
+        crate::vm::require_transition(state, crate::vm::LifecycleOp::ForceStop)?;
+        self.vms.force_stop_vm(id)
+    }
+
+    pub fn vm_removal_preview(&self, id: &crate::ids::VmId) -> Result<crate::vm::VmRemovalPreview> {
+        self.vms.vm_removal_preview(id)
+    }
+
+    pub fn discard_saved_state(&self, request: crate::vm::DiscardSavedStateRequest) -> Result<()> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::vm::require_saved_state(state)?;
+        self.vms.discard_saved_state(&request)
+    }
+
+    pub fn remove_vm(&self, request: crate::vm::RemoveVmRequest) -> Result<()> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::vm::removal::require_removable_state(state)?;
+        let preview = self.vms.vm_removal_preview(&request.vm_id)?;
+        for path in &request.delete_storage_paths {
+            let candidate = preview.storage.iter().find(|item| &item.path == path);
+            if !candidate.is_some_and(|item| item.deletable) {
+                return Err(crate::error::Error::InvalidConfig(format!(
+                    "storage path {path} is not verified as Veyron-owned and safe to delete"
+                )));
+            }
+        }
+        self.vms.undefine_vm(&request)
+    }
+
+    pub fn power_state(&self, id: &crate::ids::VmId) -> Result<crate::vm::VmPowerState> {
+        self.vms.power_state(id)
+    }
+
+    pub fn vm_settings(&self, id: &crate::ids::VmId) -> Result<crate::vm::VmSettings> {
+        self.vms.get_settings(id)
+    }
+
+    pub fn review_settings(
+        &self,
+        original: &crate::vm::VmSettings,
+        edited: &crate::vm::VmSettings,
+    ) -> Result<crate::vm::SettingsReview> {
+        edited.validate()?;
+        Ok(original.review_against(edited))
+    }
+
+    /// Save inactive domain settings after confirmation.
+    ///
+    /// Running guests are refused. Disk volumes are never created, overwritten,
+    /// or deleted by this path.
+    pub fn update_settings(&self, update: crate::vm::VmSettingsUpdate) -> Result<()> {
+        update.validate()?;
+        let state = self.vms.power_state(&update.edited.id)?;
+        crate::vm::VmSettings::require_offline(state)?;
+        crate::usb::require_offline_usb(state)?;
+        self.vms.update_settings(&update)
+    }
+
+    pub fn list_host_usb_devices(&self) -> Result<Vec<crate::usb::HostUsbDevice>> {
+        self.vms.list_host_usb_devices()
+    }
+
+    pub fn list_firmware_configs(&self) -> Result<Vec<crate::hardware::FirmwareConfig>> {
+        self.vms.list_firmware_configs()
+    }
+
+    pub fn host_hardware_capabilities(&self) -> Result<crate::hardware::HostHardwareCapabilities> {
+        self.vms.host_hardware_capabilities()
+    }
+
+    pub fn list_storage_pools(&self) -> Result<Vec<crate::storage::StoragePoolSummary>> {
+        self.vms.list_storage_pools()
+    }
+
+    pub fn list_storage_volumes(
+        &self,
+        pool: &str,
+    ) -> Result<Vec<crate::storage::StorageVolumeSummary>> {
+        self.vms.list_storage_volumes(pool)
+    }
+
+    pub fn list_host_nvme_namespaces(&self) -> Result<Vec<crate::storage::HostNvmeNamespace>> {
+        self.vms.list_host_nvme_namespaces()
+    }
+
+    pub fn vm_storage(&self, id: &crate::ids::VmId) -> Result<crate::storage::VmStorageInventory> {
+        self.vms.vm_storage(id)
+    }
+
+    pub fn create_volume(
+        &self,
+        request: crate::storage::CreateVolumeRequest,
+    ) -> Result<crate::storage::StorageVolumeSummary> {
+        request.validate()?;
+        self.vms.create_volume(&request)
+    }
+
+    pub fn resize_volume(
+        &self,
+        request: crate::storage::ResizeVolumeRequest,
+    ) -> Result<crate::storage::StorageVolumeSummary> {
+        request.validate_request()?;
+        self.vms.resize_volume(&request)
+    }
+
+    pub fn delete_volume(&self, request: crate::storage::DeleteVolumeRequest) -> Result<()> {
+        request.validate()?;
+        self.vms.delete_volume(&request)
+    }
+
+    pub fn attach_disk(
+        &self,
+        request: crate::storage::AttachDiskRequest,
+    ) -> Result<crate::storage::VmStorageInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::storage::require_offline_storage(state)?;
+        self.vms.attach_disk(&request)
+    }
+
+    pub fn detach_disk(
+        &self,
+        request: crate::storage::DetachDiskRequest,
+    ) -> Result<crate::storage::VmStorageInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::storage::require_offline_storage(state)?;
+        self.vms.detach_disk(&request)
+    }
+
+    pub fn add_cdrom(
+        &self,
+        request: crate::storage::AddCdromRequest,
+    ) -> Result<crate::storage::VmStorageInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::storage::require_offline_storage(state)?;
+        self.vms.add_cdrom(&request)
+    }
+
+    pub fn remove_cdrom(
+        &self,
+        request: crate::storage::RemoveCdromRequest,
+    ) -> Result<crate::storage::VmStorageInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::storage::require_offline_storage(state)?;
+        self.vms.remove_cdrom(&request)
+    }
+
+    pub fn attach_iso(
+        &self,
+        request: crate::storage::AttachIsoRequest,
+    ) -> Result<crate::storage::VmStorageInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::storage::require_offline_storage(state)?;
+        self.vms.attach_iso(&request)
+    }
+
+    pub fn detach_iso(
+        &self,
+        request: crate::storage::DetachIsoRequest,
+    ) -> Result<crate::storage::VmStorageInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::storage::require_offline_storage(state)?;
+        self.vms.detach_iso(&request)
+    }
+
+    pub fn list_networks(&self) -> Result<Vec<crate::network::VirtualNetworkSummary>> {
+        self.vms.list_networks()
+    }
+
+    pub fn get_network(&self, name: &str) -> Result<crate::network::VirtualNetworkSummary> {
+        self.vms.get_network(name)
+    }
+
+    pub fn list_host_bridges(&self) -> Result<Vec<crate::network::HostBridge>> {
+        self.vms.list_host_bridges()
+    }
+
+    pub fn create_network(
+        &self,
+        request: crate::network::CreateNetworkRequest,
+    ) -> Result<crate::network::VirtualNetworkSummary> {
+        request.validate()?;
+        self.vms.create_network(&request)
+    }
+
+    pub fn update_network(
+        &self,
+        request: crate::network::UpdateNetworkRequest,
+    ) -> Result<crate::network::VirtualNetworkSummary> {
+        request.validate()?;
+        self.vms.update_network(&request)
+    }
+
+    pub fn start_network(
+        &self,
+        request: crate::network::StartNetworkRequest,
+    ) -> Result<crate::network::VirtualNetworkSummary> {
+        request.validate()?;
+        self.vms.start_network(&request)
+    }
+
+    pub fn stop_network(
+        &self,
+        request: crate::network::StopNetworkRequest,
+    ) -> Result<crate::network::VirtualNetworkSummary> {
+        request.validate()?;
+        self.vms.stop_network(&request)
+    }
+
+    pub fn delete_network(&self, request: crate::network::DeleteNetworkRequest) -> Result<()> {
+        request.validate()?;
+        self.vms.delete_network(&request)
+    }
+
+    pub fn vm_nics(&self, id: &crate::ids::VmId) -> Result<crate::network::VmNicInventory> {
+        self.vms.vm_nics(id)
+    }
+
+    pub fn attach_nic(
+        &self,
+        request: crate::network::AttachNicRequest,
+    ) -> Result<crate::network::VmNicInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        if request.live {
+            crate::network::require_running_nic_attach(state)?;
+        } else {
+            crate::network::require_offline_nics(state)?;
+        }
+        self.vms.attach_nic(&request)
+    }
+
+    pub fn detach_nic(
+        &self,
+        request: crate::network::DetachNicRequest,
+    ) -> Result<crate::network::VmNicInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::network::require_offline_nics(state)?;
+        self.vms.detach_nic(&request)
+    }
+
+    pub fn update_nic(
+        &self,
+        request: crate::network::UpdateNicRequest,
+    ) -> Result<crate::network::VmNicInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::network::require_offline_nics(state)?;
+        self.vms.update_nic(&request)
+    }
+
+    pub fn review_nic_changes(
+        &self,
+        original: &[crate::network::VmNicInfo],
+        edited: &[crate::network::VmNicInfo],
+    ) -> Result<crate::network::NicChangeReview> {
+        crate::network::review_nic_changes(original, edited)
+    }
+
+    pub fn apply_nic_changes(
+        &self,
+        request: crate::network::ApplyNicChangesRequest,
+    ) -> Result<crate::network::VmNicInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::network::require_offline_nics(state)?;
+        self.vms.apply_nic_changes(&request)
+    }
+
+    pub fn list_snapshots(
+        &self,
+        id: &crate::ids::VmId,
+    ) -> Result<crate::snapshot::SnapshotInventory> {
+        self.vms.list_snapshots(id)
+    }
+
+    pub fn create_snapshot(
+        &self,
+        request: crate::snapshot::CreateSnapshotRequest,
+    ) -> Result<crate::snapshot::SnapshotInventory> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.vm_id)?;
+        crate::snapshot::require_snapshotable_state(state)?;
+        self.vms.create_snapshot(&request)
+    }
+
+    pub fn restore_snapshot(
+        &self,
+        request: crate::snapshot::RestoreSnapshotRequest,
+    ) -> Result<crate::snapshot::SnapshotInventory> {
+        request.validate()?;
+        self.vms.restore_snapshot(&request)
+    }
+
+    pub fn rename_snapshot(
+        &self,
+        request: crate::snapshot::RenameSnapshotRequest,
+    ) -> Result<crate::snapshot::SnapshotInventory> {
+        request.validate()?;
+        self.vms.rename_snapshot(&request)
+    }
+
+    pub fn delete_snapshot(
+        &self,
+        request: crate::snapshot::DeleteSnapshotRequest,
+    ) -> Result<crate::snapshot::SnapshotInventory> {
+        request.validate()?;
+        self.vms.delete_snapshot(&request)
+    }
+
+    pub fn clone_vm(
+        &self,
+        request: crate::clone::CloneVmRequest,
+    ) -> Result<crate::clone::CloneVmOutcome> {
+        self.clone_vm_with_control(request, &crate::clone::NoopCloneControl)
+    }
+
+    pub fn clone_vm_with_control(
+        &self,
+        request: crate::clone::CloneVmRequest,
+        control: &dyn crate::clone::CloneControl,
+    ) -> Result<crate::clone::CloneVmOutcome> {
+        request.validate()?;
+        let state = self.vms.power_state(&request.source_id)?;
+        crate::clone::require_cloneable_state(state)?;
+        if control.cancelled() {
+            return Err(crate::error::Error::Interrupted(
+                "clone was cancelled before any disks were copied".into(),
+            ));
+        }
+        self.vms.clone_vm(&request, control)
+    }
+
+    /// Discover the graphical console for a running or paused virtual machine.
+    ///
+    /// This does not launch a viewer and does not change the VM definition.
+    pub fn console_endpoint(&self, id: &crate::ids::VmId) -> Result<crate::vm::ConsoleEndpoint> {
+        let state = self.vms.power_state(id)?;
+        crate::vm::ConsoleEndpoint::require_suitable_state(state)?;
+        self.vms.console_endpoint(id)
+    }
+
+    fn ensure_start_is_safe(&self, id: &crate::ids::VmId) -> Result<()> {
+        let config = self.vms.get_config(id)?;
+        if config.gpu.requires_dynamicgpu() {
+            self.ensure_dynamic_gpu_if_needed(&config)?;
+        }
+        if config.gpu.uses_host_pci_devices() || !config.host_pci_devices.is_empty() {
+            return Err(crate::error::Error::InvalidConfig(
+                "starting this virtual machine requires host GPU or PCI assignment, which is reserved for a later phase".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate, allocate storage, and define a new inactive virtual machine.
+    ///
+    /// DynamicGPU is not contacted during creation. Dynamic handoff is stored
+    /// on the VM and enforced later, when start is implemented.
+    pub fn create_vm(
+        &self,
+        mut request: crate::vm::VmCreateRequest,
+    ) -> Result<crate::vm::VmCreateOutcome> {
+        if request.config.id.as_str().is_empty() || request.config.id.as_str() == "pending" {
+            request.config.id = crate::vm::fresh_vm_id();
+        }
+        request.config.host_pci_devices = request.config.gpu.host_devices.clone();
+        request.validate()?;
+        self.vms.create_vm(&request)
+    }
+
+    pub fn inspect_import(
+        &self,
+        request: crate::portability::ImportInspectRequest,
+    ) -> Result<crate::portability::ImportReview> {
+        request.validate()?;
+        self.vms.inspect_import(&request)
+    }
+
+    /// Copy disks if requested and define an imported VM after confirmation.
+    ///
+    /// Source files are never modified. Failed imports clean up only resources
+    /// created by the failed operation.
+    pub fn import_vm(
+        &self,
+        request: crate::portability::ImportRequest,
+        control: &dyn crate::portability::OperationControl,
+    ) -> Result<crate::portability::ImportOutcome> {
+        request.validate()?;
+        self.vms.import_vm(&request, control)
+    }
+
+    /// Export a VM definition or a portable package without modifying the source.
+    pub fn export_vm(
+        &self,
+        request: crate::portability::ExportRequest,
+        control: &dyn crate::portability::OperationControl,
+    ) -> Result<crate::portability::ExportOutcome> {
+        request.validate()?;
+        if matches!(request.kind, crate::portability::ExportKind::Complete) {
+            let state = self.vms.power_state(&request.vm_id)?;
+            if !matches!(state, crate::vm::VmPowerState::ShutOff) {
+                return Err(crate::error::Error::InvalidState(
+                    "complete exports require a powered-off virtual machine so disk contents stay consistent".into(),
+                ));
+            }
+        }
+        self.vms.export_vm(&request, control)
+    }
+
+    pub fn read_domain_xml(&self, id: &crate::ids::VmId) -> Result<String> {
+        self.vms.read_domain_xml(id)
+    }
+
+    pub fn storage_pool_path(&self, pool: &str) -> Result<String> {
+        self.vms.storage_pool_path(pool)
+    }
+
+    pub fn list_templates(&self) -> Result<Vec<crate::template::VmTemplate>> {
+        crate::template::list_templates()
+    }
+
+    pub fn load_template(&self, id: &str) -> Result<crate::template::VmTemplate> {
+        crate::template::load_template(id)
+    }
+
+    pub fn save_template(&self, template: &crate::template::VmTemplate) -> Result<()> {
+        crate::template::save_template(template)
+    }
+
+    pub fn delete_template(&self, request: crate::template::DeleteTemplateRequest) -> Result<()> {
+        crate::template::delete_template(&request)
+    }
+
+    pub fn save_template_from_vm(
+        &self,
+        id: &crate::ids::VmId,
+        name: &str,
+        workload: &str,
+    ) -> Result<crate::template::VmTemplate> {
+        let settings = self.vms.get_settings(id)?;
+        let config = self.vms.get_config(id)?;
+        let mut template = crate::template::template_from_settings(&settings, name, workload)?;
+        template.os_type = config.os_type;
+        template.gpu_mode = match config.gpu.role {
+            crate::gpu::device::GpuRole::PermanentPassthrough => "permanent-passthrough".into(),
+            crate::gpu::device::GpuRole::DynamicHandoff => "dynamic-handoff".into(),
+            crate::gpu::device::GpuRole::Emulated => "emulated".into(),
+        };
+        template.gpu_devices = config
+            .gpu
+            .host_devices
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        crate::template::save_template(&template)?;
+        Ok(template)
+    }
+
+    pub fn create_vm_from_template(
+        &self,
+        template_id: &str,
+        name: &str,
+        confirmed: bool,
+    ) -> Result<crate::vm::VmCreateOutcome> {
+        let template = crate::template::load_template(template_id)?;
+        let mut request = template.create_request(name)?;
+        request.confirmed = confirmed;
+        self.create_vm(request)
+    }
+
+    pub fn load_automation(&self) -> Result<crate::automation::AutomationStore> {
+        crate::automation::load_automation()
+    }
+
+    pub fn save_automation(&self, store: &crate::automation::AutomationStore) -> Result<()> {
+        crate::automation::save_automation(store)
+    }
+
+    pub fn save_vm_automation(&self, entry: crate::automation::VmAutomation) -> Result<()> {
+        let mut store = crate::automation::load_automation()?;
+        crate::automation::upsert_vm_automation(&mut store, entry)?;
+        crate::automation::save_automation(&store)
+    }
+
+    /// Start selected VMs in order when automation is enabled.
+    pub fn run_startup_automation(&self) -> Result<Vec<crate::automation::AutomationEvent>> {
+        let mut store = crate::automation::load_automation()?;
+        let uri = self
+            .hypervisor_uri()
+            .unwrap_or_else(|| "qemu:///session".into());
+        let plan = crate::automation::startup_plan(&store, &uri);
+        if plan.is_empty() {
+            store.last_status = if store.enabled {
+                "No virtual machines are configured for automatic startup.".into()
+            } else {
+                "Automation is disabled.".into()
+            };
+            store.last_error.clear();
+            crate::automation::save_automation(&store)?;
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        for item in plan {
+            if item.start_delay_secs > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(u64::from(
+                    item.start_delay_secs,
+                )));
+            }
+            if let Err(error) = crate::automation::run_hook(
+                &item.start_hook,
+                &uri,
+                &item.vm_id,
+                &item.vm_name,
+                "start",
+            ) {
+                let event = crate::automation::AutomationEvent {
+                    vm_name: item.vm_name.clone(),
+                    action: "start-hook".into(),
+                    ok: false,
+                    message: error.to_string(),
+                };
+                store.last_status = format!("Automatic startup failed for {}.", item.vm_name);
+                store.last_error = event.message.clone();
+                crate::automation::save_automation(&store)?;
+                events.push(event);
+                return Ok(events);
+            }
+            match self.start_vm(&crate::ids::VmId::new(item.vm_id.clone())) {
+                Ok(()) => events.push(crate::automation::AutomationEvent {
+                    vm_name: item.vm_name.clone(),
+                    action: "start".into(),
+                    ok: true,
+                    message: format!("Started {}.", item.vm_name),
+                }),
+                Err(error) => {
+                    let event = crate::automation::AutomationEvent {
+                        vm_name: item.vm_name.clone(),
+                        action: "start".into(),
+                        ok: false,
+                        message: error.to_string(),
+                    };
+                    store.last_status = format!("Automatic startup failed for {}.", item.vm_name);
+                    store.last_error = event.message.clone();
+                    crate::automation::save_automation(&store)?;
+                    events.push(event);
+                    return Ok(events);
+                }
+            }
+        }
+        store.last_status = format!("Started {} virtual machine(s) automatically.", events.len());
+        store.last_error.clear();
+        crate::automation::save_automation(&store)?;
+        Ok(events)
+    }
+
+    /// Shut down selected VMs when automation is enabled.
+    pub fn run_shutdown_automation(&self) -> Result<Vec<crate::automation::AutomationEvent>> {
+        let mut store = crate::automation::load_automation()?;
+        let uri = self
+            .hypervisor_uri()
+            .unwrap_or_else(|| "qemu:///session".into());
+        let plan = crate::automation::shutdown_plan(&store, &uri);
+        let mut events = Vec::new();
+        if plan.is_empty() {
+            return Ok(events);
+        }
+        for item in plan {
+            if let Err(error) = crate::automation::run_hook(
+                &item.stop_hook,
+                &uri,
+                &item.vm_id,
+                &item.vm_name,
+                "stop",
+            ) {
+                events.push(crate::automation::AutomationEvent {
+                    vm_name: item.vm_name.clone(),
+                    action: "stop-hook".into(),
+                    ok: false,
+                    message: error.to_string(),
+                });
+                continue;
+            }
+            let id = crate::ids::VmId::new(item.vm_id.clone());
+            match self.power_state(&id) {
+                Ok(crate::vm::VmPowerState::Running) | Ok(crate::vm::VmPowerState::Paused) => {
+                    match self.shutdown_vm(&id) {
+                        Ok(()) => events.push(crate::automation::AutomationEvent {
+                            vm_name: item.vm_name.clone(),
+                            action: "shutdown".into(),
+                            ok: true,
+                            message: format!("Requested shutdown for {}.", item.vm_name),
+                        }),
+                        Err(error) => events.push(crate::automation::AutomationEvent {
+                            vm_name: item.vm_name.clone(),
+                            action: "shutdown".into(),
+                            ok: false,
+                            message: error.to_string(),
+                        }),
+                    }
+                }
+                Ok(_) => events.push(crate::automation::AutomationEvent {
+                    vm_name: item.vm_name.clone(),
+                    action: "shutdown".into(),
+                    ok: true,
+                    message: format!("{} was already powered off.", item.vm_name),
+                }),
+                Err(error) => events.push(crate::automation::AutomationEvent {
+                    vm_name: item.vm_name.clone(),
+                    action: "shutdown".into(),
+                    ok: false,
+                    message: error.to_string(),
+                }),
+            }
+        }
+        let failed = events.iter().any(|event| !event.ok);
+        store.last_status = if failed {
+            "Automatic shutdown finished with errors.".into()
+        } else {
+            "Automatic shutdown completed.".into()
+        };
+        store.last_error = events
+            .iter()
+            .filter(|event| !event.ok)
+            .map(|event| event.message.clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        crate::automation::save_automation(&store)?;
+        Ok(events)
+    }
+
+    pub fn gpu_manager(&self) -> &dyn GpuManager {
+        self.gpus.as_ref()
+    }
+
+    pub fn dynamic_gpu(&self) -> &dyn DynamicGpuIntegration {
+        self.dynamic_gpu.as_ref()
+    }
+
+    /// Dynamic GPU handoff is optional. Ordinary VM configuration does not
+    /// consult this path.
+    pub fn dynamic_gpu_required_for(&self, config: &VmConfig) -> bool {
+        config.gpu.requires_dynamicgpu()
+    }
+
+    pub fn ensure_dynamic_gpu_if_needed(&self, config: &VmConfig) -> Result<()> {
+        if !self.dynamic_gpu_required_for(config) {
+            return Ok(());
+        }
+
+        match self.dynamic_gpu.availability() {
+            DynamicGpuAvailability::Connected => Ok(()),
+            DynamicGpuAvailability::Absent { reason }
+            | DynamicGpuAvailability::PresentUnconnected { reason } => {
+                Err(crate::error::Error::DynamicGpuUnavailable(reason))
+            }
+        }
+    }
+
+    /// Reserved for later phases. Phase 1 refuses to contact DynamicGPU.
+    pub fn request_dynamic_handoff(&self, intent: &GpuHandoffIntent) -> Result<()> {
+        self.dynamic_gpu.submit(intent).map(|_| ())
+    }
+}

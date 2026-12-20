@@ -1,0 +1,82 @@
+import { Button, Palette, ScrollView } from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { EmptyState, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+export component OperationsWindow inherits Window {
+    title: "Recent Operations";
+    preferred-width: 720px;
+    preferred-height: 520px;
+    min-width: 560px;
+    min-height: 400px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <[DetailEntry]> entries: [];
+    in property <string> current-status: "";
+    callback close-requested();
+    callback clear-requested();
+
+    changed theme-index => { root.apply-theme(); }
+    init => { root.apply-theme(); }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        SectionTitle {
+            text: "Recent operations";
+            font-size: 20px;
+        }
+        MutedText {
+            text: "Operations stay in memory for this session. Secrets are redacted from stored messages.";
+        }
+        if root.current-status != "": MutedText {
+            text: root.current-status;
+        }
+
+        if root.entries.length == 0: EmptyState {
+            title: "No operations yet";
+            body: "Start, refresh, or configuration actions will appear here with success, warning, or failure details.";
+        }
+
+        if root.entries.length > 0: Panel {
+            vertical-stretch: 1;
+            ScrollView {
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    for entry in root.entries: VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: entry.label;
+                            color: Palette.foreground;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        MutedText { text: entry.value; }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Clear history";
+                enabled: root.entries.length > 0;
+                clicked => { root.clear-requested(); }
+            }
+            Button {
+                text: "Close";
+                clicked => { root.close-requested(); }
+            }
+        }
+    }
+}

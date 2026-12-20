@@ -1,0 +1,44 @@
+# Build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Virtual machine disks, firmware state, and media
+*.qcow2
+*.qcow
+*.raw
+*.img
+*.vmdk
+*.vdi
+*.vhd
+*.vhdx
+*.iso
+*.overlay
+*.fd
+*.save
+
+# Secrets and local configuration
+.env
+.env.*
+*.pem
+*.key
+*.p12
+credentials*
+secrets*
+*.local
+*.local.*
+/.cargo/
+
+# Logs, dumps, and editor files
+*.log
+/core
+/core.*
+perf.data*
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Claude Code local state
+/.claude/

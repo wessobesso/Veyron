@@ -1,0 +1,55 @@
+import { Button, Palette, ScrollView } from "std-widgets.slint";
+import { MutedText, SectionTitle } from "widgets.slint";
+
+export component HelpWindow inherits Window {
+    title: "Veyron Help";
+    preferred-width: 640px;
+    preferred-height: 560px;
+    min-width: 520px;
+    min-height: 420px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    callback close-requested();
+
+    changed theme-index => { root.apply-theme(); }
+    init => { root.apply-theme(); }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+
+        SectionTitle {
+            text: "Using Veyron";
+            font-size: 22px;
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 10px;
+                MutedText { text: "Ctrl+N creates a virtual machine. Ctrl+R refreshes inventory. Ctrl+F focuses search. Ctrl+, opens Preferences. F1 opens this help."; }
+                MutedText { text: "The inventory can be searched by name or identifier and filtered by power state. Sort by name or state from the sidebar controls."; }
+                MutedText { text: "qemu:///session is unprivileged and limited. qemu:///system usually needs libvirt group membership or an administrator-approved permission. Veyron never elevates privileges on its own."; }
+                MutedText { text: "Start, pause, shut down, console, clone, and snapshot actions apply to the selected machine. Force stop, snapshot restore, and snapshot delete always ask for confirmation."; }
+                MutedText { text: "Storage, network, and clone changes apply only to powered-off guests. Running machines keep their disk and interface configuration."; }
+                MutedText { text: "If a libvirt connection drops, use Reconnect. Interrupted operations are marked as warnings so the UI does not keep showing a stale running state."; }
+                MutedText { text: "System compatibility reports detect missing QEMU, KVM, OVMF, and viewers. Export excludes passwords, domain XML, and disk contents."; }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            Button {
+                text: "Close";
+                clicked => { root.close-requested(); }
+            }
+        }
+    }
+}

@@ -1,0 +1,381 @@
+# Veyron architecture
+
+Veyron is an open-source Linux desktop virtualization manager using QEMU/KVM through libvirt. Phases 1–13 implement the application architecture, VM lifecycle and configuration, storage and networking, hardware settings, safe removal, and virtual NVMe storage. Phase 14 supports limited, verified live VirtIO disk and network interface attachment; Phase 15 adds offline VirtIO-FS shared-folder settings and guest agent reporting. GPU ownership changes and DynamicGPU integration remain deferred.
+
+Related documents:
+
+- [PRODUCT_DESIGN.md](PRODUCT_DESIGN.md) — desktop layout and workflows
+- [LICENSING.md](LICENSING.md) — GPL and Slint arrangement
+
+## Product and technical direction
+
+- Veyron owns VM creation, configuration, lifecycle, storage, and virtual network management.
+- The hypervisor path is QEMU/KVM through libvirt.
+- Both `qemu:///session` and `qemu:///system` are supported.
+- GPU assignment metadata can be preserved in VM definitions, but host GPU isolation/binding is not managed here and Veyron refuses to start guests that require unavailable host-device assignment.
+- DynamicGPU handoff is not implemented; it remains a final major phase after general VM management and a published interface.
+- New VMs default to Q35 and UEFI, with advanced configuration available.
+- Console support includes SPICE and VNC. Looking Glass remains a separate future feature for guests that have independently configured passthrough and shared memory.
+- The UI follows familiar VirtualBox desktop patterns and is implemented independently.
+
+## Goals
+
+- Manage virtual machines without DynamicGPU installed or running.
+- Keep VM management, GPU management, UI, and service communication separate.
+- Remain lightweight: a desktop process, modest dependencies, minimal idle work.
+- Grow to VirtualBox-comparable configuration depth without collapsing crate boundaries.
+
+## Non-goals for the current codebase
+
+- Live reconfiguration beyond the explicitly supported disk and NIC attach cases
+- Overwriting existing disk volumes
+- Deleting a volume without explicit confirmation
+- Changing storage configuration on a running virtual machine
+- Removing or editing VM network interfaces on a running virtual machine
+- Modifying host bridges, interfaces, routes, or firewall rules
+- Overwriting existing virtual network definitions
+- Deleting a virtual network that still has connected guests
+- Reading live GPU/PCI state or binding drivers
+- Implementing a DynamicGPU protocol, CLI wrapper, or copied DynamicGPU code
+- Running a privileged helper or resident service
+
+## System context
+
+```text
+                 ┌─────────────────────────────────────┐
+                 │              Veyron                 │
+                 │  Slint UI  →  application runtime   │
+                 └───────┬─────────────┬──────────┬────┘
+                         │             │          │
+                         ▼             ▼          ▼
+                   veyron-virt    veyron-gpu   veyron-ipc
+                         │             │          │
+                         ▼             ▼          ▼
+                  QEMU/KVM +      host GPU     optional
+                    libvirt      inventory    DynamicGPU
+                   session or                 (external,
+                    system                    proprietary)
+```
+
+DynamicGPU remains a separate repository and licensing domain. Veyron talks to it only through the `DynamicGpuIntegration` port. The current adapter is `AbsentDynamicGpu`.
+
+## Crate boundaries
+
+The Phase 1 crate split stays in place.
+
+### `veyron-core`
+
+Owns the domain model, ports, and orchestration:
+
+- `VmManager`
+- `GpuManager`
+- `DynamicGpuIntegration`
+- `AppRuntime`
+
+It does not own Slint, libvirt calls, GPU binding, or DynamicGPU protocol details.
+
+### `veyron-virt`
+
+Virtualization adapters. `LibvirtHypervisor` implements `VmManager` with a libvirt connection. `DisconnectedHypervisor` remains the fallback when libvirt is unused or unavailable.
+
+It supports both libvirt URIs. Creation allocates new storage volumes, generates domain XML, and defines inactive guests. GPU assignment is stored in domain metadata. This crate does not bind GPUs or call DynamicGPU.
+
+### `veyron-gpu`
+
+Host GPU inventory and assignment planning. Permanent passthrough eligibility belongs here: IOMMU grouping, current driver, and whether a device is already isolated for VFIO.
+
+Runtime unbind/rebind of a GPU that the host is using belongs to DynamicGPU when a VM is explicitly configured for dynamic handoff.
+
+Phase 2 still ships `DisconnectedGpuManager`.
+
+### `veyron-ipc`
+
+Service communication. Today that is the optional DynamicGPU client side.
+
+Veyron-level intents already exist:
+
+- query GPU ownership status
+- prepare a GPU for a guest
+- restore a GPU to the host
+
+These intents describe Veyron’s needs. They are not a DynamicGPU API. Transport, command names, authentication, and message formats will be taken from DynamicGPU’s published interface when it exists.
+
+### `veyron`
+
+Desktop composition root. The UI never calls libvirt or DynamicGPU directly.
+
+## libvirt connections
+
+Veyron supports:
+
+| URI | Role |
+|---|---|
+| `qemu:///session` | Unprivileged per-user VMs |
+| `qemu:///system` | System libvirt, typical requirement for PCI/GPU passthrough |
+
+The active connection is an application preference. VM lists apply to the selected URI. The manager reconnects when the preference changes and can refresh inventory on demand.
+
+A VM that uses host PCI devices or GPU passthrough is expected to live on a connection that can attach those devices, usually `qemu:///system`. Veyron reports a clear configuration error if the selected connection cannot satisfy the VM’s device assignment.
+
+## VM lifecycle
+
+Veyron owns the lifecycle. libvirt is the execution backend. DynamicGPU never starts or stops a VM.
+
+```text
+                 define / register
+   [no VM] ─────────────────────────► Shut off
+                                         │
+                          start          │
+                    ┌────────────────────┤
+                    ▼                    │
+                 Running ◄── resume ── Paused
+                    │                    ▲
+                    │ pause              │
+                    ├────────────────────┘
+                    │
+                    │ ACPI shutdown / power off
+                    ▼
+                 Shut off
+                    │
+                    │ save state
+                    ▼
+                  Saved ── start/restore ──► Running
+
+   Any active state ── unexpected failure ──► Crashed / shut off
+   Shut off or saved ── remove ──► [no VM]
+```
+
+### States
+
+| State | Meaning |
+|---|---|
+| Shut off | Defined, not running, no saved runtime |
+| Running | Domain is active |
+| Paused | Domain is active and frozen |
+| Saved | Runtime saved to disk; next start restores |
+| Crashed | Last run ended abnormally |
+
+### Operations
+
+| Operation | Owner | Notes |
+|---|---|---|
+| Create / define | Veyron + `veyron-virt` | Wizard or expert settings produce a `VmConfig` |
+| Reconfigure | Veyron | Offline changes always allowed; live changes only where libvirt and the guest support them |
+| Start | `veyron-virt` | For dynamic handoff VMs, GPU preparation happens first through `veyron-ipc` |
+| Pause / resume | `veyron-virt` | |
+| ACPI shutdown | `veyron-virt` | Preferred stop path |
+| Force off | `veyron-virt` | Confirmed fallback |
+| Save state | `veyron-virt` | Later milestone if needed after basic lifecycle |
+| Remove | Veyron | Unregister, with optional storage deletion |
+| Console attach | `veyron-virt` discovery + external viewer | After the VM is running or paused |
+
+Storage lifecycle is also Veyron’s:
+
+- create, attach, detach, and delete virtual disks
+- attach and eject installation media
+- keep disk files in a per-user or administrator-chosen machine folder
+
+Phase 6 starts, pauses, resumes, shuts down, and force-stops existing virtual machines. ACPI shutdown never falls through to force stop. Force stop requires explicit confirmation and uses libvirt domain destroy, not `virsh`. Start refuses guests whose definition or stored assignment requires host GPU or PCI devices, because Veyron does not bind GPUs or contact DynamicGPU.
+
+Phase 8 edits inactive domain definitions. Settings load from `VIR_DOMAIN_XML_INACTIVE`. Supported fields are applied surgically so unknown XML, metadata, PCI host devices, and existing disk volume paths stay intact. Saves require confirmation, refuse running guests, and use libvirt define with validation. Existing disk volumes are never created, overwritten, or deleted by the settings path.
+
+Phase 9 manages storage through `veyron-virt`. Pools and volumes are listed for both `qemu:///session` and `qemu:///system`. New volumes are qcow2 or raw and never overwrite an existing name or path. Disks can be attached or detached on powered-off guests. Detach leaves the volume in place. Resize refuses any size that does not grow virtual capacity. Delete requires confirmation, warns when the volume contains data, and refuses attached volumes. CD/DVD drives can be added or removed, and ISO images can be attached or ejected. PCI host devices, GPU metadata, and remaining disk identities stay intact.
+
+Phase 10 manages virtual networks through `veyron-virt`. Networks are listed for both libvirt URIs with name, UUID, state, mode, bridge, addressing, DHCP, DNS, and connected guests. New networks never overwrite an existing name. Bridged networks use only discovered host bridges. Inactive definitions can be edited. Start and stop operate on libvirt networks. Delete requires confirmation and refuses networks that still have connected guests. VM interfaces are attached, detached, and edited while the guest is powered off, after review; the one live exception is described under Phase 14. Host bridges, routes, and firewall rules stay unchanged. PCI host devices, GPU metadata, and disk identities stay intact.
+
+Phase 11 extends the VM Settings editor. Host USB devices are discovered without changing physical USB configuration. USB 2.0 and 3.0 controllers and host-device assignments can be edited on powered-off guests. Conflicting assignments are refused and devices are never detached from other guests or applications. Emulator-backed TPM 2.0 can be enabled with chipset and firmware validation. Existing TPM storage paths and UEFI NVRAM files are preserved and never recreated or overwritten. CPU topology and model, pinning, NUMA, ballooning, controllers, input, serial and parallel ports, watchdog, RNG, and clock timers are edited surgically. Unsupported hardware is listed on Review. Running guests keep hardware configurations unchanged.
+
+Phase 12 adds confirmed saved-state discard and VM unregister. Removal requires a powered-off VM, preserves storage by default, and only deletes explicitly selected storage after ownership/usage checks. Phase 13 adds virtual NVMe disks backed by regular virtual disk images; it does not provide physical NVMe passthrough. Phase 14 supports live attachment of an existing regular-file VirtIO disk only on tested running i440fx guests, updating and verifying both live and persistent XML. Live disk detach is refused because libvirt reported success without the running device actually disappearing in the tested environment. Live USB, CPU, and memory changes remain unavailable. Phase 15 exposes offline VirtIO-FS shared-folder mappings and SPICE guest-agent/clipboard channel configuration. Host paths are validated and included in settings review; the guest still needs the appropriate guest-side driver/service and mounting configuration.
+
+### Live network interface attachment
+
+The only supported live change is adding a VirtIO interface with QEMU user-mode networking to a running, persistent Q35 guest. No host bridge, interface, route, or firewall rule is involved. User-mode networking gives the guest outbound access through QEMU; it is not a network without connectivity.
+
+1. Refuse unless the guest is running, the request is confirmed, and live and saved interface lists already agree.
+2. Refuse when no PCIe root port is free. libvirt creates few spare ports, and shared folders and agent channels use them, so many guests need a power-off instead.
+3. Save the new definition, then hotplug the device.
+4. Check every interface in live XML, saved XML, and QEMU's own device list (`info network`). This uses libvirt's QEMU monitor call, which marks the running domain as tainted in the libvirt log.
+5. On any failure, restore the previous definition, request removal of the device, wait, and report what is actually present.
+
+Live removal stays disabled. libvirt accepts the request before the guest releases the device. A running Linux guest did release it in testing; a guest without an operating system never does.
+
+### Saved definitions and console passwords
+
+Definitions that will be saved again are read with `VIR_DOMAIN_XML_SECURE`. Without it libvirt omits SPICE and VNC passwords, and saving the result would remove them. That XML must not be logged or displayed. Clones keep the console password. Exports omit it.
+
+### Export and import
+
+A complete export needs a powered-off VM. Each disk is copied as a standalone image, so data from a backing file is included. Package disk paths are relative, and import resolves them against the package directory. A converted disk gets the matching driver type in the definition. ISO files stay where they are on import. A cancelled or failed copy removes the files it created and defines nothing.
+
+### Connection locking
+
+Changes to VMs, networks, and storage run one at a time. Reads use their own handle to the connection and do not wait for a change, so the interface stays responsive during a long disk copy.
+
+### Snapshots
+
+Internal snapshots cannot be renamed. libvirt would rename only its own record, while the qcow2 image keeps the original tag, which makes the snapshot impossible to restore. Deleting a snapshot with children deletes the leaves first, because libvirt rejects deleting a tree that contains external snapshots.
+
+### Guest integration
+
+Three states are reported separately: the channel is configured, the agent answers, and the data the agent returned. Veyron only reads from the QEMU guest agent. The agent does not report VirtIO-FS mounts, so a mount can be confirmed only inside the guest.
+
+| Function | Verified in an Alpine Linux guest |
+|---|---|
+| VirtIO-FS read-write and read-only mounts | Yes |
+| Guest agent OS, hostname, and addresses | Yes |
+| Live-attached interface with DHCP lease | Yes |
+| SPICE text clipboard, both directions | Yes, embedded client with `spice-vdagent` under X11 |
+| SPICE display resize | Yes; the guest receives the size as its preferred mode and its desktop must apply it |
+
+The embedded SPICE and VNC client is a `veyron-virt` library component. The desktop UI still opens the external viewer. Windows and Wayland guests were not tested.
+
+### Start sequence
+
+Emulated or permanent-passthrough VM:
+
+1. Validate `VmConfig`.
+2. Confirm the selected libvirt connection can satisfy the configuration.
+3. For permanent passthrough, confirm the GPU devices are already isolated for VFIO.
+4. Start the domain through libvirt.
+5. Open the configured console path if requested.
+
+Dynamic-handoff VM:
+
+1. Validate `VmConfig` and confirm the VM is explicitly set to dynamic handoff.
+2. Confirm DynamicGPU is available through `DynamicGpuIntegration`.
+3. Submit the Veyron prepare-for-guest intent.
+4. Start the domain only after handoff succeeds.
+5. On stop, ask DynamicGPU to restore the GPU to the host.
+
+If DynamicGPU is missing, step 2 fails and the VM does not start. Other VMs remain manageable.
+
+## GPU assignment modes
+
+| Mode | When it is used | Who isolates the GPU | Who attaches it to the VM | Requires DynamicGPU |
+|---|---|---|---|---|
+| Emulated display | Default | Not applicable | `veyron-virt` presents virtio/VGA/QXL/ramfb | No |
+| Permanent passthrough | Administrator or user assigns a host GPU that stays with VFIO/the VM | Host/boot or administrator configuration | `veyron-gpu` plans, `veyron-virt` attaches PCI devices | No |
+| Dynamic handoff | User explicitly enables it for that VM | DynamicGPU | `veyron-virt` attaches devices after handoff | Yes, for that VM only |
+
+### Emulated display
+
+The guest uses a virtual adapter. Console access is SPICE or VNC. This is the default for new VMs.
+
+### Permanent passthrough
+
+The GPU is dedicated to passthrough use. Veyron inventories the device, checks isolation, and adds the PCI functions to the domain. Veyron does not become a second runtime GPU-rebinding service.
+
+If the GPU is still bound to a host driver, start fails with a diagnostic. The user or an external administrator process must isolate the device. DynamicGPU is not required for this mode.
+
+### Dynamic handoff
+
+The GPU may belong to the host desktop while idle and to the guest while the VM runs. The user must explicitly select this mode. Veyron then:
+
+- treats DynamicGPU as the owner of the ownership transition
+- keeps VM start/stop ownership
+- restores host ownership after the guest stops, through the same integration port
+
+Dynamic handoff is never implied by permanent passthrough, and never enabled globally for every VM.
+
+## Veyron and DynamicGPU boundary
+
+| Concern | Veyron | DynamicGPU |
+|---|---|---|
+| VM create, configure, storage, start, stop | Owns | Out of scope for Veyron’s product |
+| Emulated graphics | Owns | No |
+| Permanent GPU passthrough | Owns | No |
+| Live host ↔ guest GPU ownership transfer | Requests, only for VMs configured for dynamic handoff | Owns, once an interface is published |
+| Desktop UI for VM management | Owns | Independent |
+| Licensing | GPL-3.0-or-later | Proprietary, separate project |
+| Source tree | This repository | Separate repository |
+
+Integration rules:
+
+- Veyron must function fully without DynamicGPU.
+- DynamicGPU is contacted only for VMs explicitly configured for dynamic handoff, plus optional availability display.
+- `veyron-ipc` is the only crate that may later speak DynamicGPU’s interface.
+- Until DynamicGPU publishes that interface, the adapter remains absent/unconnected.
+- Veyron does not guess CLI flags, sockets, D-Bus names, or message schemas.
+- DynamicGPU is not linked into the Veyron binary.
+
+Observed DynamicGPU state at the time of this design: independent workspace, CLI-oriented discovery and reset diagnostics, no published handoff API.
+
+## Guest display and console plan
+
+| Path | Use |
+|---|---|
+| SPICE | Default console for emulated guests |
+| VNC | Alternative console |
+| Looking Glass | Optional later console for passthrough guests |
+| Physical GPU output | Available when a passed-through GPU drives a monitor |
+| None | Headless or externally viewed guests |
+
+Console clients are launched from the manager. They are not required for VM lifecycle.
+
+## Configuration defaults
+
+New VMs default to:
+
+- chipset Q35
+- firmware UEFI
+- host CPU passthrough where appropriate
+- virtio storage and networking when the guest OS supports them
+- SPICE display
+- emulated GPU
+- NAT networking
+
+Advanced options remain available: i440fx, BIOS, Secure Boot, additional controllers, bridged/host-only/macvtap networking, USB, TPM, extra PCI devices, and the two GPU assignment modes.
+
+## Runtime model
+
+The manager is a desktop process. There is no Veyron daemon in the current plan. Privileged operations, if later required, will be isolated behind a small helper rather than running the GUI as root.
+
+Ports stay synchronous at the boundary. Blocking libvirt calls run on a worker thread, and results return to the Slint event loop so the window stays responsive.
+
+Idle behavior stays quiet: no continuous GPU polling, and no DynamicGPU traffic unless a dynamic-handoff VM needs it.
+
+## Dependency policy
+
+Current runtime dependencies:
+
+- `slint` / `slint-build` in the desktop crate
+- `thiserror` in core
+- `virt` 0.5.0 in `veyron-virt`, linking the system libvirt library
+
+No async runtime, HTTP stack, or database is required for the manager core.
+
+## Licensing
+
+Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU remains outside this source tree. See [LICENSING.md](LICENSING.md).
+
+## Resolved decisions
+
+1. License: GPL-3.0-or-later; Slint under GPLv3.
+2. Hypervisor: QEMU/KVM through libvirt.
+3. Connections: both `qemu:///session` and `qemu:///system`.
+4. Permanent passthrough is independent of DynamicGPU.
+5. Dynamic handoff is opt-in per VM.
+6. DynamicGPU protocol is not invented here.
+7. Default machine: Q35 + UEFI.
+8. Consoles: SPICE, VNC, and optional Looking Glass.
+
+## Unresolved decisions
+
+1. Default libvirt URI on first launch: `qemu:///session` is the safer desktop default; `qemu:///system` is more convenient for passthrough.
+2. Copyright holder name for GPL notices and the About box.
+3. First-run packaging: continue with `cargo run`, or add a `.desktop` file in the next UI milestone.
+4. Whether Looking Glass is launched by Veyron or only documented as an external viewer in the first console milestone.
+5. Exact DynamicGPU interface, which remains unpublished.
+6. Whether a privileged helper will be needed for system libvirt or VFIO checks on the target distributions.
+
+## Remaining implementation milestones
+
+These milestones start after this design phase. They keep the current crate boundaries.
+
+1. **Connection and inventory** — session/system libvirt and domain inventory are implemented in Phase 4.
+2. **Lifecycle and removal** — lifecycle is implemented in Phase 6; safe VM removal and saved-state discard in Phase 12.
+3. **Storage and wizard** — VM creation in Phase 5; storage in Phase 9; virtual networks in Phase 10; virtual NVMe disks in Phase 13.
+4. **Settings and hardware** — offline settings in Phase 8; USB/TPM/Secure Boot in Phase 11; shared folders in Phase 15. Phase 14 live changes remain limited to verified VirtIO disk and user-mode NIC attachment.
+5. **Console and guest integration** — embed the verified SPICE/VNC client in the desktop UI, and test clipboard and resizing with Windows and Wayland guests.
+6. **General usability** — address concrete gaps in VM workflows and operation feedback, based on the current UI/backend audit; retain unavailable states for unverified functionality.
+7. **GPU/DynamicGPU phase** — GPU ownership tooling and DynamicGPU integration are deliberately outside the current general-management work and must be handled only in the final, separately scoped GPU phase after prerequisites and an integration interface are available.

@@ -1,0 +1,182 @@
+# Veyron product design
+
+Veyron is a fully featured, open-source Linux desktop virtualization manager. The desktop experience follows the familiar VirtualBox layout, navigation, VM workflows, and configuration depth. The UI is implemented independently. Veyron does not copy VirtualBox source code, artwork, branding, or proprietary components.
+
+DynamicGPU remains a separate proprietary project and an optional integration.
+
+## Product goals
+
+- Create, configure, start, pause, stop, and remove virtual machines from one desktop window.
+- Provide configuration depth comparable to a mature desktop hypervisor.
+- Remain usable without DynamicGPU.
+- Offer permanent GPU passthrough as a Veyron feature.
+- Offer dynamic GPU handoff only when a VM is explicitly configured for it and DynamicGPU is available.
+- Keep the UI lightweight and responsive.
+
+## Primary window
+
+The main window is a classic manager layout:
+
+```text
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Menu: File    Machine    View    Help                                    │
+│ Toolbar: New   Settings   Start   Pause   Stop   Discard                 │
+├────────────────────┬─────────────────────────────────────────────────────┤
+│ Registered VMs     │ Selected VM                                         │
+│                    │                                                     │
+│  Windows 11        │  Name, state, preview/placeholder                   │
+│  Fedora            │  Details categories                                 │
+│  Debian            │                                                     │
+│                    │                                                     │
+└────────────────────┴─────────────────────────────────────────────────────┘
+│ Status: connection URI · selected VM state · optional DynamicGPU state   │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+### Left sidebar
+
+The sidebar lists registered virtual machines for the active libvirt connection.
+
+Each entry shows:
+
+- VM name
+- power state
+- a simple state indicator
+
+Selecting an entry updates the details panel. The list stays usable with many VMs: it scrolls, supports keyboard selection, and does not poll aggressively.
+
+A connection selector in preferences or the status area switches between `qemu:///session` and `qemu:///system`.
+
+### Main details panel
+
+The right-hand panel shows the selected VM:
+
+- name and description
+- current state
+- summary of OS type, firmware, CPU, memory, storage, network, display, and GPU mode
+- category list or tabs for the same areas used in Settings
+
+If no VM is selected, the panel shows an empty-state prompt to create or import a machine.
+
+### Actions
+
+Toolbar and Machine menu actions follow familiar desktop hypervisor workflows:
+
+| Action | Behavior |
+|---|---|
+| New | Opens the creation and installation wizard |
+| Settings | Opens configuration for the selected VM; disabled while a conflicting operation is in progress |
+| Start | Powers on a shut-off or saved VM |
+| Pause / Resume | Freezes or continues a running VM |
+| Stop | ACPI shutdown request, with force-off as a confirmed fallback |
+| Discard saved state | Drops a saved runtime state |
+| Clone | Creates a full or linked copy of a powered-off VM; linked copies need qcow2 disks |
+| Remove | Unregisters a VM, with a separate choice to delete storage |
+| Show console | Opens the configured console path |
+
+Actions that are invalid for the current state stay visible and disabled, matching the expected desktop manager pattern.
+
+## VM creation and installation wizard
+
+The wizard is guided and short by default, with an expert path for full control.
+
+1. **Name and operating system** — name, OS family/type, optional description.
+2. **Memory** — RAM size with a host-aware recommendation.
+3. **Virtual disk** — create a new disk, use an existing disk, or skip disk creation.
+4. **Installation media** — optional ISO for first boot.
+5. **Summary** — firmware, chipset, CPU, network, and display defaults.
+
+Defaults for a new VM:
+
+- Q35 chipset
+- UEFI firmware
+- virtio disk, network, and emulated display where the guest OS supports them
+- SPICE display channel
+- NAT networking
+- USB 3 controller
+- emulated GPU, with no host GPU assignment
+
+The wizard writes a complete VM definition. Advanced settings remain available afterwards in Settings.
+
+## VM configuration categories
+
+Settings uses a category list on the left and a form on the right. Categories are designed to reach VirtualBox-comparable depth without copying VirtualBox screens.
+
+| Category | Contents |
+|---|---|
+| General | Name, OS type, description, snapshot folder later, advanced identity |
+| System | Motherboard/chipset, firmware, boot order, CPU count and topology, acceleration, memory, pointing device |
+| Display | Emulated adapter, VRAM, 3D acceleration, console channel (SPICE, VNC, none), optional Looking Glass later, GPU assignment mode |
+| Storage | Controllers, disks, optical drives, ISO attach/detach |
+| Audio | Enablement and backend model |
+| Network | Adapter count, attachment mode, model, MAC, cable connected |
+| Serial ports | Optional later |
+| USB | Controller generation and device filters later |
+| Shared folders | Offline VirtIO-FS host directory mappings, read-only/read-write access, guest mount tags; guest-side mounting remains the user's responsibility |
+| User interface | Mini-toolbar and console window options later |
+| Passthrough | Host PCI devices for permanent assignment |
+| Dynamic GPU | Visible only as an explicit optional mode; requires DynamicGPU when used |
+
+GPU assignment lives under Display, with three exclusive modes:
+
+1. Emulated display
+2. Permanent GPU passthrough
+3. Dynamic GPU handoff through DynamicGPU
+
+Permanent passthrough remains available when DynamicGPU is not installed. Dynamic handoff is hidden or disabled unless the user explicitly chooses it, and it is refused at start time if DynamicGPU is unavailable.
+
+## Global preferences
+
+Application preferences are separate from VM settings:
+
+| Category | Contents |
+|---|---|
+| General | Default machine folder, default libvirt connection |
+| Input | Host key later |
+| Display | Default console behavior, window scaling later |
+| Network | Awareness of host networks; no hidden network daemon in Veyron itself |
+| GPU | Read-only host GPU summary later; DynamicGPU availability |
+| Language | Later |
+| About | Version, license notice, third-party credits |
+
+Preferences never start a VM and never talk to DynamicGPU except to display availability.
+
+## Console experience
+
+Veyron plans three console families:
+
+- **SPICE** — default for emulated guests.
+- **VNC** — alternative remote/local console.
+- **Looking Glass** — optional later path for GPU-passthrough guests.
+
+A passed-through GPU may also drive a physical display. The details panel and Start action make the active console path obvious before power-on.
+
+Console windows stay separate from the manager window so the manager remains responsive.
+
+## GPU and DynamicGPU in the UI
+
+The UI treats DynamicGPU as an optional capability:
+
+- If DynamicGPU is absent, the manager still lists VMs, creates VMs, and can configure permanent passthrough.
+- Dynamic handoff settings explain that DynamicGPU must be installed and reachable.
+- Start of a dynamic-handoff VM fails closed with a clear message when DynamicGPU is unavailable.
+- Permanent passthrough never routes through DynamicGPU controls.
+
+Veyron does not present invented DynamicGPU commands, sockets, or protocol fields. When DynamicGPU publishes an interface, the UI consumes availability and handoff results through Veyron’s integration port.
+
+## Responsiveness and resource use
+
+- One desktop process for the manager.
+- No always-on Veyron daemon in the initial product.
+- Inventory refresh on window focus, explicit refresh, and after user actions. Idle polling stays minimal.
+- Long libvirt calls run off the UI thread once operations exist.
+- The window remains usable while a VM is starting or stopping.
+- Details for unselected VMs are not kept live beyond list state.
+
+## Independent implementation
+
+Veyron may follow widely known desktop hypervisor interaction patterns: sidebar, details pane, settings categories, and a creation wizard. It uses original layout code, original wording, original icons, and Slint widgets. VirtualBox names, logos, and visual assets are out of scope.
+
+## Current UI status
+
+Phases 11–15 add USB, TPM, Secure Boot, advanced hardware, safe VM removal, virtual NVMe, limited live disk and network interface attachment, and offline VirtIO-FS shared-folder settings. Shared-folder paths and tags appear in the settings review before saving; the host must have `virtiofsd`, and the guest must support and mount VirtIO-FS. Settings changes other than the verified live disk and NIC attachment paths are offline. Live NIC attachment is offered in the Network window for running guests, after confirmation. Live disk and NIC removal, live USB changes, and live CPU/memory changes remain unavailable. Host GPU assignment is not activated by these settings features.

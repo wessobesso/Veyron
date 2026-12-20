@@ -1,0 +1,413 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    ListView,
+    Palette,
+    ScrollView,
+} from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+export component NetworkWindow inherits Window {
+    title: "Network Management";
+    preferred-width: 1320px;
+    preferred-height: 900px;
+    min-width: 1180px;
+    min-height: 780px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <string> connection-uri: "qemu:///session";
+    in property <string> vm-name: "";
+    in property <bool> vm-selected: false;
+    in property <bool> editable: false;
+    in property <bool> busy: false;
+    in property <bool> network-editable: false;
+    in property <bool> bridged-available: false;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+    in property <[DetailEntry]> network-entries: [];
+    in property <[DetailEntry]> network-details: [];
+    in property <[DetailEntry]> nic-entries: [];
+    in property <[DetailEntry]> review-entries: [];
+    in property <[string]> bridge-names: [];
+    in property <[string]> source-names: [];
+    in-out property <int> selected-network: -1;
+    in-out property <int> selected-nic: -1;
+    in-out property <string> network-name: "";
+    in-out property <int> network-mode-index: 0;
+    in-out property <string> subnet: "192.168.140.0/24";
+    in-out property <int> prefix: 24;
+    in-out property <bool> dhcp-enabled: true;
+    in-out property <string> dhcp-start: "";
+    in-out property <string> dhcp-end: "";
+    in-out property <string> reservation-mac: "";
+    in-out property <string> reservation-ip: "";
+    in-out property <string> dns-forwarder: "";
+    in-out property <int> bridge-index: 0;
+    in-out property <bool> network-confirmed: false;
+    in-out property <int> nic-attachment-index: 0;
+    in-out property <int> nic-model-index: 0;
+    in-out property <int> nic-source-index: 0;
+    in-out property <string> nic-mac: "";
+    in-out property <bool> nic-confirmed: false;
+    in property <bool> live-nic-attach-available: false;
+
+    callback network-selected(int);
+    callback nic-selected(int);
+    callback nic-attachment-changed(int);
+    callback network-mode-changed(int);
+    callback refresh-requested();
+    callback create-network();
+    callback update-network();
+    callback start-network();
+    callback stop-network();
+    callback delete-network();
+    callback attach-nic();
+    callback attach-live-nic();
+    callback update-nic();
+    callback detach-nic();
+    callback review-nics();
+    callback apply-nics();
+    callback close-requested();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            SectionTitle {
+                text: "Networks";
+                font-size: 20px;
+            }
+            MutedText {
+                text: root.connection-uri;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Refresh";
+                enabled: !root.busy;
+                clicked => { root.refresh-requested(); }
+            }
+            Button {
+                text: "Close";
+                clicked => { root.close-requested(); }
+            }
+        }
+
+        MutedText {
+            text: root.vm-selected
+                ? ("Selected virtual machine: " + root.vm-name)
+                : "Select a virtual machine to inspect or change its network interfaces.";
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            vertical-stretch: 1;
+
+            Panel {
+                width: 340px;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    SectionTitle { text: "Virtual networks"; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for entry[index] in root.network-entries: Rectangle {
+                            height: 78px;
+                            background: index == root.selected-network ? Palette.selection-background : transparent;
+                            TouchArea {
+                                clicked => { root.network-selected(index); }
+                            }
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 2px;
+                                Text {
+                                    text: entry.label;
+                                    color: index == root.selected-network ? Palette.selection-foreground : Palette.foreground;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: entry.value;
+                                    color: index == root.selected-network ? Palette.selection-foreground : Palette.foreground;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    SectionTitle { text: "Network details"; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 4px;
+                            for entry in root.network-details: DetailRow {
+                                label: entry.label;
+                                value: entry.value;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                width: 360px;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    SectionTitle { text: "Virtual machine interfaces"; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for entry[index] in root.nic-entries: Rectangle {
+                            height: 72px;
+                            background: index == root.selected-nic ? Palette.selection-background : transparent;
+                            TouchArea {
+                                clicked => { root.nic-selected(index); }
+                            }
+                            VerticalLayout {
+                                padding: 6px;
+                                Text {
+                                    text: entry.label;
+                                    color: index == root.selected-nic ? Palette.selection-foreground : Palette.foreground;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: entry.value;
+                                    color: index == root.selected-nic ? Palette.selection-foreground : Palette.foreground;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    SectionTitle { text: "Create or edit network"; }
+                    LineEdit {
+                        placeholder-text: "network name";
+                        text <=> root.network-name;
+                        enabled: !root.busy;
+                    }
+                    ComboBox {
+                        model: ["NAT", "Isolated", "Bridged"];
+                        current-index <=> root.network-mode-index;
+                        enabled: !root.busy;
+                        selected => { root.network-mode-changed(self.current-index); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            placeholder-text: "subnet, for example 192.168.140.0/24";
+                            text <=> root.subnet;
+                            enabled: !root.busy && root.network-mode-index != 2;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        CheckBox {
+                            text: "DHCP";
+                            checked <=> root.dhcp-enabled;
+                            enabled: !root.busy && root.network-mode-index != 2;
+                        }
+                        LineEdit {
+                            placeholder-text: "DHCP start";
+                            text <=> root.dhcp-start;
+                            enabled: !root.busy && root.dhcp-enabled && root.network-mode-index != 2;
+                        }
+                        LineEdit {
+                            placeholder-text: "DHCP end";
+                            text <=> root.dhcp-end;
+                            enabled: !root.busy && root.dhcp-enabled && root.network-mode-index != 2;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            placeholder-text: "reservation MAC";
+                            text <=> root.reservation-mac;
+                            enabled: !root.busy && root.dhcp-enabled && root.network-mode-index != 2;
+                        }
+                        LineEdit {
+                            placeholder-text: "reservation IP";
+                            text <=> root.reservation-ip;
+                            enabled: !root.busy && root.dhcp-enabled && root.network-mode-index != 2;
+                        }
+                        LineEdit {
+                            placeholder-text: "DNS forwarder";
+                            text <=> root.dns-forwarder;
+                            enabled: !root.busy && root.network-mode-index != 2;
+                        }
+                    }
+                    ComboBox {
+                        model: root.bridge-names;
+                        current-index <=> root.bridge-index;
+                        enabled: !root.busy && root.network-mode-index == 2 && root.bridged-available;
+                    }
+                    MutedText {
+                        text: root.bridged-available
+                            ? "Bridged networks use an existing host bridge. Veyron does not create or change host bridges."
+                            : "No host bridges were discovered, so bridged networks are unavailable.";
+                    }
+                    CheckBox {
+                        text: "Confirm create or inactive edit. Existing network names are never overwritten.";
+                        checked <=> root.network-confirmed;
+                        enabled: !root.busy;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Create";
+                            enabled: !root.busy && root.network-confirmed;
+                            clicked => { root.create-network(); }
+                        }
+                        Button {
+                            text: "Save inactive edit";
+                            enabled: !root.busy && root.network-editable && root.network-confirmed && root.selected-network >= 0;
+                            clicked => { root.update-network(); }
+                        }
+                        Button {
+                            text: "Start";
+                            enabled: !root.busy && root.selected-network >= 0;
+                            clicked => { root.start-network(); }
+                        }
+                        Button {
+                            text: "Stop";
+                            enabled: !root.busy && root.selected-network >= 0;
+                            clicked => { root.stop-network(); }
+                        }
+                        Button {
+                            text: "Delete…";
+                            enabled: !root.busy && root.selected-network >= 0;
+                            clicked => { root.delete-network(); }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    SectionTitle { text: "Interface editor"; }
+                    ComboBox {
+                        model: ["NAT", "Isolated", "Bridged", "Host-only"];
+                        current-index <=> root.nic-attachment-index;
+                        enabled: root.editable && !root.busy;
+                        selected => { root.nic-attachment-changed(self.current-index); }
+                    }
+                    ComboBox {
+                        model: ["virtio", "e1000", "rtl8139"];
+                        current-index <=> root.nic-model-index;
+                        enabled: root.editable && !root.busy;
+                    }
+                    ComboBox {
+                        model: root.source-names;
+                        current-index <=> root.nic-source-index;
+                        enabled: root.editable && !root.busy;
+                    }
+                    LineEdit {
+                        placeholder-text: "MAC address, leave empty to assign automatically";
+                        text <=> root.nic-mac;
+                        enabled: root.editable && !root.busy;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Attach";
+                            enabled: root.editable && !root.busy;
+                            clicked => { root.attach-nic(); }
+                        }
+                        Button {
+                            text: "Attach live VirtIO…";
+                            enabled: root.live-nic-attach-available && !root.busy;
+                            clicked => { root.attach-live-nic(); }
+                        }
+                        Button {
+                            text: "Update selected";
+                            enabled: root.editable && !root.busy && root.selected-nic >= 0;
+                            clicked => { root.update-nic(); }
+                        }
+                        Button {
+                            text: "Detach…";
+                            enabled: root.editable && !root.busy && root.selected-nic >= 0;
+                            clicked => { root.detach-nic(); }
+                        }
+                    }
+                    if root.live-nic-attach-available: MutedText {
+                        text: "Live attach adds one VirtIO interface with QEMU user-mode networking to a running Q35 guest. Host bridges are not used or changed. Live removal is unavailable.";
+                        wrap: word-wrap;
+                    }
+                    Button {
+                        text: "Review interface changes";
+                        enabled: root.editable && !root.busy && root.vm-selected;
+                        clicked => { root.review-nics(); }
+                    }
+                    for entry in root.review-entries: DetailRow {
+                        label: entry.label;
+                        value: entry.value;
+                    }
+                    CheckBox {
+                        text: "Confirm applying the reviewed interface changes.";
+                        checked <=> root.nic-confirmed;
+                        enabled: root.editable && !root.busy;
+                    }
+                    Button {
+                        text: "Apply reviewed changes";
+                        enabled: root.editable && !root.busy && root.nic-confirmed && root.review-entries.length > 0;
+                        clicked => { root.apply-nics(); }
+                    }
+                    MutedText {
+                        text: root.editable
+                            ? "Interface changes apply only while the virtual machine is powered off. Running guests stay connected."
+                            : "Power off the selected virtual machine to attach, detach, or edit interfaces.";
+                    }
+                }
+            }
+        }
+
+        MutedText { text: root.status-text; }
+        Text {
+            text: root.error-text;
+            color: #b42318;
+            wrap: word-wrap;
+        }
+    }
+}

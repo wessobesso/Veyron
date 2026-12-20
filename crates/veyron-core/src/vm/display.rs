@@ -1,0 +1,627 @@
+use crate::error::{Error, Result};
+
+/// Virtual video adapters Veyron can configure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoAdapterKind {
+    Virtio,
+    Qxl,
+    Vga,
+    Vmvga,
+    Cirrus,
+    Bochs,
+    Ramfb,
+    None,
+}
+
+impl VideoAdapterKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "virtio" | "virtio-gpu" | "virtio-vga" => Some(Self::Virtio),
+            "qxl" => Some(Self::Qxl),
+            "vga" => Some(Self::Vga),
+            "vmvga" => Some(Self::Vmvga),
+            "cirrus" => Some(Self::Cirrus),
+            "bochs" => Some(Self::Bochs),
+            "ramfb" => Some(Self::Ramfb),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn libvirt_type(self) -> &'static str {
+        match self {
+            Self::Virtio => "virtio",
+            Self::Qxl => "qxl",
+            Self::Vga => "vga",
+            Self::Vmvga => "vmvga",
+            Self::Cirrus => "cirrus",
+            Self::Bochs => "bochs",
+            Self::Ramfb => "ramfb",
+            Self::None => "none",
+        }
+    }
+
+    pub fn supports_video_memory(self) -> bool {
+        matches!(self, Self::Virtio | Self::Qxl | Self::Vga | Self::Vmvga)
+    }
+
+    pub fn supports_multiple_heads(self) -> bool {
+        matches!(self, Self::Virtio | Self::Qxl)
+    }
+
+    pub fn max_heads(self) -> u32 {
+        if self.supports_multiple_heads() {
+            4
+        } else {
+            1
+        }
+    }
+
+    pub fn combo_index(value: &str) -> i32 {
+        match Self::parse(value) {
+            Some(Self::Virtio) => 0,
+            Some(Self::Vga) => 1,
+            Some(Self::Qxl) => 2,
+            Some(Self::Vmvga) => 3,
+            Some(Self::Cirrus) => 4,
+            Some(Self::Bochs) => 5,
+            Some(Self::Ramfb) => 6,
+            Some(Self::None) => 7,
+            None => 0,
+        }
+    }
+
+    pub fn from_combo_index(index: i32) -> Self {
+        match index {
+            1 => Self::Vga,
+            2 => Self::Qxl,
+            3 => Self::Vmvga,
+            4 => Self::Cirrus,
+            5 => Self::Bochs,
+            6 => Self::Ramfb,
+            7 => Self::None,
+            _ => Self::Virtio,
+        }
+    }
+}
+
+pub const VIDEO_ADAPTER_LABELS: &[&str] = &[
+    "virtio", "vga", "qxl", "vmvga", "cirrus", "bochs", "ramfb", "none",
+];
+
+/// How the console framebuffer is scaled inside the viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayScaleMode {
+    FitToWindow,
+    Native,
+}
+
+impl DisplayScaleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FitToWindow => "Fit to window",
+            Self::Native => "Native resolution",
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        if index == 1 {
+            Self::Native
+        } else {
+            Self::FitToWindow
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::FitToWindow => 0,
+            Self::Native => 1,
+        }
+    }
+}
+
+/// Host shortcut that releases captured keyboard and mouse input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleHostKey {
+    RightControl,
+    ControlAlt,
+    ControlShiftAlt,
+    Pause,
+}
+
+impl ConsoleHostKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RightControl => "Right Ctrl",
+            Self::ControlAlt => "Ctrl+Alt",
+            Self::ControlShiftAlt => "Ctrl+Shift+Alt",
+            Self::Pause => "Pause",
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::ControlAlt,
+            2 => Self::ControlShiftAlt,
+            3 => Self::Pause,
+            _ => Self::RightControl,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::RightControl => 0,
+            Self::ControlAlt => 1,
+            Self::ControlShiftAlt => 2,
+            Self::Pause => 3,
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "ctrl-alt" => Self::ControlAlt,
+            "ctrl-shift-alt" => Self::ControlShiftAlt,
+            "pause" => Self::Pause,
+            _ => Self::RightControl,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RightControl => "right-ctrl",
+            Self::ControlAlt => "ctrl-alt",
+            Self::ControlShiftAlt => "ctrl-shift-alt",
+            Self::Pause => "pause",
+        }
+    }
+}
+
+/// Console connection lifecycle shown in the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Failed,
+}
+
+impl ConsoleConnectionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "Disconnected",
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+            Self::Reconnecting => "Reconnecting",
+            Self::Failed => "Connection failed",
+        }
+    }
+}
+
+/// RGBA framebuffer produced by a console protocol client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub generation: u64,
+}
+
+impl ConsoleFrame {
+    pub fn new(width: u32, height: u32) -> Self {
+        let pixels = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        Self {
+            width,
+            height,
+            rgba: vec![0; pixels],
+            generation: 0,
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        *self = Self::new(width, height);
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// Keyboard, pointer, or clipboard event sent to a guest console.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsoleInput {
+    Key {
+        keysym: u32,
+        scancode: u32,
+        pressed: bool,
+    },
+    Pointer {
+        x: u16,
+        y: u16,
+        buttons: u8,
+    },
+    Clipboard(String),
+}
+
+/// Scaled destination for a guest framebuffer inside a viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScaledView {
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+/// Map a guest framebuffer into a viewport using fit or native scaling.
+pub fn scale_framebuffer(
+    guest_width: u32,
+    guest_height: u32,
+    viewport_width: f32,
+    viewport_height: f32,
+    mode: DisplayScaleMode,
+    extra_scale: f32,
+) -> ScaledView {
+    let guest_width = guest_width.max(1) as f32;
+    let guest_height = guest_height.max(1) as f32;
+    let extra = extra_scale.clamp(0.25, 4.0);
+    let scale = match mode {
+        DisplayScaleMode::Native => extra,
+        DisplayScaleMode::FitToWindow => {
+            let fit = (viewport_width / guest_width)
+                .min(viewport_height / guest_height)
+                .max(0.01);
+            fit * extra
+        }
+    };
+    let width = guest_width * scale;
+    let height = guest_height * scale;
+    ScaledView {
+        width,
+        height,
+        scale,
+        offset_x: ((viewport_width - width) / 2.0).max(0.0),
+        offset_y: ((viewport_height - height) / 2.0).max(0.0),
+    }
+}
+
+/// Convert a viewport pointer position into guest framebuffer coordinates.
+pub fn map_pointer_to_guest(
+    pointer_x: f32,
+    pointer_y: f32,
+    view: ScaledView,
+    guest_width: u32,
+    guest_height: u32,
+) -> (u16, u16) {
+    let local_x =
+        ((pointer_x - view.offset_x) / view.scale).clamp(0.0, guest_width.saturating_sub(1) as f32);
+    let local_y = ((pointer_y - view.offset_y) / view.scale)
+        .clamp(0.0, guest_height.saturating_sub(1) as f32);
+    (local_x.round() as u16, local_y.round() as u16)
+}
+
+/// True when the configured host key should release captured input.
+pub fn host_key_matches(
+    host_key: ConsoleHostKey,
+    key_name: &str,
+    control: bool,
+    alt: bool,
+    shift: bool,
+) -> bool {
+    let name = key_name.trim();
+    match host_key {
+        ConsoleHostKey::RightControl => {
+            name.eq_ignore_ascii_case("Control")
+                || name.eq_ignore_ascii_case("ControlRight")
+                || name.eq_ignore_ascii_case("RightControl")
+        }
+        ConsoleHostKey::ControlAlt => control && alt && !shift && is_modifier_name(name),
+        ConsoleHostKey::ControlShiftAlt => control && alt && shift && is_modifier_name(name),
+        ConsoleHostKey::Pause => {
+            name.eq_ignore_ascii_case("Pause") || name.eq_ignore_ascii_case("Cancel")
+        }
+    }
+}
+
+fn is_modifier_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Control" | "Alt" | "Shift" | "ControlRight" | "AltRight" | "ShiftRight" | "RightControl"
+    ) || name.eq_ignore_ascii_case("control")
+        || name.eq_ignore_ascii_case("alt")
+        || name.eq_ignore_ascii_case("shift")
+}
+
+/// Map a Slint-style key name or character to an X11/RFB keysym and XT scancode.
+pub fn map_console_key(key_name: &str, text: &str) -> Option<(u32, u32)> {
+    if let Some(mapped) = named_key(key_name) {
+        return Some(mapped);
+    }
+    let ch = text.chars().next().or_else(|| {
+        let mut chars = key_name.chars();
+        let first = chars.next()?;
+        if chars.next().is_none() {
+            Some(first)
+        } else {
+            None
+        }
+    })?;
+    Some(character_key(ch))
+}
+
+fn named_key(name: &str) -> Option<(u32, u32)> {
+    Some(match name {
+        "Escape" | "Esc" => (0xff1b, 0x01),
+        "Return" | "Enter" => (0xff0d, 0x1c),
+        "Tab" => (0xff09, 0x0f),
+        "Backspace" => (0xff08, 0x0e),
+        "Delete" => (0xffff, 0xe053),
+        "Insert" => (0xff63, 0xe052),
+        "Home" => (0xff50, 0xe047),
+        "End" => (0xff57, 0xe04f),
+        "PageUp" => (0xff55, 0xe049),
+        "PageDown" => (0xff56, 0xe051),
+        "Left" | "LeftArrow" => (0xff51, 0xe04b),
+        "Up" | "UpArrow" => (0xff52, 0xe048),
+        "Right" | "RightArrow" => (0xff53, 0xe04d),
+        "Down" | "DownArrow" => (0xff54, 0xe050),
+        "Shift" | "ShiftLeft" => (0xffe1, 0x2a),
+        "ShiftRight" => (0xffe2, 0x36),
+        "Control" | "ControlLeft" => (0xffe3, 0x1d),
+        "ControlRight" | "RightControl" => (0xffe4, 0xe01d),
+        "Alt" | "AltLeft" => (0xffe9, 0x38),
+        "AltRight" => (0xffea, 0xe038),
+        "Meta" | "Super" | "SuperLeft" => (0xffeb, 0xe05b),
+        "CapsLock" => (0xffe5, 0x3a),
+        "F1" => (0xffbe, 0x3b),
+        "F2" => (0xffbf, 0x3c),
+        "F3" => (0xffc0, 0x3d),
+        "F4" => (0xffc1, 0x3e),
+        "F5" => (0xffc2, 0x3f),
+        "F6" => (0xffc3, 0x40),
+        "F7" => (0xffc4, 0x41),
+        "F8" => (0xffc5, 0x42),
+        "F9" => (0xffc6, 0x43),
+        "F10" => (0xffc7, 0x44),
+        "F11" => (0xffc8, 0x57),
+        "F12" => (0xffc9, 0x58),
+        "Pause" => (0xff13, 0xe11d),
+        "Space" | " " => (0x20, 0x39),
+        _ => return None,
+    })
+}
+
+fn character_key(ch: char) -> (u32, u32) {
+    let keysym = ch as u32;
+    let scancode = match ch.to_ascii_lowercase() {
+        'a' => 0x1e,
+        'b' => 0x30,
+        'c' => 0x2e,
+        'd' => 0x20,
+        'e' => 0x12,
+        'f' => 0x21,
+        'g' => 0x22,
+        'h' => 0x23,
+        'i' => 0x17,
+        'j' => 0x24,
+        'k' => 0x25,
+        'l' => 0x26,
+        'm' => 0x32,
+        'n' => 0x31,
+        'o' => 0x18,
+        'p' => 0x19,
+        'q' => 0x10,
+        'r' => 0x13,
+        's' => 0x1f,
+        't' => 0x14,
+        'u' => 0x16,
+        'v' => 0x2f,
+        'w' => 0x11,
+        'x' => 0x2d,
+        'y' => 0x15,
+        'z' => 0x2c,
+        '1' | '!' => 0x02,
+        '2' | '@' => 0x03,
+        '3' | '#' => 0x04,
+        '4' | '$' => 0x05,
+        '5' | '%' => 0x06,
+        '6' | '^' => 0x07,
+        '7' | '&' => 0x08,
+        '8' | '*' => 0x09,
+        '9' | '(' => 0x0a,
+        '0' | ')' => 0x0b,
+        '-' | '_' => 0x0c,
+        '=' | '+' => 0x0d,
+        '[' | '{' => 0x1a,
+        ']' | '}' => 0x1b,
+        '\\' | '|' => 0x2b,
+        ';' | ':' => 0x27,
+        '\'' | '"' => 0x28,
+        '`' | '~' => 0x29,
+        ',' | '<' => 0x33,
+        '.' | '>' => 0x34,
+        '/' | '?' => 0x35,
+        ' ' => 0x39,
+        _ => 0,
+    };
+    (keysym, scancode)
+}
+
+/// Validate virtual display configuration before a confirmed settings save.
+pub fn validate_display_settings(
+    video_adapter: &str,
+    vram_kib: Option<u32>,
+    ram_kib: Option<u32>,
+    vgamem_kib: Option<u32>,
+    heads: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<()> {
+    let adapter = video_adapter.trim();
+    if adapter.is_empty() {
+        return Err(Error::InvalidConfig(
+            "video adapter must not be empty".into(),
+        ));
+    }
+    if let Some(kind) = VideoAdapterKind::parse(adapter) {
+        if heads == 0 {
+            return Err(Error::InvalidConfig(
+                "display heads must be at least 1".into(),
+            ));
+        }
+        if heads > kind.max_heads() {
+            return Err(Error::InvalidConfig(format!(
+                "{} supports at most {} display head(s)",
+                kind.libvirt_type(),
+                kind.max_heads()
+            )));
+        }
+        if !kind.supports_video_memory()
+            && (vram_kib.is_some() || ram_kib.is_some() || vgamem_kib.is_some())
+        {
+            return Err(Error::InvalidConfig(format!(
+                "{} does not support configurable video memory",
+                kind.libvirt_type()
+            )));
+        }
+    } else if heads == 0 {
+        return Err(Error::InvalidConfig(
+            "display heads must be at least 1".into(),
+        ));
+    }
+    if let Some(vram) = vram_kib {
+        if !(1024..=262144).contains(&vram) {
+            return Err(Error::InvalidConfig(
+                "video memory must be between 1024 and 262144 KiB".into(),
+            ));
+        }
+    }
+    if let Some(ram) = ram_kib {
+        if !(1024..=262144).contains(&ram) {
+            return Err(Error::InvalidConfig(
+                "video RAM must be between 1024 and 262144 KiB".into(),
+            ));
+        }
+    }
+    if let Some(vgamem) = vgamem_kib {
+        if !(1024..=65536).contains(&vgamem) {
+            return Err(Error::InvalidConfig(
+                "VGA memory must be between 1024 and 65536 KiB".into(),
+            ));
+        }
+    }
+    match (width, height) {
+        (Some(width), Some(height)) => {
+            if !(640..=7680).contains(&width) || !(480..=4320).contains(&height) {
+                return Err(Error::InvalidConfig(
+                    "display resolution must be between 640x480 and 7680x4320".into(),
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(Error::InvalidConfig(
+                "display resolution requires both width and height".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Delay used between automatic console reconnect attempts.
+pub fn reconnect_delay_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 => 250,
+        1 => 500,
+        2 => 1000,
+        _ => 2000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_adapters_report_memory_and_head_limits() {
+        assert!(VideoAdapterKind::Qxl.supports_multiple_heads());
+        assert_eq!(VideoAdapterKind::Vga.max_heads(), 1);
+        assert!(VideoAdapterKind::Virtio.supports_video_memory());
+        assert!(!VideoAdapterKind::Cirrus.supports_video_memory());
+        assert_eq!(VideoAdapterKind::from_combo_index(2).libvirt_type(), "qxl");
+    }
+
+    #[test]
+    fn fit_to_window_preserves_aspect_ratio() {
+        let view = scale_framebuffer(800, 600, 400.0, 400.0, DisplayScaleMode::FitToWindow, 1.0);
+        assert!((view.width - 400.0).abs() < 0.1);
+        assert!((view.height - 300.0).abs() < 0.1);
+        assert!(view.offset_y > 0.0);
+    }
+
+    #[test]
+    fn native_resolution_uses_guest_size() {
+        let view = scale_framebuffer(1024, 768, 400.0, 400.0, DisplayScaleMode::Native, 1.0);
+        assert_eq!(view.width, 1024.0);
+        assert_eq!(view.height, 768.0);
+    }
+
+    #[test]
+    fn pointer_maps_through_fitted_view() {
+        let view = scale_framebuffer(800, 600, 400.0, 300.0, DisplayScaleMode::FitToWindow, 1.0);
+        let (x, y) = map_pointer_to_guest(200.0, 150.0, view, 800, 600);
+        assert_eq!((x, y), (400, 300));
+    }
+
+    #[test]
+    fn host_key_releases_right_control() {
+        assert!(host_key_matches(
+            ConsoleHostKey::RightControl,
+            "ControlRight",
+            true,
+            false,
+            false
+        ));
+        assert!(!host_key_matches(
+            ConsoleHostKey::Pause,
+            "ControlRight",
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn keyboard_mapping_covers_letters_and_special_keys() {
+        assert_eq!(map_console_key("a", "a"), Some((b'a' as u32, 0x1e)));
+        assert_eq!(map_console_key("Return", ""), Some((0xff0d, 0x1c)));
+        assert_eq!(map_console_key("F1", ""), Some((0xffbe, 0x3b)));
+    }
+
+    #[test]
+    fn unsupported_heads_and_partial_resolution_are_rejected() {
+        assert!(validate_display_settings("vga", None, None, None, 2, None, None).is_err());
+        assert!(
+            validate_display_settings("virtio", Some(16384), None, None, 2, Some(1280), None)
+                .is_err()
+        );
+        assert!(validate_display_settings(
+            "qxl",
+            Some(16384),
+            None,
+            None,
+            2,
+            Some(1280),
+            Some(800)
+        )
+        .is_ok());
+        assert!(validate_display_settings("mystery", None, None, None, 1, None, None).is_ok());
+    }
+
+    #[test]
+    fn reconnect_backoff_increases() {
+        assert!(reconnect_delay_ms(3) > reconnect_delay_ms(0));
+    }
+}

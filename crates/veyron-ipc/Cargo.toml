@@ -1,0 +1,10 @@
+[package]
+name = "veyron-ipc"
+description = "Veyron service-communication adapters, including optional DynamicGPU integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+veyron-core.workspace = true

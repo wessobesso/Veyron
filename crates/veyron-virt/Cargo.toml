@@ -1,0 +1,16 @@
+[package]
+name = "veyron-virt"
+description = "Veyron virtualization backend adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rand = "0.8"
+rsa = "0.9"
+sha1 = "0.10"
+veyron-core.workspace = true
+virt.workspace = true
+serde.workspace = true
+serde_json.workspace = true

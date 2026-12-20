@@ -1,0 +1,881 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    ListView,
+    Palette,
+    ScrollView,
+    TabWidget,
+    VerticalBox,
+} from "std-widgets.slint";
+import { DetailEntry, SnapshotItem, VmListItem } from "types.slint";
+import {
+    DetailRow,
+    EmptyState,
+    MutedText,
+    Panel,
+    SectionTitle,
+    StatusDot,
+    VmRow,
+} from "widgets.slint";
+
+export component AppWindow inherits Window {
+    title: "Veyron";
+    preferred-width: 1560px;
+    preferred-height: 760px;
+    min-width: 1120px;
+    min-height: 600px;
+    background: Palette.background;
+
+    in property <[VmListItem]> vms: [];
+    in-out property <int> selected-index: -1;
+    in property <bool> has-selection: false;
+    in property <string> selected-name: "";
+    in property <string> selected-state-label: "";
+    in property <string> selected-state-kind: "undefined";
+    in property <[DetailEntry]> detail-entries: [];
+    in property <string> snapshots-placeholder: "Select a virtual machine to manage snapshots.";
+    in property <[SnapshotItem]> snapshot-items: [];
+    in property <[DetailEntry]> snapshot-details: [];
+    in-out property <int> selected-snapshot: -1;
+    in property <bool> snapshot-rename-available: false;
+    in property <string> snapshot-banner: "";
+    in-out property <string> snapshot-name: "";
+    in-out property <string> snapshot-description: "";
+    in-out property <int> snapshot-kind-index: 0;
+    in-out property <bool> snapshot-include-memory: false;
+    in-out property <string> snapshot-rename: "";
+    in property <bool> snapshot-busy: false;
+    in property <string> snapshot-status: "";
+    in property <string> snapshot-error: "";
+    in property <bool> snapshot-actions-enabled: false;
+    in property <bool> snapshot-memory-available: false;
+    in property <string> logs-placeholder: "Connection and inventory messages appear here. Guest console logs are a later phase.";
+    in property <string> empty-title: "No virtual machines";
+    in property <string> empty-body: "The virtual machine inventory is empty.";
+    in property <bool> refresh-enabled: true;
+    in property <bool> create-enabled: false;
+    in property <bool> settings-enabled: false;
+    in property <bool> start-enabled: false;
+    in property <bool> pause-enabled: false;
+    in property <bool> resume-enabled: false;
+    in property <bool> shutdown-enabled: false;
+    in property <bool> force-stop-enabled: false;
+    in property <bool> remove-enabled: false;
+    in property <bool> discard-saved-enabled: false;
+    in property <bool> console-enabled: false;
+    in property <bool> clone-enabled: false;
+    in property <bool> export-enabled: false;
+    in property <bool> lifecycle-busy: false;
+    in property <string> operation-status: "";
+    in property <string> hypervisor-status: "not connected";
+    in property <string> hypervisor-detail: "";
+    in property <string> gpu-status: "not connected";
+    in property <string> dynamicgpu-status: "unavailable";
+    in-out property <int> connection-index: 0;
+    in property <string> connection-uri: "qemu:///session";
+    in property <string> status-line: "";
+    in-out property <int> theme-index: 0;
+    in-out property <int> details-tab: 0;
+    in-out property <string> search-query: "";
+    in-out property <int> sort-index: 0;
+    in-out property <int> filter-index: 0;
+    in property <string> notification-text: "";
+    in property <string> notification-kind: "";
+    in property <string> privilege-hint: "";
+    in property <bool> reconnect-enabled: true;
+    in property <bool> compact-ui: false;
+    in property <bool> large-text: false;
+    in property <[DetailEntry]> recent-operations: [];
+
+    callback vm-selected(int);
+    callback connection-changed(int);
+    callback theme-changed(int);
+    callback refresh-requested();
+    callback reconnect-requested();
+    callback open-create();
+    callback open-settings();
+    callback open-storage();
+    callback open-network();
+    callback start-requested();
+    callback pause-requested();
+    callback resume-requested();
+    callback shutdown-requested();
+    callback force-stop-requested();
+    callback remove-requested();
+    callback discard-saved-requested();
+    callback console-requested();
+    callback open-clone();
+    callback open-import();
+    callback open-export();
+    callback open-templates();
+    callback snapshot-selected(int);
+    callback snapshot-refresh-requested();
+    callback snapshot-create-requested();
+    callback snapshot-restore-requested();
+    callback snapshot-rename-requested();
+    callback snapshot-delete-requested();
+    callback details-tab-changed(int);
+    callback open-preferences();
+    callback open-about();
+    callback open-help();
+    callback open-operations();
+    callback open-diagnostics();
+    callback search-changed(string);
+    callback sort-changed(int);
+    callback filter-changed(int);
+    callback move-selection(int);
+    callback dismiss-notification();
+    callback quit-app();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    public function focus-search() {
+        search-edit.focus();
+    }
+
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "New virtual machine…";
+                enabled: root.create-enabled;
+                shortcut: @keys(Control + N);
+                activated => { root.open-create(); }
+            }
+            MenuItem {
+                title: "Import virtual machine…";
+                enabled: root.create-enabled;
+                activated => { root.open-import(); }
+            }
+            MenuItem {
+                title: "Templates…";
+                activated => { root.open-templates(); }
+            }
+            MenuItem {
+                title: "Preferences…";
+                shortcut: @keys(Control + Comma);
+                activated => { root.open-preferences(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Quit";
+                shortcut: @keys(Control + Q);
+                activated => { root.quit-app(); }
+            }
+        }
+        Menu {
+            title: "Machine";
+            MenuItem {
+                title: "Settings…";
+                enabled: root.settings-enabled;
+                shortcut: @keys(Control + E);
+                activated => { root.open-settings(); }
+            }
+            MenuItem {
+                title: "Storage…";
+                activated => { root.open-storage(); }
+            }
+            MenuItem {
+                title: "Networks…";
+                activated => { root.open-network(); }
+            }
+            MenuItem {
+                title: "Clone…";
+                enabled: root.clone-enabled;
+                activated => { root.open-clone(); }
+            }
+            MenuItem {
+                title: "Export…";
+                enabled: root.export-enabled;
+                activated => { root.open-export(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Start";
+                enabled: root.start-enabled;
+                activated => { root.start-requested(); }
+            }
+            MenuItem {
+                title: "Pause";
+                enabled: root.pause-enabled;
+                activated => { root.pause-requested(); }
+            }
+            MenuItem {
+                title: "Resume";
+                enabled: root.resume-enabled;
+                activated => { root.resume-requested(); }
+            }
+            MenuItem {
+                title: "Shut Down";
+                enabled: root.shutdown-enabled;
+                activated => { root.shutdown-requested(); }
+            }
+            MenuItem {
+                title: "Force Stop…";
+                enabled: root.force-stop-enabled;
+                activated => { root.force-stop-requested(); }
+            }
+            MenuItem {
+                title: "Console";
+                enabled: root.console-enabled;
+                shortcut: @keys(Control + Shift + C);
+                activated => { root.console-requested(); }
+            }
+            MenuItem {
+                title: "Add…";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Remove…";
+                enabled: root.remove-enabled;
+                activated => { root.remove-requested(); }
+            }
+            MenuItem {
+                title: "Discard Saved State…";
+                enabled: root.discard-saved-enabled;
+                activated => { root.discard-saved-requested(); }
+            }
+        }
+        Menu {
+            title: "View";
+            MenuItem {
+                title: "Refresh inventory";
+                enabled: root.refresh-enabled;
+                shortcut: @keys(Control + R);
+                activated => { root.refresh-requested(); }
+            }
+            MenuItem {
+                title: "Reconnect";
+                enabled: root.reconnect-enabled;
+                shortcut: @keys(Control + Shift + R);
+                activated => { root.reconnect-requested(); }
+            }
+            MenuItem {
+                title: "Search inventory";
+                shortcut: @keys(Control + F);
+                activated => { root.focus-search(); }
+            }
+            MenuItem {
+                title: "Recent operations";
+                activated => { root.open-operations(); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "System theme";
+                checkable: true;
+                checked: root.theme-index == 0;
+                activated => {
+                    root.theme-index = 0;
+                    root.theme-changed(0);
+                }
+            }
+            MenuItem {
+                title: "Light theme";
+                checkable: true;
+                checked: root.theme-index == 1;
+                activated => {
+                    root.theme-index = 1;
+                    root.theme-changed(1);
+                }
+            }
+            MenuItem {
+                title: "Dark theme";
+                checkable: true;
+                checked: root.theme-index == 2;
+                activated => {
+                    root.theme-index = 2;
+                    root.theme-changed(2);
+                }
+            }
+        }
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "Keyboard and workflow help";
+                shortcut: @keys(F1);
+                activated => { root.open-help(); }
+            }
+            MenuItem {
+                title: "System compatibility…";
+                activated => { root.open-diagnostics(); }
+            }
+            MenuItem {
+                title: "About Veyron";
+                activated => { root.open-about(); }
+            }
+        }
+    }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.DownArrow) {
+                root.move-selection(1);
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                root.move-selection(-1);
+                return accept;
+            }
+            if (event.text == Key.Escape && root.notification-text != "") {
+                root.dismiss-notification();
+                return accept;
+            }
+            reject
+        }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        Rectangle {
+            height: root.compact-ui ? 44px : 52px;
+            background: Palette.alternate-background;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 8px;
+
+                Button {
+                    text: "New";
+                    enabled: root.create-enabled;
+                    accessible-label: "Create a new virtual machine";
+                    clicked => { root.open-create(); }
+                }
+                Button {
+                    text: "Import";
+                    enabled: root.create-enabled;
+                    clicked => { root.open-import(); }
+                }
+                Button {
+                    text: "Templates";
+                    clicked => { root.open-templates(); }
+                }
+                Button {
+                    text: "Storage";
+                    clicked => { root.open-storage(); }
+                }
+                Button {
+                    text: "Networks";
+                    clicked => { root.open-network(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Text {
+                    text: "Connection";
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                }
+
+                connection-box := ComboBox {
+                    width: 180px;
+                    model: ["qemu:///session", "qemu:///system"];
+                    current-index <=> root.connection-index;
+                    selected(value) => {
+                        root.connection-changed(self.current-index);
+                    }
+                }
+
+                Button {
+                    text: "Refresh";
+                    enabled: root.refresh-enabled;
+                    clicked => { root.refresh-requested(); }
+                }
+                Button {
+                    text: "Reconnect";
+                    enabled: root.reconnect-enabled;
+                    clicked => { root.reconnect-requested(); }
+                }
+                Button {
+                    text: "Preferences";
+                    clicked => { root.open-preferences(); }
+                }
+            }
+        }
+
+        // Actions for the selected virtual machine.
+        Rectangle {
+            height: root.compact-ui ? 44px : 52px;
+            background: Palette.alternate-background;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 8px;
+
+                Button {
+                    text: "Start";
+                    enabled: root.start-enabled;
+                    clicked => { root.start-requested(); }
+                }
+                Button {
+                    text: "Pause";
+                    enabled: root.pause-enabled;
+                    clicked => { root.pause-requested(); }
+                }
+                Button {
+                    text: "Resume";
+                    enabled: root.resume-enabled;
+                    clicked => { root.resume-requested(); }
+                }
+                Button {
+                    text: "Shut Down";
+                    enabled: root.shutdown-enabled;
+                    clicked => { root.shutdown-requested(); }
+                }
+                Button {
+                    text: "Force Stop";
+                    enabled: root.force-stop-enabled;
+                    clicked => { root.force-stop-requested(); }
+                }
+                Button {
+                    text: "Console";
+                    enabled: root.console-enabled;
+                    clicked => { root.console-requested(); }
+                }
+                Rectangle { width: 8px; }
+                Button {
+                    text: "Settings";
+                    enabled: root.settings-enabled;
+                    clicked => { root.open-settings(); }
+                }
+                Button {
+                    text: "Clone";
+                    enabled: root.clone-enabled;
+                    clicked => { root.open-clone(); }
+                }
+                Button {
+                    text: "Export";
+                    enabled: root.export-enabled;
+                    clicked => { root.open-export(); }
+                }
+                Button {
+                    text: "Remove";
+                    enabled: root.remove-enabled;
+                    clicked => { root.remove-requested(); }
+                }
+                Button {
+                    text: "Discard Saved State";
+                    enabled: root.discard-saved-enabled;
+                    clicked => { root.discard-saved-requested(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+
+            if root.notification-text != "": Rectangle {
+                height: 36px;
+                background: root.notification-kind == "failure" ? #3d1f1f
+                    : root.notification-kind == "warning" ? #3d3420
+                    : root.notification-kind == "success" ? #1d3324
+                    : Palette.alternate-background;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: root.notification-text;
+                        color: Palette.foreground;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Button {
+                        text: "Dismiss";
+                        clicked => { root.dismiss-notification(); }
+                    }
+                }
+            }
+
+        Rectangle {
+            height: 1px;
+            background: Palette.border;
+        }
+
+        HorizontalLayout {
+            padding: 0px;
+            spacing: 0px;
+            vertical-stretch: 1;
+
+            Rectangle {
+                width: 300px;
+                background: Palette.alternate-background;
+
+                VerticalLayout {
+                    padding: 0px;
+                    spacing: 0px;
+
+                    HorizontalLayout {
+                        padding: 12px;
+                        SectionTitle {
+                            text: "Virtual machines";
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: root.vms.length;
+                            color: Palette.foreground;
+                            opacity: 0.7;
+                        }
+                    }
+
+                    VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-bottom: 8px;
+                        spacing: 6px;
+                        search-edit := LineEdit {
+                            placeholder-text: "Search name or identifier";
+                            text <=> root.search-query;
+                            accessible-label: "Search virtual machines";
+                            edited(text) => { root.search-changed(text); }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ComboBox {
+                                model: ["All states", "Running", "Paused", "Powered off", "Saved", "Crashed"];
+                                // The default minimum is wider than half of the list.
+                                width: 137px;
+                                current-index <=> root.filter-index;
+                                selected(value) => { root.filter-changed(self.current-index); }
+                            }
+                            ComboBox {
+                                model: ["Name", "State", "Name (Z–A)"];
+                                width: 137px;
+                                current-index <=> root.sort-index;
+                                selected(value) => { root.sort-changed(self.current-index); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: Palette.border;
+                    }
+
+                    if root.vms.length == 0: EmptyState {
+                        vertical-stretch: 1;
+                        title: root.search-query == "" && root.filter-index == 0 ? "No machines" : "No matching machines";
+                        body: root.search-query == "" && root.filter-index == 0
+                            ? "Registered virtual machines will be listed here. Use New to create one, or switch the libvirt connection."
+                            : "Clear the search or state filter to see the rest of the inventory.";
+                    }
+
+                    if root.vms.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for vm[index] in root.vms: VmRow {
+                            item: vm;
+                            selected: index == root.selected-index;
+                            large-text: root.large-text;
+                            clicked => {
+                                root.selected-index = index;
+                                root.vm-selected(index);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                background: Palette.border;
+            }
+
+            Rectangle {
+                background: Palette.background;
+                horizontal-stretch: 1;
+
+                if !root.has-selection: EmptyState {
+                    title: root.empty-title;
+                    body: root.empty-body;
+                }
+
+                if root.has-selection: VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            StatusDot {
+                                state-kind: root.selected-state-kind;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+
+                            Text {
+                                text: root.selected-name;
+                                color: Palette.foreground;
+                                font-size: root.large-text ? 24px : 22px;
+                                font-weight: 600;
+                            }
+
+                            MutedText {
+                                text: root.selected-state-label;
+                            }
+                        }
+                    }
+
+                    TabWidget {
+                        vertical-stretch: 1;
+                        current-index <=> root.details-tab;
+                        changed current-index => {
+                            root.details-tab-changed(self.current-index);
+                        }
+
+                        Tab {
+                            title: "Details";
+
+                            ScrollView {
+                                VerticalBox {
+                                    Panel {
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 2px;
+
+                                            SectionTitle {
+                                                text: "Configuration summary";
+                                            }
+
+                                            MutedText {
+                                                text: "Read-only configuration from the selected libvirt connection.";
+                                            }
+
+                                            for entry in root.detail-entries: DetailRow {
+                                                label: entry.label;
+                                                value: entry.value;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Tab {
+                            title: "Snapshots";
+
+                            ScrollView {
+                                VerticalBox {
+                                    if !root.has-selection: EmptyState {
+                                        title: "No virtual machine selected";
+                                        body: root.snapshots-placeholder;
+                                    }
+                                    if root.has-selection: HorizontalLayout {
+                                        spacing: 10px;
+                                        Panel {
+                                            width: 280px;
+                                            VerticalLayout {
+                                                padding: 10px;
+                                                spacing: 8px;
+                                                SectionTitle { text: "Snapshot tree"; }
+                                                MutedText { text: root.snapshot-banner; }
+                                                ListView {
+                                                    vertical-stretch: 1;
+                                                    for item[index] in root.snapshot-items: Rectangle {
+                                                        height: 64px;
+                                                        background: index == root.selected-snapshot ? Palette.selection-background : transparent;
+                                                        TouchArea {
+                                                            clicked => { root.snapshot-selected(index); }
+                                                        }
+                                                        VerticalLayout {
+                                                            padding: 6px;
+                                                            spacing: 2px;
+                                                            Text {
+                                                                text: item.name;
+                                                                color: index == root.selected-snapshot ? Palette.selection-foreground : Palette.foreground;
+                                                                overflow: elide;
+                                                            }
+                                                            Text {
+                                                                text: item.summary;
+                                                                color: index == root.selected-snapshot ? Palette.selection-foreground : Palette.foreground;
+                                                                font-size: 12px;
+                                                                overflow: elide;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Panel {
+                                            horizontal-stretch: 1;
+                                            VerticalLayout {
+                                                padding: 10px;
+                                                spacing: 8px;
+                                                SectionTitle { text: "Snapshot details"; }
+                                                if root.snapshot-details.length == 0: MutedText {
+                                                    text: "Select a snapshot to inspect disks, memory, and state.";
+                                                }
+                                                for entry in root.snapshot-details: DetailRow {
+                                                    label: entry.label;
+                                                    value: entry.value;
+                                                }
+                                                SectionTitle { text: "Create snapshot"; }
+                                                LineEdit {
+                                                    placeholder-text: "Snapshot name";
+                                                    text <=> root.snapshot-name;
+                                                    enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
+                                                }
+                                                LineEdit {
+                                                    placeholder-text: "Description";
+                                                    text <=> root.snapshot-description;
+                                                    enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
+                                                }
+                                                ComboBox {
+                                                    model: ["Internal snapshot", "External snapshot"];
+                                                    current-index <=> root.snapshot-kind-index;
+                                                    enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
+                                                }
+                                                CheckBox {
+                                                    text: "Include memory state";
+                                                    checked <=> root.snapshot-include-memory;
+                                                    enabled: root.snapshot-actions-enabled && root.snapshot-memory-available && !root.snapshot-busy;
+                                                }
+                                                LineEdit {
+                                                    placeholder-text: "New name for the selected snapshot";
+                                                    text <=> root.snapshot-rename;
+                                                    enabled: root.snapshot-rename-available && !root.snapshot-busy;
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Button {
+                                                        text: "Refresh";
+                                                        enabled: !root.snapshot-busy;
+                                                        clicked => { root.snapshot-refresh-requested(); }
+                                                    }
+                                                    Button {
+                                                        text: "Create";
+                                                        enabled: root.snapshot-actions-enabled && !root.snapshot-busy;
+                                                        clicked => { root.snapshot-create-requested(); }
+                                                    }
+                                                    Button {
+                                                        text: "Restore…";
+                                                        enabled: root.selected-snapshot >= 0 && !root.snapshot-busy;
+                                                        clicked => { root.snapshot-restore-requested(); }
+                                                    }
+                                                    Button {
+                                                        text: "Rename";
+                                                        enabled: root.snapshot-rename-available && !root.snapshot-busy;
+                                                        clicked => { root.snapshot-rename-requested(); }
+                                                    }
+                                                    Button {
+                                                        text: "Delete…";
+                                                        enabled: root.selected-snapshot >= 0 && !root.snapshot-busy;
+                                                        clicked => { root.snapshot-delete-requested(); }
+                                                    }
+                                                }
+                                                if root.snapshot-status != "": MutedText { text: root.snapshot-status; }
+                                                if root.snapshot-error != "": MutedText { text: root.snapshot-error; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Tab {
+                            title: "Logs";
+
+                            ScrollView {
+                                VerticalBox {
+                                    Panel {
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 8px;
+
+                                            SectionTitle {
+                                                text: "Machine log";
+                                            }
+
+                                            MutedText {
+                                                text: root.logs-placeholder;
+                                            }
+
+                                            MutedText {
+                                                text: "Hypervisor: " + root.hypervisor-status + " — " + root.hypervisor-detail;
+                                            }
+
+                                            if root.privilege-hint != "": MutedText {
+                                                text: root.privilege-hint;
+                                            }
+
+                                            for entry in root.recent-operations: DetailRow {
+                                                label: entry.label;
+                                                value: entry.value;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Palette.border;
+        }
+
+        Rectangle {
+            height: 32px;
+            background: Palette.alternate-background;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 16px;
+
+                Text {
+                    text: root.connection-uri;
+                    color: Palette.foreground;
+                    vertical-alignment: center;
+                    font-size: 12px;
+                }
+
+                Text {
+                    text: root.lifecycle-busy && root.operation-status != "" ? root.operation-status : root.status-line;
+                    color: Palette.foreground;
+                    opacity: 0.75;
+                    vertical-alignment: center;
+                    font-size: 12px;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: "DynamicGPU: " + root.dynamicgpu-status;
+                    color: Palette.foreground;
+                    opacity: 0.75;
+                    vertical-alignment: center;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+    }
+}

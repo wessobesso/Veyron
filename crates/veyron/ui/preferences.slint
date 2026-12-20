@@ -1,0 +1,340 @@
+import { Button, CheckBox, ComboBox, Palette } from "std-widgets.slint";
+import { MutedText, NavItem, Panel, SectionTitle } from "widgets.slint";
+
+export component PreferencesWindow inherits Window {
+    title: "Veyron Preferences";
+    preferred-width: 760px;
+    preferred-height: 520px;
+    min-width: 680px;
+    min-height: 460px;
+    background: Palette.background;
+
+    in-out property <int> category-index: 0;
+    in-out property <int> connection-index: 0;
+    in-out property <int> theme-index: 0;
+    in-out property <bool> compact-ui: false;
+    in-out property <bool> large-text: false;
+    in property <string> hypervisor-status: "";
+    in property <string> hypervisor-detail: "";
+    in property <string> privilege-hint: "";
+    in property <string> gpu-status: "";
+    in property <string> gpu-detail: "";
+    in property <string> dynamicgpu-status: "";
+    in property <string> dynamicgpu-detail: "";
+    in-out property <bool> automation-enabled: false;
+    in property <string> automation-status: "";
+    in property <string> automation-error: "";
+
+    callback connection-changed(int);
+    callback theme-changed(int);
+    callback appearance-changed();
+    callback automation-enabled-changed(bool);
+    callback run-startup-automation();
+    callback close-requested();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            Rectangle {
+                width: 180px;
+                background: Palette.alternate-background;
+
+                VerticalLayout {
+                    // Keeps the fixed rows from limiting the window height.
+                    alignment: start;
+                    padding-top: 12px;
+                    spacing: 2px;
+
+                    NavItem {
+                        text: "General";
+                        selected: root.category-index == 0;
+                        clicked => {
+                            root.category-index = 0;
+                        }
+                    }
+                    NavItem {
+                        text: "Display";
+                        selected: root.category-index == 1;
+                        clicked => {
+                            root.category-index = 1;
+                        }
+                    }
+                    NavItem {
+                        text: "GPU";
+                        selected: root.category-index == 2;
+                        clicked => {
+                            root.category-index = 2;
+                        }
+                    }
+                    NavItem {
+                        text: "Automation";
+                        selected: root.category-index == 3;
+                        clicked => {
+                            root.category-index = 3;
+                        }
+                    }
+                    NavItem {
+                        text: "About";
+                        selected: root.category-index == 4;
+                        clicked => {
+                            root.category-index = 4;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                background: Palette.border;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Palette.background;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    if root.category-index == 0: VerticalLayout {
+                        spacing: 12px;
+
+                        SectionTitle {
+                            text: "General";
+                            font-size: 18px;
+                        }
+
+                        MutedText {
+                            text: "Choose the libvirt connection used by the manager. Changing the selection reconnects and reloads the virtual machine list. Veyron never elevates privileges automatically.";
+                        }
+
+                        MutedText {
+                            text: root.privilege-hint;
+                        }
+
+                        Text {
+                            text: "Hypervisor connection";
+                            color: Palette.foreground;
+                        }
+
+                        ComboBox {
+                            model: ["qemu:///session", "qemu:///system"];
+                            current-index <=> root.connection-index;
+                            selected(value) => {
+                                root.connection-changed(self.current-index);
+                            }
+                        }
+
+                        Panel {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                Text {
+                                    text: "Default machine folder";
+                                    color: Palette.foreground;
+                                    font-weight: 600;
+                                }
+                                MutedText {
+                                    text: "Not configured yet. Storage locations will be managed after VM operations are implemented.";
+                                }
+                            }
+                        }
+
+                        Panel {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                Text {
+                                    text: "Hypervisor status";
+                                    color: Palette.foreground;
+                                    font-weight: 600;
+                                }
+                                MutedText {
+                                    text: root.hypervisor-status + " — " + root.hypervisor-detail;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.category-index == 1: VerticalLayout {
+                        spacing: 12px;
+
+                        SectionTitle {
+                            text: "Display";
+                            font-size: 18px;
+                        }
+
+                        MutedText {
+                            text: "Theme changes apply immediately to the manager and this window.";
+                        }
+
+                        Text {
+                            text: "Color theme";
+                            color: Palette.foreground;
+                        }
+
+                        ComboBox {
+                            model: ["Use system theme", "Light", "Dark"];
+                            current-index <=> root.theme-index;
+                            selected(value) => {
+                                root.theme-changed(self.current-index);
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Compact toolbar";
+                            checked <=> root.compact-ui;
+                            toggled => { root.appearance-changed(); }
+                        }
+                        CheckBox {
+                            text: "Larger inventory text";
+                            checked <=> root.large-text;
+                            toggled => { root.appearance-changed(); }
+                        }
+                    }
+
+                    if root.category-index == 2: VerticalLayout {
+                        spacing: 12px;
+
+                        SectionTitle {
+                            text: "GPU";
+                            font-size: 18px;
+                        }
+
+                        MutedText {
+                            text: "GPU inventory and assignment are not active yet. DynamicGPU remains an optional external integration and is not contacted by this window.";
+                        }
+
+                        Panel {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                Text {
+                                    text: "GPU manager";
+                                    color: Palette.foreground;
+                                    font-weight: 600;
+                                }
+                                MutedText {
+                                    text: root.gpu-status + " — " + root.gpu-detail;
+                                }
+                            }
+                        }
+
+                        Panel {
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                Text {
+                                    text: "DynamicGPU";
+                                    color: Palette.foreground;
+                                    font-weight: 600;
+                                }
+                                MutedText {
+                                    text: root.dynamicgpu-status + " — " + root.dynamicgpu-detail;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.category-index == 3: VerticalLayout {
+                        spacing: 12px;
+
+                        SectionTitle {
+                            text: "Automation";
+                            font-size: 18px;
+                        }
+
+                        MutedText {
+                            text: "Automatic startup and shutdown stay disabled until you enable them here. Per-VM order, delays, and hooks are configured in virtual machine settings.";
+                        }
+
+                        CheckBox {
+                            text: "Enable VM automation";
+                            checked <=> root.automation-enabled;
+                            toggled => { root.automation-enabled-changed(self.checked); }
+                        }
+
+                        Button {
+                            text: "Run startup automation now";
+                            enabled: root.automation-enabled;
+                            clicked => { root.run-startup-automation(); }
+                        }
+
+                        if root.automation-status != "": MutedText { text: root.automation-status; }
+                        if root.automation-error != "": Text {
+                            text: root.automation-error;
+                            color: #da3633;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.category-index == 4: VerticalLayout {
+                        spacing: 12px;
+
+                        SectionTitle {
+                            text: "About";
+                            font-size: 18px;
+                        }
+
+                        Text {
+                            text: "Veyron 0.1.0";
+                            color: Palette.foreground;
+                            font-size: 16px;
+                            font-weight: 600;
+                        }
+
+                        MutedText {
+                            text: "Open-source Linux desktop virtualization manager.";
+                        }
+
+                        MutedText {
+                            text: "Copyright (C) Veyron contributors. This program is free software under the GNU GPL version 3 or later. It comes with ABSOLUTELY NO WARRANTY.";
+                        }
+
+                        MutedText {
+                            text: "The graphical interface uses Slint under the GNU GPLv3. DynamicGPU is a separate proprietary project and is not part of Veyron.";
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Palette.border;
+        }
+
+        HorizontalLayout {
+            padding: 12px;
+            alignment: end;
+
+            Button {
+                text: "Close";
+                clicked => {
+                    root.close-requested();
+                }
+            }
+        }
+    }
+}

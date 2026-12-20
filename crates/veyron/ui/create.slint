@@ -1,0 +1,373 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    Palette,
+    ProgressIndicator,
+    ScrollView,
+    SpinBox,
+} from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { DetailRow, MutedText, NavItem, Panel, SectionTitle } from "widgets.slint";
+
+export component CreateWindow inherits Window {
+    title: "Create Virtual Machine";
+    preferred-width: 860px;
+    preferred-height: 640px;
+    min-width: 760px;
+    min-height: 560px;
+    background: Palette.background;
+
+    in-out property <int> step: 0;
+    in-out property <int> theme-index: 0;
+    in-out property <string> vm-name: "";
+    in-out property <int> os-index: 1;
+    in-out property <string> description: "";
+    in-out property <bool> use-iso: false;
+    in-out property <string> iso-path: "";
+    in-out property <int> vcpus: 2;
+    in-out property <int> memory-mib: 4096;
+    in-out property <int> disk-gib: 32;
+    in-out property <int> disk-format-index: 0;
+    in-out property <int> firmware-index: 1;
+    in-out property <int> chipset-index: 0;
+    in-out property <int> network-index: 0;
+    in-out property <string> bridge-name: "br0";
+    in-out property <int> display-index: 0;
+    in-out property <bool> audio-enabled: true;
+    in-out property <int> gpu-index: 0;
+    in-out property <string> pci-devices: "";
+    in-out property <bool> confirmed: false;
+    in property <string> step-title: "Name and operating system";
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+    in property <bool> busy: false;
+    in property <[DetailEntry]> review-entries: [];
+    in property <string> connection-uri: "qemu:///session";
+
+    callback step-selected(int);
+    callback back-requested();
+    callback next-requested();
+    callback create-requested();
+    callback close-requested();
+    callback draft-changed();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            Rectangle {
+                width: 220px;
+                background: Palette.alternate-background;
+
+                VerticalLayout {
+                    // Keeps the fixed rows from limiting the window height.
+                    alignment: start;
+                    padding-top: 12px;
+                    spacing: 2px;
+
+                    NavItem { text: "1. Name and OS"; selected: root.step == 0; clicked => { root.step-selected(0); } }
+                    NavItem { text: "2. Installation media"; selected: root.step == 1; clicked => { root.step-selected(1); } }
+                    NavItem { text: "3. CPU and memory"; selected: root.step == 2; clicked => { root.step-selected(2); } }
+                    NavItem { text: "4. Virtual disk"; selected: root.step == 3; clicked => { root.step-selected(3); } }
+                    NavItem { text: "5. Firmware and chipset"; selected: root.step == 4; clicked => { root.step-selected(4); } }
+                    NavItem { text: "6. Network"; selected: root.step == 5; clicked => { root.step-selected(5); } }
+                    NavItem { text: "7. Display and audio"; selected: root.step == 6; clicked => { root.step-selected(6); } }
+                    NavItem { text: "8. GPU assignment"; selected: root.step == 7; clicked => { root.step-selected(7); } }
+                    NavItem { text: "9. Review"; selected: root.step == 8; clicked => { root.step-selected(8); } }
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                background: Palette.border;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Palette.background;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    SectionTitle {
+                        text: root.step-title;
+                        font-size: 18px;
+                    }
+
+                    MutedText {
+                        text: "Connection: " + root.connection-uri + ". The new machine stays powered off after it is defined.";
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            spacing: 12px;
+                            padding-right: 8px;
+
+                            if root.step == 0: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Virtual machine name"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.vm-name;
+                                    placeholder-text: "linux-guest";
+                                    edited(text) => { root.draft-changed(); }
+                                }
+                                Text { text: "Operating system"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["Windows", "Linux", "Other"];
+                                    current-index <=> root.os-index;
+                                    selected(value) => { root.draft-changed(); }
+                                }
+                                Text { text: "Description"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.description;
+                                    placeholder-text: "Optional description";
+                                    edited(text) => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.step == 1: VerticalLayout {
+                                spacing: 10px;
+                                CheckBox {
+                                    text: "Attach an installation ISO";
+                                    checked <=> root.use-iso;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                Text { text: "ISO path"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.iso-path;
+                                    placeholder-text: "/home/user/Downloads/install.iso";
+                                    enabled: root.use-iso;
+                                    edited(text) => { root.draft-changed(); }
+                                }
+                                MutedText {
+                                    text: "The ISO is attached as read-only optical media. Leave this step empty to install later.";
+                                }
+                            }
+
+                            if root.step == 2: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Processors"; color: Palette.foreground; }
+                                SpinBox {
+                                    minimum: 1;
+                                    maximum: 64;
+                                    value <=> root.vcpus;
+                                    edited(value) => { root.draft-changed(); }
+                                }
+                                Text { text: "Memory (MiB)"; color: Palette.foreground; }
+                                SpinBox {
+                                    minimum: 256;
+                                    maximum: 262144;
+                                    value <=> root.memory-mib;
+                                    edited(value) => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.step == 3: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Disk size (GiB)"; color: Palette.foreground; }
+                                SpinBox {
+                                    minimum: 1;
+                                    maximum: 2048;
+                                    value <=> root.disk-gib;
+                                    edited(value) => { root.draft-changed(); }
+                                }
+                                Text { text: "Disk format"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["qcow2", "raw"];
+                                    current-index <=> root.disk-format-index;
+                                    selected(value) => { root.draft-changed(); }
+                                }
+                                MutedText {
+                                    text: "A new disk is created through libvirt storage. Existing volumes are left unchanged.";
+                                }
+                            }
+
+                            if root.step == 4: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Firmware"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["BIOS", "UEFI", "UEFI with Secure Boot"];
+                                    current-index <=> root.firmware-index;
+                                    selected(value) => { root.draft-changed(); }
+                                }
+                                Text { text: "Chipset"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["Q35", "i440FX"];
+                                    current-index <=> root.chipset-index;
+                                    selected(value) => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.step == 5: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Network attachment"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["NAT", "Isolated", "Bridged"];
+                                    current-index <=> root.network-index;
+                                    selected(value) => { root.draft-changed(); }
+                                }
+                                Text { text: "Bridge name"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.bridge-name;
+                                    enabled: root.network-index == 2;
+                                    edited(text) => { root.draft-changed(); }
+                                }
+                                MutedText {
+                                    text: "Session VMs use user-mode networking for NAT. System VMs use the default libvirt network when it is available.";
+                                }
+                            }
+
+                            if root.step == 6: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "Display"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["SPICE", "VNC", "None"];
+                                    current-index <=> root.display-index;
+                                    selected(value) => { root.draft-changed(); }
+                                }
+                                CheckBox {
+                                    text: "Enable audio";
+                                    checked <=> root.audio-enabled;
+                                    toggled => { root.draft-changed(); }
+                                }
+                            }
+
+                            if root.step == 7: VerticalLayout {
+                                spacing: 10px;
+                                Text { text: "GPU assignment"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: [
+                                        "Emulated graphics",
+                                        "Permanent physical GPU passthrough",
+                                        "Dynamic GPU passthrough through DynamicGPU",
+                                    ];
+                                    current-index <=> root.gpu-index;
+                                    selected(value) => { root.draft-changed(); }
+                                }
+                                Text { text: "Host PCI addresses"; color: Palette.foreground; }
+                                LineEdit {
+                                    text <=> root.pci-devices;
+                                    placeholder-text: "0000:02:00.0, 0000:02:00.1";
+                                    enabled: root.gpu-index != 0;
+                                    edited(text) => { root.draft-changed(); }
+                                }
+                                MutedText {
+                                    text: "The selected GPU mode is stored on the virtual machine. Device binding and DynamicGPU communication stay deferred.";
+                                }
+                            }
+
+                            if root.step == 8: VerticalLayout {
+                                spacing: 10px;
+                                Panel {
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 2px;
+                                        for entry in root.review-entries: DetailRow {
+                                            label: entry.label;
+                                            value: entry.value;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.step == 8: CheckBox {
+                        text: "I confirm creation of a new disk and a powered-off virtual machine.";
+                        checked <=> root.confirmed;
+                        toggled => { root.draft-changed(); }
+                    }
+
+                    if root.busy: ProgressIndicator {
+                        indeterminate: true;
+                    }
+
+                    if root.status-text != "": MutedText {
+                        text: root.status-text;
+                    }
+
+                    if root.error-text != "": Text {
+                        text: root.error-text;
+                        color: #da3633;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Palette.border;
+        }
+
+        Rectangle {
+            min-height: 56px;
+            max-height: 56px;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                Button {
+                    text: "Cancel";
+                    enabled: !root.busy;
+                    min-height: 32px;
+                    max-height: 32px;
+                    vertical-stretch: 0;
+                    clicked => { root.close-requested(); }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Button {
+                    text: "Back";
+                    enabled: root.step > 0 && !root.busy;
+                    min-height: 32px;
+                    max-height: 32px;
+                    vertical-stretch: 0;
+                    clicked => { root.back-requested(); }
+                }
+                Button {
+                    text: "Next";
+                    enabled: root.step < 8 && !root.busy;
+                    min-height: 32px;
+                    max-height: 32px;
+                    vertical-stretch: 0;
+                    clicked => { root.next-requested(); }
+                }
+                Button {
+                    text: "Create";
+                    enabled: root.step == 8 && root.confirmed && !root.busy;
+                    min-height: 32px;
+                    max-height: 32px;
+                    vertical-stretch: 0;
+                    clicked => { root.create-requested(); }
+                }
+            }
+        }
+    }
+}

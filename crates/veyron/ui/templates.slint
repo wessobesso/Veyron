@@ -1,0 +1,284 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    ListView,
+    Palette,
+    ScrollView,
+    SpinBox,
+} from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+export component TemplatesWindow inherits Window {
+    title: "Virtual Machine Templates";
+    preferred-width: 980px;
+    preferred-height: 760px;
+    min-width: 860px;
+    min-height: 640px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <[string]> template-names: [];
+    in-out property <int> selected-index: -1;
+    in property <string> selected-vm-name: "";
+    in property <bool> has-selected-vm: false;
+    in-out property <string> save-name: "";
+    in-out property <string> save-workload: "general";
+    in-out property <string> name: "";
+    in-out property <string> description: "";
+    in-out property <string> os-type: "other";
+    in-out property <string> workload: "general";
+    in-out property <int> firmware-index: 0;
+    in-out property <int> chipset-index: 0;
+    in-out property <int> sockets: 1;
+    in-out property <int> cores: 2;
+    in-out property <int> threads: 1;
+    in-out property <int> memory-mib: 2048;
+    in-out property <int> disk-size-gib: 32;
+    in-out property <int> disk-format-index: 0;
+    in-out property <int> disk-bus-index: 0;
+    in-out property <int> network-attachment-index: 0;
+    in-out property <int> network-model-index: 0;
+    in-out property <string> network-source: "";
+    in-out property <int> usb-index: 2;
+    in-out property <bool> audio-enabled: true;
+    in-out property <bool> tpm-device: false;
+    in-out property <int> display-index: 0;
+    in-out property <string> create-name: "";
+    in-out property <bool> create-confirmed: false;
+    in-out property <bool> delete-confirmed: false;
+    in property <[DetailEntry]> review-entries: [];
+    in property <bool> busy: false;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+
+    callback template-selected(int);
+    callback save-from-vm();
+    callback save-template();
+    callback create-from-template();
+    callback delete-template();
+    callback refresh-requested();
+    callback close-requested();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        SectionTitle {
+            text: "Templates";
+            font-size: 20px;
+        }
+
+        MutedText {
+            text: "Templates store reusable defaults independently of libvirt domains. TPM state, NVRAM contents, credentials, and disk images are never stored.";
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            vertical-stretch: 1;
+
+            Panel {
+                width: 240px;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    SectionTitle { text: "Saved templates"; }
+                    ListView {
+                        for name[index] in root.template-names: Rectangle {
+                            height: 28px;
+                            background: index == root.selected-index ? Palette.accent-background : transparent;
+                            TouchArea {
+                                clicked => { root.template-selected(index); }
+                            }
+                            Text {
+                                text: name;
+                                color: Palette.foreground;
+                                vertical-alignment: center;
+                                x: 8px;
+                            }
+                        }
+                    }
+                    Button {
+                        text: "Refresh";
+                        enabled: !root.busy;
+                        clicked => { root.refresh-requested(); }
+                    }
+                }
+            }
+
+            ScrollView {
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Panel {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            SectionTitle { text: "Save from selected virtual machine"; }
+                            MutedText { text: root.has-selected-vm ? ("Source: " + root.selected-vm-name) : "Select a virtual machine in the manager first."; }
+                            Text { text: "Template name"; color: Palette.foreground; }
+                            LineEdit { text <=> root.save-name; enabled: !root.busy; }
+                            Text { text: "Workload"; color: Palette.foreground; }
+                            LineEdit { text <=> root.save-workload; enabled: !root.busy; }
+                            Button {
+                                text: "Save as template";
+                                enabled: !root.busy && root.has-selected-vm;
+                                clicked => { root.save-from-vm(); }
+                            }
+                        }
+                    }
+
+                    Panel {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            SectionTitle { text: "Edit template defaults"; }
+                            Text { text: "Name"; color: Palette.foreground; }
+                            LineEdit { text <=> root.name; enabled: !root.busy; }
+                            Text { text: "Description"; color: Palette.foreground; }
+                            LineEdit { text <=> root.description; enabled: !root.busy; }
+                            Text { text: "Operating system"; color: Palette.foreground; }
+                            LineEdit { text <=> root.os-type; enabled: !root.busy; }
+                            Text { text: "Workload"; color: Palette.foreground; }
+                            LineEdit { text <=> root.workload; enabled: !root.busy; }
+                            Text { text: "Firmware"; color: Palette.foreground; }
+                            ComboBox {
+                                model: ["BIOS", "UEFI", "UEFI with Secure Boot"];
+                                current-index <=> root.firmware-index;
+                                enabled: !root.busy;
+                            }
+                            Text { text: "Chipset"; color: Palette.foreground; }
+                            ComboBox {
+                                model: ["Q35", "i440FX"];
+                                current-index <=> root.chipset-index;
+                                enabled: !root.busy;
+                            }
+                            Text { text: "Sockets / cores / threads"; color: Palette.foreground; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SpinBox { value <=> root.sockets; minimum: 1; maximum: 16; enabled: !root.busy; }
+                                SpinBox { value <=> root.cores; minimum: 1; maximum: 64; enabled: !root.busy; }
+                                SpinBox { value <=> root.threads; minimum: 1; maximum: 16; enabled: !root.busy; }
+                            }
+                            Text { text: "Memory (MiB)"; color: Palette.foreground; }
+                            SpinBox { value <=> root.memory-mib; minimum: 256; maximum: 1048576; enabled: !root.busy; }
+                            Text { text: "Disk size (GiB)"; color: Palette.foreground; }
+                            SpinBox { value <=> root.disk-size-gib; minimum: 1; maximum: 16384; enabled: !root.busy; }
+                            Text { text: "Disk format and bus"; color: Palette.foreground; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ComboBox {
+                                    model: ["qcow2", "raw"];
+                                    current-index <=> root.disk-format-index;
+                                    enabled: !root.busy;
+                                }
+                                ComboBox {
+                                    model: ["virtio", "sata", "scsi", "ide", "NVMe (virtual)"];
+                                    current-index <=> root.disk-bus-index;
+                                    enabled: !root.busy;
+                                }
+                            }
+                            Text { text: "Network"; color: Palette.foreground; }
+                            ComboBox {
+                                model: ["NAT", "Bridged", "Host-only", "Isolated"];
+                                current-index <=> root.network-attachment-index;
+                                enabled: !root.busy;
+                            }
+                            ComboBox {
+                                model: ["virtio", "e1000", "rtl8139"];
+                                current-index <=> root.network-model-index;
+                                enabled: !root.busy;
+                            }
+                            LineEdit { text <=> root.network-source; enabled: !root.busy; }
+                            Text { text: "USB controller"; color: Palette.foreground; }
+                            ComboBox {
+                                model: ["None", "USB 2", "USB 3"];
+                                current-index <=> root.usb-index;
+                                enabled: !root.busy;
+                            }
+                            CheckBox { text: "Audio"; checked <=> root.audio-enabled; enabled: !root.busy; }
+                            CheckBox { text: "TPM device without stored secrets"; checked <=> root.tpm-device; enabled: !root.busy; }
+                            Text { text: "Display"; color: Palette.foreground; }
+                            ComboBox {
+                                model: ["SPICE", "VNC", "None"];
+                                current-index <=> root.display-index;
+                                enabled: !root.busy;
+                            }
+                            Button {
+                                text: "Save template changes";
+                                enabled: !root.busy && root.selected-index >= 0;
+                                clicked => { root.save-template(); }
+                            }
+                        }
+                    }
+
+                    Panel {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            SectionTitle { text: "Create a virtual machine from this template"; }
+                            for entry in root.review-entries: DetailRow {
+                                label: entry.label;
+                                value: entry.value;
+                            }
+                            Text { text: "New virtual machine name"; color: Palette.foreground; }
+                            LineEdit { text <=> root.create-name; enabled: !root.busy; }
+                            CheckBox {
+                                text: "I confirm a new disk and virtual machine definition will be created.";
+                                checked <=> root.create-confirmed;
+                                enabled: !root.busy;
+                            }
+                            Button {
+                                text: "Create from template";
+                                enabled: !root.busy && root.create-confirmed && root.selected-index >= 0;
+                                clicked => { root.create-from-template(); }
+                            }
+                            CheckBox {
+                                text: "I confirm deleting this template.";
+                                checked <=> root.delete-confirmed;
+                                enabled: !root.busy;
+                            }
+                            Button {
+                                text: "Delete template";
+                                enabled: !root.busy && root.delete-confirmed && root.selected-index >= 0;
+                                clicked => { root.delete-template(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.error-text != "": Text {
+            text: root.error-text;
+            color: #da3633;
+            wrap: word-wrap;
+        }
+        if root.status-text != "": MutedText { text: root.status-text; }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Close";
+                clicked => { root.close-requested(); }
+            }
+        }
+    }
+}

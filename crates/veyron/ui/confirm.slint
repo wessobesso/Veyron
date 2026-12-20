@@ -1,0 +1,92 @@
+import { Button, CheckBox, Palette } from "std-widgets.slint";
+import { MutedText, SectionTitle } from "widgets.slint";
+
+export component ConfirmWindow inherits Window {
+    title: root.heading;
+    preferred-width: 520px;
+    preferred-height: 300px;
+    min-width: 420px;
+    min-height: 240px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <string> vm-name: "";
+    in property <string> heading: "Force stop " + root.vm-name + "?";
+    in property <string> body: "Force stop immediately powers off the virtual machine. Unsaved guest work can be lost.";
+    in property <string> note: "This does not change the virtual machine definition or disk contents.";
+    in property <string> confirm-label: "Force Stop";
+    in property <bool> show-delete-storage: false;
+    in property <string> delete-storage-label: "Delete selected storage";
+    in-out property <bool> delete-storage: false;
+
+    callback confirmed();
+    callback cancelled();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            SectionTitle {
+                text: root.heading;
+                font-size: 18px;
+            }
+
+            MutedText {
+                text: root.body;
+            }
+
+            MutedText {
+                text: root.note;
+            }
+
+            if root.show-delete-storage: CheckBox {
+                text: root.delete-storage-label;
+                checked <=> root.delete-storage;
+            }
+
+            MutedText {
+                text: "Press Escape to cancel. Confirmation is required before this action runs.";
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "Cancel";
+                    accessible-label: "Cancel confirmation";
+                    clicked => { root.cancelled(); }
+                }
+                Button {
+                    text: root.confirm-label;
+                    accessible-label: root.confirm-label;
+                    clicked => { root.confirmed(); }
+                }
+            }
+        }
+    }
+}

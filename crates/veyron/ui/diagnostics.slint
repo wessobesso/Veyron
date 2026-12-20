@@ -1,0 +1,99 @@
+import { Button, Palette, ScrollView } from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { EmptyState, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+export component DiagnosticsWindow inherits Window {
+    title: "System Compatibility";
+    preferred-width: 780px;
+    preferred-height: 620px;
+    min-width: 640px;
+    min-height: 480px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <bool> busy: false;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+    in property <string> export-path: "";
+    in property <[DetailEntry]> checks: [];
+    in property <string> report-text: "";
+
+    callback refresh-requested();
+    callback export-requested();
+    callback close-requested();
+
+    changed theme-index => { root.apply-theme(); }
+    init => { root.apply-theme(); }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            SectionTitle {
+                text: "System compatibility";
+                font-size: 20px;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "Refresh";
+                enabled: !root.busy;
+                clicked => { root.refresh-requested(); }
+            }
+            Button {
+                text: "Export report…";
+                enabled: !root.busy && root.report-text != "";
+                clicked => { root.export-requested(); }
+            }
+            Button {
+                text: "Close";
+                clicked => { root.close-requested(); }
+            }
+        }
+
+        MutedText {
+            text: "This report is read-only. It does not change virtual machines, disks, networking, GPU bindings, or host services.";
+        }
+
+        if root.checks.length == 0: EmptyState {
+            title: "No report yet";
+            body: "Refresh to detect QEMU, KVM, libvirt, OVMF, viewers, CPU virtualization, and available backends.";
+        }
+
+        if root.checks.length > 0: Panel {
+            vertical-stretch: 1;
+            ScrollView {
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    for check in root.checks: VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: check.label;
+                            color: Palette.foreground;
+                            font-weight: 600;
+                        }
+                        MutedText { text: check.value; }
+                    }
+                }
+            }
+        }
+
+        MutedText { text: root.status-text; }
+        if root.export-path != "": MutedText {
+            text: "Last export: " + root.export-path;
+        }
+        Text {
+            text: root.error-text;
+            color: #b42318;
+            wrap: word-wrap;
+        }
+    }
+}

@@ -1,0 +1,405 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    LineEdit,
+    ListView,
+    Palette,
+    ScrollView,
+    SpinBox,
+} from "std-widgets.slint";
+import { DetailEntry } from "types.slint";
+import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
+
+export component StorageWindow inherits Window {
+    title: "Storage Management";
+    preferred-width: 1240px;
+    preferred-height: 860px;
+    min-width: 1100px;
+    min-height: 760px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    in property <string> connection-uri: "qemu:///session";
+    in property <string> vm-name: "";
+    in property <bool> vm-selected: false;
+    in property <bool> editable: false;
+    in property <bool> live-editable: false;
+    in property <bool> busy: false;
+    in property <string> status-text: "";
+    in property <string> error-text: "";
+    in property <[DetailEntry]> pool-entries: [];
+    in property <[DetailEntry]> volume-entries: [];
+    in property <[DetailEntry]> disk-entries: [];
+    in property <[DetailEntry]> optical-entries: [];
+    in property <[DetailEntry]> host-nvme-entries: [];
+    in-out property <int> selected-pool: -1;
+    in-out property <int> selected-volume: -1;
+    in-out property <int> selected-disk: -1;
+    in-out property <int> selected-optical: -1;
+    in-out property <string> volume-name: "";
+    in-out property <int> volume-size-gib: 8;
+    in-out property <int> volume-format-index: 0;
+    in-out property <int> resize-size-gib: 16;
+    in-out property <bool> create-confirmed: false;
+    in-out property <int> disk-bus-index: 0;
+    in-out property <int> cd-bus-index: 0;
+    in-out property <string> iso-path: "";
+    in property <string> attached-media: "No installation media attached.";
+
+    callback pool-selected(int);
+    callback volume-selected(int);
+    callback disk-selected(int);
+    callback optical-selected(int);
+    callback refresh-requested();
+    callback create-volume();
+    callback resize-volume();
+    callback delete-volume();
+    callback attach-volume();
+    callback attach-new-disk();
+    callback detach-disk();
+    callback add-cdrom();
+    callback remove-cdrom();
+    callback browse-iso();
+    callback attach-iso();
+    callback detach-iso();
+    callback close-requested();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            SectionTitle {
+                text: "Storage";
+                font-size: 20px;
+            }
+            MutedText {
+                text: root.connection-uri;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "Refresh";
+                enabled: !root.busy;
+                clicked => { root.refresh-requested(); }
+            }
+            Button {
+                text: "Close";
+                clicked => { root.close-requested(); }
+            }
+        }
+
+        MutedText {
+            text: root.vm-selected
+                ? ("Selected virtual machine: " + root.vm-name)
+                : "Select a virtual machine to attach or detach disks and optical media.";
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            vertical-stretch: 1;
+
+            Panel {
+                width: 340px;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    SectionTitle { text: "Storage pools"; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for entry[index] in root.pool-entries: Rectangle {
+                            height: 72px;
+                            background: index == root.selected-pool ? Palette.selection-background : transparent;
+                            TouchArea {
+                                clicked => { root.pool-selected(index); }
+                            }
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 2px;
+                                Text {
+                                    text: entry.label;
+                                    color: index == root.selected-pool ? Palette.selection-foreground : Palette.foreground;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: entry.value;
+                                    color: index == root.selected-pool ? Palette.selection-foreground : Palette.foreground;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    SectionTitle { text: "Volumes"; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for entry[index] in root.volume-entries: Rectangle {
+                            height: 72px;
+                            background: index == root.selected-volume ? Palette.selection-background : transparent;
+                            TouchArea {
+                                clicked => { root.volume-selected(index); }
+                            }
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 2px;
+                                Text {
+                                    text: entry.label;
+                                    color: index == root.selected-volume ? Palette.selection-foreground : Palette.foreground;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: entry.value;
+                                    color: index == root.selected-volume ? Palette.selection-foreground : Palette.foreground;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                width: 360px;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    SectionTitle { text: "Virtual machine storage"; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 6px;
+                            MutedText { text: "Disks"; }
+                            for entry[index] in root.disk-entries: Rectangle {
+                                height: 78px;
+                                background: index == root.selected-disk ? Palette.selection-background : transparent;
+                                TouchArea {
+                                    clicked => { root.disk-selected(index); }
+                                }
+                                VerticalLayout {
+                                    padding: 6px;
+                                    Text {
+                                        text: entry.label;
+                                        color: index == root.selected-disk ? Palette.selection-foreground : Palette.foreground;
+                                    }
+                                    Text {
+                                        text: entry.value;
+                                        color: index == root.selected-disk ? Palette.selection-foreground : Palette.foreground;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            MutedText { text: "Physical host NVMe (read only)"; }
+                            MutedText {
+                                text: "These are physical host namespaces. Veyron never assigns them to guests; choose NVMe (virtual) to use a file-backed VM disk with an emulated NVMe controller.";
+                                wrap: word-wrap;
+                            }
+                            if root.host-nvme-entries.length == 0: MutedText {
+                                text: "No physical host NVMe namespaces discovered.";
+                            }
+                            for entry in root.host-nvme-entries: DetailRow {
+                                label: entry.label;
+                                value: entry.value;
+                            }
+                            MutedText { text: "CD/DVD drives"; }
+                            MutedText { text: root.attached-media; }
+                            for entry[index] in root.optical-entries: Rectangle {
+                                height: 78px;
+                                background: index == root.selected-optical ? Palette.selection-background : transparent;
+                                TouchArea {
+                                    clicked => { root.optical-selected(index); }
+                                }
+                                VerticalLayout {
+                                    padding: 6px;
+                                    Text {
+                                        text: entry.label;
+                                        color: index == root.selected-optical ? Palette.selection-foreground : Palette.foreground;
+                                    }
+                                    Text {
+                                        text: entry.value;
+                                        color: index == root.selected-optical ? Palette.selection-foreground : Palette.foreground;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    SectionTitle { text: "Create volume"; }
+                    LineEdit {
+                        placeholder-text: "volume name";
+                        text <=> root.volume-name;
+                        enabled: !root.busy;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ComboBox {
+                            model: ["qcow2", "raw"];
+                            current-index <=> root.volume-format-index;
+                            enabled: !root.busy;
+                        }
+                        SpinBox {
+                            minimum: 1;
+                            maximum: 16384;
+                            value <=> root.volume-size-gib;
+                            enabled: !root.busy;
+                        }
+                    }
+                    CheckBox {
+                        text: "Confirm create. Existing volumes stay untouched.";
+                        checked <=> root.create-confirmed;
+                        enabled: !root.busy;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Create";
+                            enabled: !root.busy && root.create-confirmed;
+                            clicked => { root.create-volume(); }
+                        }
+                        SpinBox {
+                            minimum: 1;
+                            maximum: 16384;
+                            value <=> root.resize-size-gib;
+                            enabled: !root.busy;
+                        }
+                        Button {
+                            text: "Resize";
+                            enabled: !root.busy && root.selected-volume >= 0;
+                            clicked => { root.resize-volume(); }
+                        }
+                        Button {
+                            text: "Delete…";
+                            enabled: !root.busy && root.selected-volume >= 0;
+                            clicked => { root.delete-volume(); }
+                        }
+                    }
+                }
+            }
+
+            Panel {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    SectionTitle { text: "Attach to selected VM"; }
+                    ComboBox {
+                        model: ["virtio", "sata", "scsi", "ide", "NVMe (virtual)"];
+                        current-index <=> root.disk-bus-index;
+                        enabled: root.editable && !root.busy;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Attach selected volume";
+                            enabled: (root.editable || root.live-editable) && !root.busy && root.selected-volume >= 0;
+                            clicked => { root.attach-volume(); }
+                        }
+                        Button {
+                            text: "Create and attach";
+                            enabled: root.editable && !root.busy && root.create-confirmed;
+                            clicked => { root.attach-new-disk(); }
+                        }
+                        Button {
+                            text: "Detach disk";
+                            enabled: root.editable && !root.busy && root.selected-disk >= 0;
+                            clicked => { root.detach-disk(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ComboBox {
+                            model: ["sata", "scsi", "ide"];
+                            current-index <=> root.cd-bus-index;
+                            enabled: root.editable && !root.busy;
+                        }
+                        Button {
+                            text: "Add CD/DVD";
+                            enabled: root.editable && !root.busy;
+                            clicked => { root.add-cdrom(); }
+                        }
+                        Button {
+                            text: "Remove CD/DVD";
+                            enabled: root.editable && !root.busy && root.selected-optical >= 0;
+                            clicked => { root.remove-cdrom(); }
+                        }
+                    }
+                    LineEdit {
+                        placeholder-text: "ISO path";
+                        text <=> root.iso-path;
+                        enabled: !root.busy;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Browse ISO…";
+                            enabled: !root.busy;
+                            clicked => { root.browse-iso(); }
+                        }
+                        Button {
+                            text: "Attach ISO";
+                            enabled: root.editable && !root.busy && root.selected-optical >= 0;
+                            clicked => { root.attach-iso(); }
+                        }
+                        Button {
+                            text: "Eject ISO";
+                            enabled: root.editable && !root.busy && root.selected-optical >= 0;
+                            clicked => { root.detach-iso(); }
+                        }
+                    }
+                    MutedText {
+                        text: root.live-editable
+                            ? "Live attach is verified for existing regular-file VirtIO disks on i440fx guests. Create, detach, other buses, and optical changes require power off."
+                            : root.editable
+                                ? "Storage changes apply while the virtual machine is powered off. Detaching a disk leaves the volume in place."
+                                : "Power off the selected virtual machine to change disks or optical media.";
+                    }
+                }
+            }
+        }
+
+        MutedText { text: root.status-text; }
+        Text {
+            text: root.error-text;
+            color: #b42318;
+            wrap: word-wrap;
+        }
+    }
+}

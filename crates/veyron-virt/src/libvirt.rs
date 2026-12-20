@@ -1,0 +1,4765 @@
+use std::sync::Mutex;
+
+use veyron_core::error::{Error, Result};
+use veyron_core::ids::VmId;
+use veyron_core::network::{
+    ApplyNicChangesRequest, AttachNicRequest, CreateNetworkRequest, DeleteNetworkRequest,
+    DetachNicRequest, HostBridge, StartNetworkRequest, StopNetworkRequest, UpdateNetworkRequest,
+    UpdateNicRequest, VirtualNetworkSummary, VmNicInventory,
+};
+use veyron_core::status::{BackendKind, BackendReadiness};
+use veyron_core::storage::{
+    AddCdromRequest, AttachDiskRequest, AttachIsoRequest, CreateVolumeRequest, DeleteVolumeRequest,
+    DetachDiskRequest, DetachIsoRequest, RemoveCdromRequest, ResizeVolumeRequest,
+    StoragePoolSummary, StorageVolumeSummary, VmDiskInfo, VmStorageInventory,
+};
+use veyron_core::vm::config::VmConfig;
+use veyron_core::vm::console::ConsoleEndpoint;
+use veyron_core::vm::create::{VmCreateOutcome, VmCreateRequest};
+use veyron_core::vm::lifecycle::{require_transition, LifecycleOp};
+use veyron_core::vm::settings::{VmSettings, VmSettingsUpdate};
+use veyron_core::vm::state::{VmDetails, VmPowerState, VmSummary};
+use veyron_core::vm::VmManager;
+use virt::connect::Connect;
+use virt::domain::Domain;
+use virt::sys;
+
+use crate::console::parse_console_endpoint;
+use crate::domain_xml::render_domain_xml;
+use crate::error::map_virt_error;
+use crate::firmware::{
+    existing_nvram_path, host_hardware_capabilities, list_firmware_configs, resolve_firmware,
+};
+use crate::network::{
+    create_network as define_network, delete_network as undefine_network, get_network,
+    list_host_bridges, list_networks, start_network as activate_network,
+    stop_network as deactivate_network, update_network as redefine_network, vm_nics as domain_nics,
+};
+use crate::nic_xml::{
+    apply_nics, attach_nic as xml_attach_nic, detach_nic as xml_detach_nic,
+    update_nic as xml_update_nic,
+};
+use crate::settings_xml::{apply_settings, firmware_files_for_change, parse_settings};
+use crate::state::map_domain_state;
+use crate::storage::{
+    create_volume as create_pool_volume, delete_created_volume,
+    delete_volume as delete_pool_volume, ensure_disk_volume, inspect_path, list_pools,
+    list_volumes, require_path_exists, resize_volume, volume_domain_owners, volume_exists,
+    volume_used_by_any_domain,
+};
+use crate::storage_xml::{
+    add_cdrom as xml_add_cdrom, attach_disk as xml_attach_disk, attach_iso as xml_attach_iso,
+    detach_disk as xml_detach_disk, detach_iso as xml_detach_iso, remove_cdrom as xml_remove_cdrom,
+};
+use crate::usb::{enrich_assigned_usb, validate_usb_conflicts};
+use crate::xml::ParsedDomain;
+
+const LIST_FLAGS: sys::virConnectListAllDomainsFlags =
+    sys::VIR_CONNECT_LIST_DOMAINS_ACTIVE | sys::VIR_CONNECT_LIST_DOMAINS_INACTIVE;
+
+fn device_fragment<'a>(xml: &'a str, tag: &str, identity: &str) -> Result<&'a str> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let block = &rest[start..];
+        let Some(end) = block.find(&close).map(|end| end + close.len()) else {
+            return Err(Error::InvalidConfig(format!(
+                "incomplete {tag} XML while preparing a live update"
+            )));
+        };
+        let fragment = &block[..end];
+        if fragment.contains(identity) {
+            return Ok(fragment);
+        }
+        rest = &block[end..];
+    }
+    Err(Error::NotFound(format!(
+        "could not find {tag} device {identity} in domain XML"
+    )))
+}
+
+/// Best-effort compensation for a live disk attach that failed or did not
+/// appear in both views. Each side is changed and verified independently so
+/// the caller can report any remaining divergence accurately.
+fn compensate_live_disk_attach(domain: &Domain, fragment: &str, target: &str) -> String {
+    let mut results = Vec::new();
+    for (label, flags) in [("live", 0), ("persistent", sys::VIR_DOMAIN_AFFECT_CONFIG)] {
+        let xml = match domain.xml_desc(flags) {
+            Ok(xml) => xml,
+            Err(error) => {
+                results.push(format!("could not inspect {label} state ({})", error));
+                continue;
+            }
+        };
+        if device_fragment(&xml, "disk", target).is_err() {
+            results.push(format!("{label} device already absent"));
+            continue;
+        }
+        match domain.detach_device_flags(fragment, flags) {
+            Ok(()) => match domain.xml_desc(flags) {
+                Ok(updated) if device_fragment(&updated, "disk", target).is_err() => {
+                    results.push(format!("{label} device removed and verified"));
+                }
+                Ok(_) => results.push(format!("{label} device remains attached")),
+                Err(error) => results.push(format!(
+                    "{label} detach was accepted but verification failed ({error})"
+                )),
+            },
+            Err(error) => results.push(format!("{label} detach failed ({error})")),
+        }
+    }
+    results.join("; ")
+}
+
+/// Flags for reading a definition that will be defined again. Without
+/// `SECURE`, libvirt omits console passwords and redefining would erase them.
+/// XML read with these flags must not be logged or shown.
+const REDEFINE_XML_FLAGS: sys::virDomainXMLFlags =
+    sys::VIR_DOMAIN_XML_INACTIVE | sys::VIR_DOMAIN_XML_SECURE;
+
+/// How long a guest gets to release a hot-added NIC during compensation.
+const NIC_UNPLUG_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where a MAC address is currently present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NicPresence {
+    live_xml: bool,
+    qemu: bool,
+    persistent_xml: bool,
+}
+
+impl NicPresence {
+    const EVERYWHERE: Self = Self {
+        live_xml: true,
+        qemu: true,
+        persistent_xml: true,
+    };
+
+    /// Read all three views. `mac` must be lower case, as libvirt stores it.
+    /// QEMU is asked directly because libvirt's live XML alone does not prove
+    /// that the device exists.
+    fn read(domain: &Domain, mac: &str) -> Result<Self> {
+        let has_mac = |xml: &str| {
+            crate::nic_xml::parse_nics(xml)
+                .iter()
+                .any(|nic| nic.mac_address.eq_ignore_ascii_case(mac))
+        };
+        let live = domain
+            .xml_desc(0)
+            .map_err(|error| map_virt_error(error, "read live NIC configuration"))?;
+        let config = domain
+            .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+            .map_err(|error| map_virt_error(error, "read persistent NIC configuration"))?;
+        let devices = domain
+            .qemu_monitor_command("info network", sys::VIR_DOMAIN_QEMU_MONITOR_COMMAND_HMP)
+            .map_err(|error| map_virt_error(error, "read QEMU network devices"))?;
+        Ok(Self {
+            live_xml: has_mac(&live),
+            qemu: devices.to_ascii_lowercase().contains(mac),
+            persistent_xml: has_mac(&config),
+        })
+    }
+}
+
+impl std::fmt::Display for NicPresence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let word = |present| if present { "present" } else { "absent" };
+        write!(
+            f,
+            "live XML: {}, QEMU: {}, persistent XML: {}",
+            word(self.live_xml),
+            word(self.qemu),
+            word(self.persistent_xml)
+        )
+    }
+}
+
+fn attach_live_isolated_nic(
+    conn: &Connect,
+    domain: &Domain,
+    request: &AttachNicRequest,
+    session: bool,
+) -> Result<()> {
+    let state = LibvirtHypervisor::domain_state(domain)?;
+    veyron_core::network::require_running_nic_attach(state)?;
+    if !domain
+        .is_persistent()
+        .map_err(|error| map_virt_error(error, "read domain persistence"))?
+    {
+        return Err(Error::InvalidState(
+            "live NIC attachment requires a persistent virtual machine definition".into(),
+        ));
+    }
+    let original_live = domain
+        .xml_desc(0)
+        .map_err(|error| map_virt_error(error, "read live NIC configuration"))?;
+    let original_config = domain
+        .xml_desc(REDEFINE_XML_FLAGS)
+        .map_err(|error| map_virt_error(error, "read persistent NIC configuration"))?;
+    if ParsedDomain::parse(&original_config).chipset != veyron_core::vm::config::Chipset::Q35 {
+        return Err(Error::InvalidConfig(
+            "live isolated VirtIO NIC attachment is verified only for Q35 guests".into(),
+        ));
+    }
+    let macs = |xml: &str| {
+        let mut macs: Vec<String> = crate::nic_xml::parse_nics(xml)
+            .into_iter()
+            .map(|nic| nic.mac_address.to_ascii_lowercase())
+            .collect();
+        macs.sort();
+        macs
+    };
+    let existing = macs(&original_config);
+    if macs(&original_live) != existing {
+        return Err(Error::InvalidState(
+            "live and persistent NIC inventories already differ; refusing another live change"
+                .into(),
+        ));
+    }
+    // libvirt stores MAC addresses in lower case.
+    let mut mac_address = request.mac_address.trim().to_ascii_lowercase();
+    if existing.contains(&mac_address) && !mac_address.is_empty() {
+        return Err(Error::AlreadyExists(format!(
+            "MAC address {mac_address} is already used by this virtual machine"
+        )));
+    }
+    while mac_address.is_empty() || existing.contains(&mac_address) {
+        let [a, b, c] = rand::random::<[u8; 3]>();
+        mac_address = format!("52:54:00:{a:02x}:{b:02x}:{c:02x}");
+    }
+    if free_hotplug_ports(&original_live) == 0 {
+        return Err(Error::InvalidState(
+            "this virtual machine has no free PCIe hotplug port; power it off to add the network interface".into(),
+        ));
+    }
+    hotplug_isolated_nic(conn, domain, &original_config, &mac_address, session)
+}
+
+/// Count PCIe root ports that no device occupies in live domain XML.
+fn free_hotplug_ports(live_xml: &str) -> usize {
+    let mut ports = Vec::new();
+    let mut occupied = Vec::new();
+    for tag in live_xml
+        .split('<')
+        .filter_map(|rest| rest.split('>').next())
+    {
+        if tag.starts_with("controller ") && tag.contains("model='pcie-root-port'") {
+            ports.extend(tag_attribute(tag, "index").and_then(|value| value.parse::<u32>().ok()));
+        } else if tag.starts_with("address ") && tag.contains("type='pci'") {
+            occupied
+                .extend(tag_attribute(tag, "bus").and_then(|value| {
+                    u32::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+                }));
+        }
+    }
+    ports.iter().filter(|port| !occupied.contains(port)).count()
+}
+
+fn tag_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    tag.split(&format!(" {name}='")).nth(1)?.split('\'').next()
+}
+
+/// Persist, hotplug, and verify one NIC, or restore `original_config`.
+fn hotplug_isolated_nic(
+    conn: &Connect,
+    domain: &Domain,
+    original_config: &str,
+    mac_address: &str,
+    session: bool,
+) -> Result<()> {
+    let updated = xml_attach_nic(
+        original_config,
+        veyron_core::vm::config::NetworkAttachment::Isolated,
+        "",
+        veyron_core::vm::config::NetworkModel::Virtio,
+        mac_address,
+        session,
+    )?;
+    let fragment = device_fragment(&updated, "interface", mac_address)?.to_string();
+
+    // Persist first. If live hotplug or its verification fails, restore this
+    // exact inactive definition and attempt to remove any live partial device.
+    conn.define_domain_xml_flags(&updated, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+        .map_err(|error| map_virt_error(error, "save persistent isolated NIC"))?;
+    let outcome = domain
+        .attach_device_flags(&fragment, sys::VIR_DOMAIN_AFFECT_LIVE)
+        .map_err(|error| map_virt_error(error, "attach isolated NIC live"))
+        .and_then(|_| {
+            for nic in crate::nic_xml::parse_nics(&updated) {
+                let mac = nic.mac_address.to_ascii_lowercase();
+                let presence = NicPresence::read(domain, &mac)?;
+                if presence != NicPresence::EVERYWHERE {
+                    return Err(Error::Hypervisor(format!(
+                        "NIC {mac} did not verify ({presence})"
+                    )));
+                }
+            }
+            Ok(())
+        });
+    outcome.map_err(|error| {
+        let compensation =
+            compensate_live_nic_attach(conn, domain, original_config, &fragment, mac_address);
+        Error::Hypervisor(format!(
+            "live NIC attach failed: {error}; compensation: {compensation}"
+        ))
+    })
+}
+
+/// Undo a failed live attach and describe what was actually achieved.
+///
+/// The unplug request is asynchronous: libvirt accepts it before the guest has
+/// released the device, and a guest without a running OS never does. Removal
+/// is therefore claimed only after the device is gone from every view.
+fn compensate_live_nic_attach(
+    conn: &Connect,
+    domain: &Domain,
+    original_config: &str,
+    fragment: &str,
+    mac_address: &str,
+) -> String {
+    let config_result = conn
+        .define_domain_xml_flags(original_config, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+        .err()
+        .map(|error| format!("persistent restore failed ({error})"));
+    let attached = |presence: &NicPresence| presence.live_xml || presence.qemu;
+    let mut live_result = None;
+    if !matches!(NicPresence::read(domain, mac_address), Ok(presence) if !attached(&presence)) {
+        match domain.detach_device_flags(fragment, sys::VIR_DOMAIN_AFFECT_LIVE) {
+            Ok(_) => {
+                let deadline = std::time::Instant::now() + NIC_UNPLUG_WAIT;
+                while std::time::Instant::now() < deadline
+                    && !matches!(NicPresence::read(domain, mac_address), Ok(presence) if !attached(&presence))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            Err(error) => live_result = Some(format!("live detach failed ({error})")),
+        }
+    }
+    let mut report: Vec<String> = live_result.into_iter().chain(config_result).collect();
+    report.push(match NicPresence::read(domain, mac_address) {
+        Ok(presence) if !attached(&presence) && !presence.persistent_xml => {
+            "the NIC is absent from the running guest and the saved definition".into()
+        }
+        Ok(presence) => format!("the NIC was not fully removed ({presence})"),
+        Err(error) => format!("the remaining state could not be verified ({error})"),
+    });
+    report.join("; ")
+}
+
+/// libvirt adapter for QEMU/KVM domains.
+///
+/// Connections are opened with [`Connect::open`] so creation and lifecycle
+/// operations can run. GPU binding is not performed.
+pub struct LibvirtHypervisor {
+    inner: Mutex<Inner>,
+    /// Held for the whole of an operation that changes something, so changes
+    /// run one at a time. Reads do not wait for it.
+    changes: Mutex<()>,
+}
+
+struct Inner {
+    conn: Option<Connect>,
+    uri: Option<String>,
+    last_error: Option<ErrorSnapshot>,
+}
+
+#[derive(Clone)]
+struct ErrorSnapshot {
+    unavailable: bool,
+    reason: String,
+}
+
+impl Default for LibvirtHypervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LibvirtHypervisor {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                conn: None,
+                uri: None,
+                last_error: None,
+            }),
+            changes: Mutex::new(()),
+        }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::Hypervisor("libvirt adapter lock was poisoned".into()))
+    }
+
+    fn not_connected() -> Error {
+        Error::BackendNotReady {
+            backend: BackendKind::Virtualization,
+            reason: "the hypervisor is not connected".into(),
+        }
+    }
+
+    /// Run an operation that changes something. Changes run one at a time.
+    fn with_conn<T>(&self, op: impl FnOnce(&Connect) -> Result<T>) -> Result<T> {
+        let _changes = self
+            .changes
+            .lock()
+            .map_err(|_| Error::Hypervisor("libvirt adapter lock was poisoned".into()))?;
+        self.read_conn(op)
+    }
+
+    /// Run a read-only operation, also while a change such as a long disk copy
+    /// is in progress. The connection lock is released before `op` runs.
+    fn read_conn<T>(&self, op: impl FnOnce(&Connect) -> Result<T>) -> Result<T> {
+        let conn = self.lock()?.conn.clone();
+        match conn.as_ref() {
+            Some(conn) => match conn.is_alive() {
+                Ok(true) => op(conn),
+                Ok(false) => Err(Error::ConnectionFailed(
+                    "the libvirt connection is no longer alive; reconnect and retry".into(),
+                )),
+                Err(err) => Err(map_virt_error(err, "check connection")),
+            },
+            None => Err(Self::not_connected()),
+        }
+    }
+
+    /// Read-only storage and network backend summary for diagnostics.
+    ///
+    /// This lists existing pools and networks. It does not define, start, or
+    /// modify any libvirt object.
+    pub fn diagnostic_backends(&self) -> Result<(Vec<String>, Vec<String>)> {
+        self.read_conn(|conn| {
+            let storage = crate::storage::list_pools(conn)?
+                .into_iter()
+                .map(|pool| format!("{} ({})", pool.name, pool.state.label()))
+                .collect();
+            let network = crate::network::list_networks(conn)?
+                .into_iter()
+                .map(|item| format!("{} ({})", item.name, item.mode.label()))
+                .collect();
+            Ok((storage, network))
+        })
+    }
+
+    fn lookup<'a>(conn: &'a Connect, id: &VmId) -> Result<Domain> {
+        conn.lookup_domain_by_uuid_string(id.as_str())
+            .or_else(|_| conn.lookup_domain_by_name(id.as_str()))
+            .map_err(|err| map_virt_error(err, &format!("lookup {}", id.as_str())))
+    }
+
+    fn domain_state(domain: &Domain) -> Result<VmPowerState> {
+        let managed_save = domain.has_managed_save(0).unwrap_or(false);
+        if let Ok((state, _)) = domain.state() {
+            return Ok(map_domain_state(state, managed_save));
+        }
+        let info = domain
+            .info()
+            .map_err(|err| map_virt_error(err, "read domain state"))?;
+        Ok(map_domain_state(info.state, managed_save))
+    }
+
+    fn summary_from_domain(domain: &Domain) -> Result<VmSummary> {
+        let name = domain
+            .name()
+            .map_err(|err| map_virt_error(err, "read domain name"))?;
+        let uuid = domain
+            .uuid_string()
+            .map_err(|err| map_virt_error(err, "read domain UUID"))?;
+        let state = Self::domain_state(domain)?;
+        Ok(VmSummary {
+            id: VmId::new(uuid),
+            name,
+            state,
+        })
+    }
+
+    fn parsed_domain(domain: &Domain) -> Result<(VmSummary, ParsedDomain, String)> {
+        let summary = Self::summary_from_domain(domain)?;
+        let xml = domain
+            .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+            .or_else(|_| domain.xml_desc(0))
+            .map_err(|err| map_virt_error(err, "read domain XML"))?;
+        let mut parsed = ParsedDomain::parse(&xml);
+        if parsed.uuid.is_empty() {
+            parsed.uuid = summary.id.as_str().to_string();
+        }
+        if parsed.name.is_empty() {
+            parsed.name = summary.name.clone();
+        }
+        if let Ok(info) = domain.info() {
+            if parsed.memory_mib == 0 {
+                parsed.memory_mib = (info.max_mem / 1024) as u32;
+            }
+            if parsed.vcpus == 0 {
+                parsed.vcpus = info.nr_virt_cpu;
+            }
+        }
+        if let Ok(os_type) = domain.os_type() {
+            if parsed.os_type.is_empty() {
+                parsed.os_type = os_type;
+            }
+        }
+        Ok((summary, parsed, xml))
+    }
+}
+
+impl VmManager for LibvirtHypervisor {
+    fn readiness(&self) -> BackendReadiness {
+        let (conn, last_error) = match self.lock() {
+            Ok(inner) => (inner.conn.clone(), inner.last_error.clone()),
+            Err(_) => {
+                return BackendReadiness::Unavailable {
+                    reason: "libvirt adapter lock was poisoned".into(),
+                }
+            }
+        };
+        if let Some(conn) = conn {
+            match conn.is_alive() {
+                Ok(true) => {
+                    return BackendReadiness::Ready;
+                }
+                Ok(false) => {
+                    return BackendReadiness::NotConnected {
+                        reason: "the libvirt connection is no longer alive".into(),
+                    };
+                }
+                Err(err) => {
+                    return BackendReadiness::NotConnected {
+                        reason: map_virt_error(err, "check connection").to_string(),
+                    };
+                }
+            }
+        }
+        if let Some(error) = last_error.as_ref() {
+            if error.unavailable {
+                BackendReadiness::Unavailable {
+                    reason: error.reason.clone(),
+                }
+            } else {
+                BackendReadiness::NotConnected {
+                    reason: error.reason.clone(),
+                }
+            }
+        } else {
+            BackendReadiness::NotConnected {
+                reason: "the hypervisor is not connected".into(),
+            }
+        }
+    }
+
+    fn uri(&self) -> Option<String> {
+        self.lock().ok().and_then(|inner| inner.uri.clone())
+    }
+
+    fn connect(&self, uri: &str) -> Result<()> {
+        let uri = uri.trim();
+        if uri.is_empty() {
+            return Err(Error::ConnectionFailed("a libvirt URI is required".into()));
+        }
+
+        // Every operation connects first. Reusing a healthy connection keeps it
+        // available to the operations that already use it.
+        let current = {
+            let inner = self.lock()?;
+            (inner.uri.as_deref() == Some(uri))
+                .then(|| inner.conn.clone())
+                .flatten()
+        };
+        if current.is_some_and(|conn| conn.is_alive().unwrap_or(false)) {
+            return Ok(());
+        }
+
+        // Opening can wait for an authentication prompt, so nothing is locked.
+        let opened = Connect::open(Some(uri));
+        let mut inner = self.lock()?;
+        inner.conn = None;
+        inner.uri = None;
+        match opened {
+            Ok(conn) => {
+                if let Err(err) = conn.is_alive() {
+                    let mapped = map_virt_error(err, &format!("connect {uri}"));
+                    inner.last_error = Some(snapshot(&mapped));
+                    return Err(mapped);
+                }
+                inner.conn = Some(conn);
+                inner.uri = Some(uri.to_string());
+                inner.last_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                let mapped = map_virt_error(err, &format!("connect {uri}"));
+                inner.last_error = Some(snapshot(&mapped));
+                Err(mapped)
+            }
+        }
+    }
+
+    fn disconnect(&self) {
+        if let Ok(mut inner) = self.lock() {
+            inner.conn = None;
+            inner.uri = None;
+            inner.last_error = None;
+        }
+    }
+
+    fn list_vms(&self) -> Result<Vec<VmSummary>> {
+        self.read_conn(|conn| {
+            let domains = conn
+                .list_all_domains(LIST_FLAGS)
+                .map_err(|err| map_virt_error(err, "list domains"))?;
+            let mut vms = Vec::with_capacity(domains.len());
+            for domain in domains {
+                vms.push(Self::summary_from_domain(&domain)?);
+            }
+            vms.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+            Ok(vms)
+        })
+    }
+
+    fn get_details(&self, id: &VmId) -> Result<VmDetails> {
+        self.read_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let (summary, parsed, _) = Self::parsed_domain(&domain)?;
+            Ok(parsed.details(summary.id, summary.state))
+        })
+    }
+
+    fn guest_information(&self, id: &VmId) -> Result<veyron_core::guest::GuestInformation> {
+        self.read_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let state = Self::domain_state(&domain)?;
+            let xml = domain
+                .xml_desc(0)
+                .map_err(|err| map_virt_error(err, "read guest integration state"))?;
+            Ok(crate::guest_agent::guest_information(
+                &domain, id, state, &xml,
+            ))
+        })
+    }
+
+    fn get_config(&self, id: &VmId) -> Result<VmConfig> {
+        self.read_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let (summary, parsed, _) = Self::parsed_domain(&domain)?;
+            Ok(parsed.config(summary.id))
+        })
+    }
+
+    fn define_vm(&self, config: &VmConfig) -> Result<()> {
+        let disk = config
+            .disks
+            .iter()
+            .find(|disk| !disk.readonly)
+            .ok_or_else(|| {
+                Error::InvalidConfig("defining a VM requires an existing virtual disk path".into())
+            })?;
+        let iso = config
+            .disks
+            .iter()
+            .find(|disk| disk.readonly)
+            .map(|disk| disk.path.clone());
+        let request = VmCreateRequest {
+            config: config.clone(),
+            disk: veyron_core::vm::DiskCreateSpec {
+                size_gib: 1,
+                format: disk.format,
+            },
+            iso_path: iso,
+            confirmed: true,
+        };
+        self.with_conn(|conn| {
+            self.define_existing_disk(conn, &request, &disk.path)?;
+            Ok(())
+        })
+    }
+
+    fn create_vm(&self, request: &VmCreateRequest) -> Result<VmCreateOutcome> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            if request
+                .config
+                .disks
+                .iter()
+                .any(|disk| disk.controller == veyron_core::vm::config::StorageControllerKind::Nvme)
+            {
+                crate::nvme::require_emulated_nvme_support(conn)?;
+            }
+            let uri = conn
+                .uri()
+                .map_err(|err| map_virt_error(err, "read connection URI"))?;
+            if conn
+                .lookup_domain_by_name(request.config.name.trim())
+                .is_ok()
+            {
+                return Err(Error::AlreadyExists(format!(
+                    "virtual machine {} already exists",
+                    request.config.name
+                )));
+            }
+            if conn
+                .lookup_domain_by_uuid_string(request.config.id.as_str())
+                .is_ok()
+            {
+                return Err(Error::AlreadyExists(format!(
+                    "virtual machine UUID {} already exists",
+                    request.config.id
+                )));
+            }
+
+            let volume_name = format!(
+                "veyron-{}-{}",
+                request.config.id,
+                volume_name_for(&request.config.name, request.disk.format)
+            );
+            if volume_exists(conn, &uri, &volume_name)? {
+                return Err(Error::AlreadyExists(format!(
+                    "storage volume {volume_name} already exists"
+                )));
+            }
+
+            let volume = ensure_disk_volume(
+                conn,
+                &uri,
+                &volume_name,
+                request.disk.format,
+                request.disk.size_gib,
+                request.config.id.as_str(),
+            )?;
+            match self.define_existing_disk(conn, request, &volume.path) {
+                Ok(summary) => Ok(VmCreateOutcome {
+                    summary,
+                    disk_path: volume.path,
+                }),
+                Err(error) => {
+                    let _ = delete_created_volume(conn, &uri, &volume_name);
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn vm_removal_preview(&self, id: &VmId) -> Result<veyron_core::vm::VmRemovalPreview> {
+        self.read_conn(|conn| removal_preview(conn, id))
+    }
+
+    fn undefine_vm(&self, request: &veyron_core::vm::RemoveVmRequest) -> Result<()> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            let preview = removal_preview(conn, &request.vm_id)?;
+            veyron_core::vm::removal::require_removable_state(preview.state)?;
+            if preview.has_saved_state {
+                return Err(Error::InvalidState(
+                    "discard this virtual machine's saved state separately before removal".into(),
+                ));
+            }
+            for path in &request.delete_storage_paths {
+                if !preview
+                    .storage
+                    .iter()
+                    .any(|entry| entry.path == *path && entry.deletable)
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "storage path {path} is no longer verified as safe to delete"
+                    )));
+                }
+            }
+
+            let domain = Self::lookup(conn, &request.vm_id)?;
+            let uuid = domain
+                .uuid_string()
+                .map_err(|err| map_virt_error(err, "read virtual machine UUID"))?;
+            let snapshots = domain
+                .list_all_snapshots(0)
+                .map_err(|err| map_virt_error(err, "check virtual machine snapshots"))?;
+            if !snapshots.is_empty() {
+                return Err(Error::InvalidState(
+                    "this virtual machine has snapshots; libvirt cannot unregister it while preserving snapshot metadata. Manage snapshots separately first".into(),
+                ));
+            }
+            if domain
+                .has_managed_save(0)
+                .map_err(|err| map_virt_error(err, "check saved virtual machine state"))?
+            {
+                return Err(Error::InvalidState(
+                    "discard this virtual machine's saved state separately before removal".into(),
+                ));
+            }
+            domain
+                .undefine_flags(
+                    sys::VIR_DOMAIN_UNDEFINE_KEEP_NVRAM | sys::VIR_DOMAIN_UNDEFINE_KEEP_TPM,
+                )
+                .map_err(|err| map_virt_error(err, "unregister virtual machine"))?;
+
+            delete_removal_storage_paths(
+                &preview.name,
+                &request.delete_storage_paths,
+                |path| {
+                    let volume = conn
+                        .lookup_storage_vol_by_path(path)
+                        .map_err(|err| map_virt_error(err, "lookup selected VM disk"))?;
+                    if !crate::storage::volume_owned_by(&volume, &uuid) {
+                        return Err(Error::InvalidConfig(
+                            "Veyron ownership marker changed; volume was preserved".into(),
+                        ));
+                    }
+                    let owners = volume_domain_owners(conn, path)?;
+                    if !owners.is_empty() {
+                        return Err(Error::InvalidConfig(format!(
+                            "volume is now used by {}; it was preserved",
+                            owners
+                                .iter()
+                                .map(|(name, _)| name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )));
+                    }
+                    volume
+                        .delete(0)
+                        .map_err(|err| map_virt_error(err, "delete selected VM disk"))
+                },
+            )
+        })
+    }
+
+    fn discard_saved_state(
+        &self,
+        request: &veyron_core::vm::DiscardSavedStateRequest,
+    ) -> Result<()> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, &request.vm_id)?;
+            let state = Self::domain_state(&domain)?;
+            veyron_core::vm::removal::require_saved_state(state)?;
+            if !domain
+                .has_managed_save(0)
+                .map_err(|err| map_virt_error(err, "verify saved virtual machine state"))?
+            {
+                return Err(Error::InvalidState(
+                    "libvirt no longer reports saved state for this virtual machine".into(),
+                ));
+            }
+            domain
+                .managed_save_remove(0)
+                .map_err(|err| map_virt_error(err, "discard virtual machine saved state"))?;
+            if domain
+                .has_managed_save(0)
+                .map_err(|err| map_virt_error(err, "verify saved state discard"))?
+            {
+                return Err(Error::Hypervisor(
+                    "libvirt reported success but the saved state is still present".into(),
+                ));
+            }
+            if Self::domain_state(&domain)? != VmPowerState::ShutOff {
+                return Err(Error::Hypervisor(
+                    "saved state was removed, but the virtual machine did not return to powered off state".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn power_state(&self, id: &VmId) -> Result<VmPowerState> {
+        self.read_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            Self::domain_state(&domain)
+        })
+    }
+
+    fn start_vm(&self, id: &VmId) -> Result<()> {
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let state = Self::domain_state(&domain)?;
+            require_transition(state, LifecycleOp::Start)?;
+            Self::refuse_gpu_start(&domain)?;
+            domain
+                .create()
+                .map_err(|err| map_virt_error(err, "start virtual machine"))?;
+            let started = Self::domain_state(&domain)?;
+            if matches!(started, VmPowerState::Running | VmPowerState::Paused) {
+                Ok(())
+            } else {
+                Err(Error::Hypervisor(format!(
+                    "virtual machine did not become active after start (state: {started:?})"
+                )))
+            }
+        })
+    }
+
+    fn shutdown_vm(&self, id: &VmId) -> Result<()> {
+        self.run_active_op(id, LifecycleOp::Shutdown, |domain| {
+            domain
+                .shutdown()
+                .map_err(|err| map_virt_error(err, "request guest shutdown"))
+        })
+    }
+
+    fn force_stop_vm(&self, id: &VmId) -> Result<()> {
+        self.run_active_op(id, LifecycleOp::ForceStop, |domain| {
+            domain
+                .destroy()
+                .map_err(|err| map_virt_error(err, "force stop virtual machine"))
+        })
+    }
+
+    fn pause_vm(&self, id: &VmId) -> Result<()> {
+        self.run_active_op(id, LifecycleOp::Pause, |domain| {
+            domain
+                .suspend()
+                .map_err(|err| map_virt_error(err, "pause virtual machine"))
+        })
+    }
+
+    fn resume_vm(&self, id: &VmId) -> Result<()> {
+        self.run_active_op(id, LifecycleOp::Resume, |domain| {
+            domain
+                .resume()
+                .map_err(|err| map_virt_error(err, "resume virtual machine"))
+        })
+    }
+
+    fn console_endpoint(&self, id: &VmId) -> Result<ConsoleEndpoint> {
+        self.read_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let state = Self::domain_state(&domain)?;
+            ConsoleEndpoint::require_suitable_state(state)?;
+            let xml = domain
+                .xml_desc(0)
+                .map_err(|err| map_virt_error(err, "read live domain XML"))?;
+            parse_console_endpoint(&xml)
+        })
+    }
+
+    fn get_settings(&self, id: &VmId) -> Result<VmSettings> {
+        self.read_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let xml = domain
+                .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+                .or_else(|_| domain.xml_desc(0))
+                .map_err(|err| map_virt_error(err, "read domain XML"))?;
+            let mut settings = parse_settings(&xml, id.clone())?;
+            if let Ok(host) = crate::usb::list_host_usb_devices(conn) {
+                enrich_assigned_usb(&mut settings.usb.devices, &host);
+            }
+            Ok(settings)
+        })
+    }
+
+    fn update_settings(&self, update: &VmSettingsUpdate) -> Result<()> {
+        update.validate()?;
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, &update.edited.id)?;
+            let state = Self::domain_state(&domain)?;
+            VmSettings::require_offline(state)?;
+            usb_require_offline(state)?;
+            if update
+                .edited
+                .storage
+                .disks
+                .iter()
+                .any(|disk| disk.bus == veyron_core::vm::config::StorageControllerKind::Nvme)
+            {
+                crate::nvme::require_emulated_nvme_support(conn)?;
+            }
+            if update.original.general.name != update.edited.general.name
+                && conn
+                    .lookup_domain_by_name(update.edited.general.name.trim())
+                    .is_ok()
+            {
+                return Err(Error::AlreadyExists(format!(
+                    "virtual machine {} already exists",
+                    update.edited.general.name
+                )));
+            }
+            let capabilities = host_hardware_capabilities();
+            if update
+                .edited
+                .guest_integration
+                .enabled_virtiofs()
+                .next()
+                .is_some()
+                && !veyron_core::guest::GuestIntegrationCapabilities::detect().virtiofs_available
+            {
+                return Err(Error::InvalidConfig(
+                    "enabled VirtIO-FS folders require virtiofsd on the host".into(),
+                ));
+            }
+            veyron_core::hardware::validate_firmware_choice(
+                update.edited.system.chipset,
+                update.edited.system.firmware,
+                Some(&capabilities),
+            )?;
+            veyron_core::hardware::validate_cpu_pinning(
+                &update.edited.system.cpu_pins,
+                update.edited.system.vcpus,
+                Some(&capabilities),
+            )?;
+            if update.edited.advanced.tpm.enabled
+                && update.edited.advanced.tpm.backend == "emulator"
+                && !update.original.advanced.tpm.enabled
+                && !capabilities.tpm_emulator_supported
+            {
+                return Err(Error::InvalidConfig(
+                    "emulator-backed TPM requires swtpm on this host".into(),
+                ));
+            }
+            let newly_assigned_usb: Vec<_> = update
+                .edited
+                .usb
+                .devices
+                .iter()
+                .filter(|device| {
+                    !update
+                        .original
+                        .usb
+                        .devices
+                        .iter()
+                        .any(|old| old.identity().matches(&device.identity()))
+                })
+                .collect();
+            if !newly_assigned_usb.is_empty() {
+                let host_devices = crate::usb::list_host_usb_devices(conn)?;
+                for assigned in newly_assigned_usb {
+                    let host = host_devices
+                        .iter()
+                        .find(|host| host.identity().matches(&assigned.identity()))
+                        .ok_or_else(|| {
+                            Error::InvalidState(format!(
+                                "USB device {} is no longer connected; refresh the device list",
+                                assigned.label()
+                            ))
+                        })?;
+                    veyron_core::usb::require_usb_passthrough_safe(host)?;
+                }
+            }
+            validate_usb_conflicts(conn, &update.edited.id, &update.edited.usb.devices)?;
+            let xml = inactive_xml(&domain)?;
+            let firmware = firmware_files_for_change(
+                update.original.system.firmware,
+                update.edited.system.firmware,
+            )?;
+            let nvram = firmware.as_ref().and_then(|_| {
+                existing_nvram_path(&xml).or_else(|| {
+                    update
+                        .edited
+                        .storage
+                        .disks
+                        .first()
+                        .map(|disk| nvram_path_for(&disk.path))
+                })
+            });
+            if let (Some(files), Some(path)) = (firmware.as_ref(), nvram.as_deref()) {
+                ensure_nvram(files, path)?;
+            }
+            let uri = conn.uri().unwrap_or_default();
+            let updated = apply_settings(
+                &xml,
+                &update.original,
+                &update.edited,
+                firmware.as_ref(),
+                nvram.as_deref(),
+                uri.contains("session"),
+            )?;
+            conn.define_domain_xml_flags(&updated, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+                .map_err(|err| map_virt_error(err, "save virtual machine settings"))?;
+            Ok(())
+        })
+    }
+
+    fn list_storage_pools(&self) -> Result<Vec<StoragePoolSummary>> {
+        self.read_conn(list_pools)
+    }
+
+    fn list_storage_volumes(&self, pool: &str) -> Result<Vec<StorageVolumeSummary>> {
+        self.read_conn(|conn| list_volumes(conn, pool))
+    }
+
+    fn vm_storage(&self, id: &VmId) -> Result<VmStorageInventory> {
+        self.read_conn(|conn| Self::storage_inventory(conn, id))
+    }
+
+    fn create_volume(&self, request: &CreateVolumeRequest) -> Result<StorageVolumeSummary> {
+        request.validate()?;
+        let uri = self.uri().unwrap_or_default();
+        self.with_conn(|conn| create_pool_volume(conn, &uri, request))
+    }
+
+    fn resize_volume(&self, request: &ResizeVolumeRequest) -> Result<StorageVolumeSummary> {
+        request.validate_request()?;
+        self.with_conn(|conn| {
+            let volumes = list_volumes(conn, &request.pool)?;
+            if let Some(volume) = volumes.iter().find(|item| item.name == request.name) {
+                if let Some((name, active)) = volume_used_by_any_domain(conn, &volume.path)? {
+                    if active {
+                        return Err(Error::InvalidState(format!(
+                            "volume {} is attached to running virtual machine {name}",
+                            request.name
+                        )));
+                    }
+                }
+            }
+            resize_volume(conn, request)
+        })
+    }
+
+    fn delete_volume(&self, request: &DeleteVolumeRequest) -> Result<()> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            let volumes = list_volumes(conn, &request.pool)?;
+            let volume = volumes
+                .iter()
+                .find(|item| item.name == request.name)
+                .ok_or_else(|| {
+                    Error::NotFound(format!(
+                        "storage volume {} was not found in pool {}",
+                        request.name, request.pool
+                    ))
+                })?;
+            if let Some((name, _)) = volume_used_by_any_domain(conn, &volume.path)? {
+                return Err(Error::InvalidConfig(format!(
+                    "volume {} is still attached to virtual machine {name}. Detach it before deleting.",
+                    request.name
+                )));
+            }
+            delete_pool_volume(conn, request)
+        })
+    }
+
+    fn attach_disk(&self, request: &AttachDiskRequest) -> Result<VmStorageInventory> {
+        request.validate()?;
+        let uri = self.uri().unwrap_or_default();
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, &request.vm_id)?;
+            let state = Self::domain_state(&domain)?;
+            let live = matches!(state, VmPowerState::Running | VmPowerState::Paused);
+            if live && state != VmPowerState::Running {
+                return Err(Error::InvalidState("live disk hotplug requires a running guest".into()));
+            }
+            if !live {
+                veyron_core::storage::require_offline_storage(state)?;
+            }
+            if live && request.create.is_some() {
+                return Err(Error::InvalidState("create the disk volume while powered off, then attach the existing file-backed volume live".into()));
+            }
+            if live && request.bus != veyron_core::vm::config::StorageControllerKind::Virtio {
+                return Err(Error::InvalidConfig("live disk attachment is verified for VirtIO bus only on this Veyron/QEMU configuration".into()));
+            }
+            if live && request.format == veyron_core::vm::config::DiskFormat::Iso {
+                return Err(Error::InvalidConfig("ISO media attachment remains powered-off-only".into()));
+            }
+            let xml = inactive_xml(&domain)?;
+            if live && ParsedDomain::parse(&xml).chipset != veyron_core::vm::config::Chipset::I440fx {
+                return Err(Error::InvalidConfig("live disk hotplug is enabled only for i440fx guests, the chipset verified with available PCI slots; Q35 PCIe hotplug capacity is not preflighted".into()));
+            }
+            if request.bus == veyron_core::vm::config::StorageControllerKind::Nvme {
+                if ParsedDomain::parse(&xml).chipset != veyron_core::vm::config::Chipset::Q35 {
+                    return Err(Error::InvalidConfig(
+                        "virtual NVMe disks require a Q35 guest chipset".into(),
+                    ));
+                }
+                crate::nvme::require_emulated_nvme_support(conn)?;
+            }
+            let mut created = None;
+            let (path, format) = if let Some(create) = &request.create {
+                let volume = crate::storage::create_volume_for_vm(
+                    conn,
+                    &uri,
+                    create,
+                    request.vm_id.as_str(),
+                )?;
+                created = Some((
+                    create.pool.clone(),
+                    volume.name.clone(),
+                    volume.path.clone(),
+                ));
+                (volume.path, volume.format)
+            } else {
+                if live && !std::fs::metadata(&request.path).is_ok_and(|metadata| metadata.file_type().is_file()) {
+                    return Err(Error::InvalidConfig("live disk hotplug accepts regular file-backed virtual disks only".into()));
+                }
+                if live {
+                    if let Some((owner, _)) = volume_used_by_any_domain(conn, &request.path)? {
+                        return Err(Error::InvalidConfig(format!("storage is already assigned to virtual machine {owner}")));
+                    }
+                }
+                if request.bus == veyron_core::vm::config::StorageControllerKind::Nvme
+                    && std::fs::metadata(&request.path)
+                        .is_ok_and(|metadata| !metadata.file_type().is_file())
+                {
+                    return Err(Error::InvalidConfig(
+                        "physical host NVMe devices cannot be attached; virtual NVMe accepts file-backed disks only".into(),
+                    ));
+                }
+                require_path_exists(&request.path)?;
+                (request.path.clone(), request.format)
+            };
+            if request.bus == veyron_core::vm::config::StorageControllerKind::Nvme
+                && !std::fs::metadata(&path)
+                    .map(|metadata| metadata.file_type().is_file())
+                    .unwrap_or(false)
+            {
+                rollback_created(conn, created.as_ref());
+                return Err(Error::InvalidConfig(
+                    "virtual NVMe mode accepts file-backed virtual disks only; physical host NVMe passthrough is not supported".into(),
+                ));
+            }
+            let updated = match xml_attach_disk(&xml, &path, format, request.bus) {
+                Ok(updated) => updated,
+                Err(error) => {
+                    rollback_created(conn, created.as_ref());
+                    return Err(error);
+                }
+            };
+            let apply = if live {
+                let old_targets: Vec<_> = ParsedDomain::parse(&xml).disks.into_iter().map(|disk| disk.target).collect();
+                let target = ParsedDomain::parse(&updated).disks.into_iter().map(|disk| disk.target).find(|target| !old_targets.contains(target)).ok_or_else(|| Error::InvalidConfig("could not identify the newly attached disk".into()))?;
+                let fragment = device_fragment(&updated, "disk", &target)?;
+                if let Err(error) = domain.attach_device_flags(
+                    &fragment,
+                    sys::VIR_DOMAIN_AFFECT_LIVE | sys::VIR_DOMAIN_AFFECT_CONFIG,
+                ) {
+                    let compensation = compensate_live_disk_attach(&domain, &fragment, &target);
+                    return Err(Error::Hypervisor(format!(
+                        "attach disk live and persistently failed: {}; compensation: {compensation}",
+                        map_virt_error(error, "attach disk live and persistently")
+                    )));
+                }
+                let verified = domain
+                    .xml_desc(0)
+                    .ok()
+                    .is_some_and(|xml| device_fragment(&xml, "disk", &target).is_ok())
+                    && domain
+                        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+                        .ok()
+                        .is_some_and(|xml| device_fragment(&xml, "disk", &target).is_ok());
+                if !verified {
+                    let compensation = compensate_live_disk_attach(&domain, &fragment, &target);
+                    return Err(Error::Hypervisor(format!(
+                        "disk {target} did not verify in both live and persistent VM configurations; compensation: {compensation}"
+                    )));
+                }
+                Ok(())
+            } else {
+                Self::define_storage_xml(conn, &request.vm_id, updated)
+            };
+            match apply {
+                Ok(()) => Self::storage_inventory(conn, &request.vm_id),
+                Err(error) => {
+                    rollback_created(conn, created.as_ref());
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn detach_disk(&self, request: &DetachDiskRequest) -> Result<VmStorageInventory> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, &request.vm_id)?;
+            veyron_core::storage::require_offline_storage(Self::domain_state(&domain)?)?;
+            Self::offline_xml_update(conn, &request.vm_id, |xml| {
+                xml_detach_disk(xml, &request.target).map(|(updated, _path)| updated)
+            })?;
+            Self::storage_inventory(conn, &request.vm_id)
+        })
+    }
+
+    fn add_cdrom(&self, request: &AddCdromRequest) -> Result<VmStorageInventory> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            Self::offline_xml_update(conn, &request.vm_id, |xml| xml_add_cdrom(xml, request.bus))?;
+            Self::storage_inventory(conn, &request.vm_id)
+        })
+    }
+
+    fn remove_cdrom(&self, request: &RemoveCdromRequest) -> Result<VmStorageInventory> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            Self::offline_xml_update(conn, &request.vm_id, |xml| {
+                xml_remove_cdrom(xml, &request.target)
+            })?;
+            Self::storage_inventory(conn, &request.vm_id)
+        })
+    }
+
+    fn attach_iso(&self, request: &AttachIsoRequest) -> Result<VmStorageInventory> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            Self::offline_xml_update(conn, &request.vm_id, |xml| {
+                xml_attach_iso(xml, &request.target, &request.iso_path)
+            })?;
+            Self::storage_inventory(conn, &request.vm_id)
+        })
+    }
+
+    fn detach_iso(&self, request: &DetachIsoRequest) -> Result<VmStorageInventory> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            Self::offline_xml_update(conn, &request.vm_id, |xml| {
+                xml_detach_iso(xml, &request.target)
+            })?;
+            Self::storage_inventory(conn, &request.vm_id)
+        })
+    }
+
+    fn list_networks(&self) -> Result<Vec<VirtualNetworkSummary>> {
+        self.read_conn(list_networks)
+    }
+
+    fn get_network(&self, name: &str) -> Result<VirtualNetworkSummary> {
+        self.read_conn(|conn| get_network(conn, name))
+    }
+
+    fn list_host_bridges(&self) -> Result<Vec<HostBridge>> {
+        list_host_bridges()
+    }
+
+    fn create_network(&self, request: &CreateNetworkRequest) -> Result<VirtualNetworkSummary> {
+        let mut request = request.clone();
+        request.available_bridges = list_host_bridges()?
+            .into_iter()
+            .map(|bridge| bridge.name)
+            .collect();
+        request.validate()?;
+        self.with_conn(|conn| define_network(conn, &request))
+    }
+
+    fn update_network(&self, request: &UpdateNetworkRequest) -> Result<VirtualNetworkSummary> {
+        let mut request = request.clone();
+        request.available_bridges = list_host_bridges()?
+            .into_iter()
+            .map(|bridge| bridge.name)
+            .collect();
+        request.validate()?;
+        self.with_conn(|conn| redefine_network(conn, &request))
+    }
+
+    fn start_network(&self, request: &StartNetworkRequest) -> Result<VirtualNetworkSummary> {
+        request.validate()?;
+        self.with_conn(|conn| activate_network(conn, request))
+    }
+
+    fn stop_network(&self, request: &StopNetworkRequest) -> Result<VirtualNetworkSummary> {
+        request.validate()?;
+        self.with_conn(|conn| deactivate_network(conn, request))
+    }
+
+    fn delete_network(&self, request: &DeleteNetworkRequest) -> Result<()> {
+        request.validate()?;
+        self.with_conn(|conn| undefine_network(conn, request))
+    }
+
+    fn vm_nics(&self, id: &VmId) -> Result<VmNicInventory> {
+        self.read_conn(|conn| domain_nics(conn, id))
+    }
+
+    fn attach_nic(&self, request: &AttachNicRequest) -> Result<VmNicInventory> {
+        request.validate()?;
+        let session = self.uri().unwrap_or_default().contains("session");
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, &request.vm_id)?;
+            if request.live {
+                attach_live_isolated_nic(conn, &domain, request, session)?;
+            } else {
+                Self::offline_nic_update(conn, &request.vm_id, |xml| {
+                    xml_attach_nic(
+                        xml,
+                        request.attachment,
+                        &request.source,
+                        request.model,
+                        &request.mac_address,
+                        session,
+                    )
+                })?;
+            }
+            domain_nics(conn, &request.vm_id)
+        })
+    }
+
+    fn detach_nic(&self, request: &DetachNicRequest) -> Result<VmNicInventory> {
+        request.validate()?;
+        self.with_conn(|conn| {
+            Self::offline_nic_update(conn, &request.vm_id, |xml| {
+                xml_detach_nic(xml, request.index)
+            })?;
+            domain_nics(conn, &request.vm_id)
+        })
+    }
+
+    fn update_nic(&self, request: &UpdateNicRequest) -> Result<VmNicInventory> {
+        request.validate()?;
+        let session = self.uri().unwrap_or_default().contains("session");
+        self.with_conn(|conn| {
+            Self::offline_nic_update(conn, &request.vm_id, |xml| {
+                xml_update_nic(
+                    xml,
+                    request.index,
+                    request.attachment,
+                    &request.source,
+                    request.model,
+                    &request.mac_address,
+                    session,
+                )
+            })?;
+            domain_nics(conn, &request.vm_id)
+        })
+    }
+
+    fn apply_nic_changes(&self, request: &ApplyNicChangesRequest) -> Result<VmNicInventory> {
+        request.validate()?;
+        let session = self.uri().unwrap_or_default().contains("session");
+        self.with_conn(|conn| {
+            Self::offline_nic_update(conn, &request.vm_id, |xml| {
+                apply_nics(xml, &request.edited, session)
+            })?;
+            domain_nics(conn, &request.vm_id)
+        })
+    }
+
+    fn list_snapshots(&self, id: &VmId) -> Result<veyron_core::snapshot::SnapshotInventory> {
+        self.read_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let state = Self::domain_state(&domain)?;
+            crate::snapshot::list_snapshots(conn, id, state)
+        })
+    }
+
+    fn create_snapshot(
+        &self,
+        request: &veyron_core::snapshot::CreateSnapshotRequest,
+    ) -> Result<veyron_core::snapshot::SnapshotInventory> {
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, &request.vm_id)?;
+            let state = Self::domain_state(&domain)?;
+            crate::snapshot::create_snapshot(conn, request, state)
+        })
+    }
+
+    fn restore_snapshot(
+        &self,
+        request: &veyron_core::snapshot::RestoreSnapshotRequest,
+    ) -> Result<veyron_core::snapshot::SnapshotInventory> {
+        self.with_conn(|conn| crate::snapshot::restore_snapshot(conn, request))
+    }
+
+    fn rename_snapshot(
+        &self,
+        request: &veyron_core::snapshot::RenameSnapshotRequest,
+    ) -> Result<veyron_core::snapshot::SnapshotInventory> {
+        self.with_conn(|conn| crate::snapshot::rename_snapshot(conn, request))
+    }
+
+    fn delete_snapshot(
+        &self,
+        request: &veyron_core::snapshot::DeleteSnapshotRequest,
+    ) -> Result<veyron_core::snapshot::SnapshotInventory> {
+        self.with_conn(|conn| crate::snapshot::delete_snapshot(conn, request))
+    }
+
+    fn clone_vm(
+        &self,
+        request: &veyron_core::clone::CloneVmRequest,
+        control: &dyn veyron_core::clone::CloneControl,
+    ) -> Result<veyron_core::clone::CloneVmOutcome> {
+        self.with_conn(|conn| crate::clone::clone_vm(conn, request, control))
+    }
+
+    fn inspect_import(
+        &self,
+        request: &veyron_core::portability::ImportInspectRequest,
+    ) -> Result<veyron_core::portability::ImportReview> {
+        self.read_conn(|conn| crate::portability::inspect_import(conn, request))
+    }
+
+    fn import_vm(
+        &self,
+        request: &veyron_core::portability::ImportRequest,
+        control: &dyn veyron_core::portability::OperationControl,
+    ) -> Result<veyron_core::portability::ImportOutcome> {
+        self.with_conn(|conn| crate::portability::import_vm(conn, request, control))
+    }
+
+    fn export_vm(
+        &self,
+        request: &veyron_core::portability::ExportRequest,
+        control: &dyn veyron_core::portability::OperationControl,
+    ) -> Result<veyron_core::portability::ExportOutcome> {
+        self.with_conn(|conn| crate::portability::export_vm(conn, request, control))
+    }
+
+    fn read_domain_xml(&self, id: &VmId) -> Result<String> {
+        self.read_conn(|conn| crate::portability::read_domain_xml(conn, id))
+    }
+
+    fn storage_pool_path(&self, pool: &str) -> Result<String> {
+        self.read_conn(|conn| crate::portability::storage_pool_path(conn, pool))
+    }
+
+    fn list_host_usb_devices(&self) -> Result<Vec<veyron_core::usb::HostUsbDevice>> {
+        self.read_conn(crate::usb::list_host_usb_devices)
+    }
+
+    fn list_host_nvme_namespaces(&self) -> Result<Vec<veyron_core::storage::HostNvmeNamespace>> {
+        crate::nvme::list_host_nvme_namespaces()
+    }
+
+    fn list_firmware_configs(&self) -> Result<Vec<veyron_core::hardware::FirmwareConfig>> {
+        Ok(list_firmware_configs())
+    }
+
+    fn host_hardware_capabilities(
+        &self,
+    ) -> Result<veyron_core::hardware::HostHardwareCapabilities> {
+        Ok(host_hardware_capabilities())
+    }
+}
+
+fn usb_require_offline(state: VmPowerState) -> Result<()> {
+    veyron_core::usb::require_offline_usb(state)
+}
+
+fn rollback_created(conn: &Connect, created: Option<&(String, String, String)>) {
+    let Some((pool, name, _)) = created else {
+        return;
+    };
+    let pool_name = if pool.trim().is_empty() {
+        "veyron"
+    } else {
+        pool.as_str()
+    };
+    let _ = crate::storage::delete_volume(
+        conn,
+        &DeleteVolumeRequest {
+            pool: pool_name.to_string(),
+            name: name.clone(),
+            confirmed: true,
+        },
+    );
+}
+
+/// Read the saved definition for an edit that will define it again.
+fn inactive_xml(domain: &Domain) -> Result<String> {
+    domain
+        .xml_desc(REDEFINE_XML_FLAGS)
+        .or_else(|_| domain.xml_desc(sys::VIR_DOMAIN_XML_SECURE))
+        .map_err(|err| map_virt_error(err, "read inactive domain XML"))
+}
+
+fn controller_from_bus(bus: &str) -> veyron_core::vm::config::StorageControllerKind {
+    use veyron_core::vm::config::StorageControllerKind;
+    match bus {
+        "ide" => StorageControllerKind::Ide,
+        "sata" => StorageControllerKind::Sata,
+        "scsi" => StorageControllerKind::Scsi,
+        "nvme" => StorageControllerKind::Nvme,
+        _ => StorageControllerKind::Virtio,
+    }
+}
+
+fn ensure_nvram(files: &crate::firmware::FirmwareFiles, path: &str) -> Result<()> {
+    let destination = std::path::Path::new(path);
+    if destination.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            Error::Hypervisor(format!("could not prepare firmware directory: {err}"))
+        })?;
+    }
+    std::fs::copy(&files.vars_template, destination).map_err(|err| {
+        Error::Hypervisor(format!("could not create firmware variable file: {err}"))
+    })?;
+    Ok(())
+}
+
+impl LibvirtHypervisor {
+    fn storage_inventory(conn: &Connect, id: &VmId) -> Result<VmStorageInventory> {
+        let domain = Self::lookup(conn, id)?;
+        let xml = inactive_xml(&domain)?;
+        let parsed = ParsedDomain::parse(&xml);
+        let mut disks = Vec::new();
+        let mut optical = Vec::new();
+        for disk in parsed.disks {
+            let (format, capacity_bytes, allocation_bytes) = inspect_path(conn, &disk.path);
+            let info = VmDiskInfo {
+                path: disk.path,
+                device: disk.device.clone(),
+                target: disk.target,
+                bus: controller_from_bus(&disk.bus),
+                format: if disk.device == "cdrom" {
+                    veyron_core::vm::config::DiskFormat::Iso
+                } else {
+                    format
+                },
+                capacity_bytes,
+                allocation_bytes,
+                readonly: disk.readonly,
+            };
+            if disk.device == "cdrom" {
+                optical.push(info);
+            } else {
+                disks.push(info);
+            }
+        }
+        Ok(VmStorageInventory {
+            id: id.clone(),
+            disks,
+            optical,
+        })
+    }
+
+    fn offline_xml_update(
+        conn: &Connect,
+        id: &VmId,
+        edit: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<()> {
+        let domain = Self::lookup(conn, id)?;
+        let state = Self::domain_state(&domain)?;
+        veyron_core::storage::require_offline_storage(state)?;
+        let xml = inactive_xml(&domain)?;
+        let updated = edit(&xml)?;
+        Self::define_storage_xml(conn, id, updated)
+    }
+
+    fn define_storage_xml(conn: &Connect, id: &VmId, xml: String) -> Result<()> {
+        let _ = id;
+        conn.define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+            .map_err(|err| map_virt_error(err, "save virtual machine storage"))?;
+        Ok(())
+    }
+
+    fn offline_nic_update(
+        conn: &Connect,
+        id: &VmId,
+        edit: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<()> {
+        let domain = Self::lookup(conn, id)?;
+        let state = Self::domain_state(&domain)?;
+        veyron_core::network::require_offline_nics(state)?;
+        let xml = inactive_xml(&domain)?;
+        let updated = edit(&xml)?;
+        conn.define_domain_xml_flags(&updated, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+            .map_err(|err| map_virt_error(err, "save virtual machine network interfaces"))?;
+        Ok(())
+    }
+
+    fn run_active_op(
+        &self,
+        id: &VmId,
+        op: LifecycleOp,
+        action: impl FnOnce(&Domain) -> Result<()>,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let state = Self::domain_state(&domain)?;
+            require_transition(state, op)?;
+            action(&domain)
+        })
+    }
+
+    fn refuse_gpu_start(domain: &Domain) -> Result<()> {
+        let xml = domain
+            .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+            .or_else(|_| domain.xml_desc(0))
+            .map_err(|err| map_virt_error(err, "read domain XML before start"))?;
+        let parsed = ParsedDomain::parse(&xml);
+        let stored_gpu = matches!(
+            parsed.gpu_mode.as_str(),
+            "permanent-passthrough" | "dynamic-handoff"
+        );
+        if stored_gpu || !parsed.host_pci_devices.is_empty() {
+            return Err(Error::InvalidConfig(
+                "starting this virtual machine requires host GPU or PCI assignment, which is reserved for a later phase".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn define_existing_disk(
+        &self,
+        conn: &Connect,
+        request: &VmCreateRequest,
+        disk_path: &str,
+    ) -> Result<VmSummary> {
+        if request
+            .config
+            .disks
+            .iter()
+            .any(|disk| disk.controller == veyron_core::vm::config::StorageControllerKind::Nvme)
+        {
+            crate::nvme::require_emulated_nvme_support(conn)?;
+        }
+        if conn
+            .lookup_domain_by_name(request.config.name.trim())
+            .is_ok()
+        {
+            return Err(Error::AlreadyExists(format!(
+                "virtual machine {} already exists",
+                request.config.name
+            )));
+        }
+
+        let firmware = resolve_firmware(request.config.firmware)?;
+        let nvram_path = firmware.as_ref().map(|_| nvram_path_for(disk_path));
+        if let Some(path) = nvram_path.as_deref() {
+            if std::path::Path::new(path).exists() {
+                return Err(Error::AlreadyExists(format!(
+                    "firmware variable file {path} already exists"
+                )));
+            }
+        }
+        if let Some(iso) = request.iso_path.as_deref() {
+            if !std::path::Path::new(iso).is_file() {
+                return Err(Error::InvalidConfig(format!(
+                    "installation media was not found: {iso}"
+                )));
+            }
+        }
+
+        let uri = conn.uri().unwrap_or_else(|_| "qemu:///session".into());
+        let xml = render_domain_xml(
+            &request.config,
+            firmware.as_ref(),
+            nvram_path.as_deref(),
+            disk_path,
+            request.disk.format,
+            request.iso_path.as_deref(),
+            uri.contains("session"),
+        );
+        let domain = conn
+            .define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+            .or_else(|_| conn.define_domain_xml(&xml))
+            .map_err(|err| map_virt_error(err, "define virtual machine"))?;
+        if domain.is_active().unwrap_or(false) {
+            return Err(Error::Hypervisor(
+                "new virtual machine was defined in an active state".into(),
+            ));
+        }
+        Self::summary_from_domain(&domain)
+    }
+}
+
+fn volume_name_for(vm_name: &str, format: veyron_core::vm::config::DiskFormat) -> String {
+    match format {
+        veyron_core::vm::config::DiskFormat::Raw => format!("{vm_name}.img"),
+        _ => format!("{vm_name}.qcow2"),
+    }
+}
+
+fn nvram_path_for(disk_path: &str) -> String {
+    let path = std::path::Path::new(disk_path);
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("guest");
+    path.with_file_name(format!("{stem}_VARS.fd"))
+        .display()
+        .to_string()
+}
+
+fn removal_preview(conn: &Connect, id: &VmId) -> Result<veyron_core::vm::VmRemovalPreview> {
+    let domain = LibvirtHypervisor::lookup(conn, id)?;
+    let name = domain
+        .name()
+        .map_err(|err| map_virt_error(err, "read virtual machine name"))?;
+    let uuid = domain
+        .uuid_string()
+        .map_err(|err| map_virt_error(err, "read virtual machine UUID"))?;
+    let state = LibvirtHypervisor::domain_state(&domain)?;
+    let has_saved_state = domain
+        .has_managed_save(0)
+        .map_err(|err| map_virt_error(err, "inspect saved virtual machine state"))?;
+    let snapshots = domain
+        .list_all_snapshots(0)
+        .map_err(|err| map_virt_error(err, "inspect virtual machine snapshots"))?;
+    let storage = LibvirtHypervisor::storage_inventory(conn, id)?;
+    let mut paths = Vec::new();
+    for disk in storage.disks {
+        let mut entry = veyron_core::vm::VmStorageRemovalPath {
+            path: disk.path.clone(),
+            deletable: false,
+            reason: String::new(),
+        };
+        if state != VmPowerState::ShutOff {
+            entry.reason = "VM must be powered off".into();
+        } else if !snapshots.is_empty() {
+            entry.reason = "disk has snapshot dependencies; storage is preserved".into();
+        } else {
+            match conn.lookup_storage_vol_by_path(&disk.path) {
+                Ok(volume) if !crate::storage::volume_owned_by(&volume, &uuid) => {
+                    entry.reason =
+                        "external or ownership is unverified; storage is preserved".into();
+                }
+                Ok(_) => {
+                    let owners = volume_domain_owners(conn, &disk.path)?;
+                    if owners.len() != 1 || owners[0].0 != name {
+                        entry.reason = "storage is shared or usage could not be isolated".into();
+                    } else if owners[0].1 {
+                        entry.reason = "storage is in use by an active VM".into();
+                    } else {
+                        entry.deletable = true;
+                        entry.reason = "Veyron-owned disk volume; not shared".into();
+                    }
+                }
+                Err(_) => {
+                    entry.reason =
+                        "external or ownership is unverified; storage is preserved".into();
+                }
+            }
+        }
+        paths.push(entry);
+    }
+    Ok(veyron_core::vm::VmRemovalPreview {
+        id: id.clone(),
+        name,
+        state,
+        has_saved_state,
+        storage: paths,
+    })
+}
+
+fn delete_removal_storage_paths(
+    vm_name: &str,
+    paths: &[String],
+    mut delete: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut deleted = Vec::new();
+    for path in paths {
+        if let Err(error) = delete(path) {
+            return Err(Error::PartialVmRemoval(format!(
+                "{vm_name} was unregistered; cleanup stopped at {path}: {error}. Already deleted: {}. Remaining storage was preserved.",
+                if deleted.is_empty() {
+                    "none".to_string()
+                } else {
+                    deleted.join(", ")
+                }
+            )));
+        }
+        deleted.push(path.clone());
+    }
+    Ok(())
+}
+
+fn snapshot(error: &Error) -> ErrorSnapshot {
+    ErrorSnapshot {
+        unavailable: matches!(error, Error::PermissionDenied(_)),
+        reason: error.to_string(),
+    }
+}
+
+/// Wait for exclusive use of the session daemon in tests.
+#[cfg(test)]
+pub(crate) fn session_test_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veyron_core::ids::VmId;
+
+    /// A connected backend. Session tests define and remove domains that the
+    /// others would see while scanning the inventory, so they run one at a time.
+    struct Live {
+        backend: LibvirtHypervisor,
+        _turn: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    impl std::ops::Deref for Live {
+        type Target = LibvirtHypervisor;
+
+        fn deref(&self) -> &LibvirtHypervisor {
+            &self.backend
+        }
+    }
+
+    fn live(uri: &str) -> Option<Live> {
+        if std::env::var("VEYRON_SKIP_LIBVIRT").ok().as_deref() == Some("1") {
+            return None;
+        }
+        let turn = (uri == "qemu:///session").then(session_test_turn);
+        let backend = LibvirtHypervisor::new();
+        backend.connect(uri).ok()?;
+        Some(Live {
+            backend,
+            _turn: turn,
+        })
+    }
+
+    #[test]
+    fn lifecycle_and_removal_operations_require_a_connection() {
+        let backend = LibvirtHypervisor::new();
+        let id = VmId::new("00000000-0000-0000-0000-000000000000");
+        assert!(matches!(
+            backend.start_vm(&id),
+            Err(Error::BackendNotReady { .. })
+        ));
+        assert!(matches!(
+            backend.pause_vm(&id),
+            Err(Error::BackendNotReady { .. })
+        ));
+        assert!(matches!(
+            backend.undefine_vm(&veyron_core::vm::RemoveVmRequest {
+                vm_id: id.clone(),
+                delete_storage_paths: Vec::new(),
+                confirmed: true,
+            }),
+            Err(Error::BackendNotReady { .. })
+        ));
+        assert!(matches!(
+            backend.create_vm(&veyron_core::vm::VmCreateRequest {
+                config: VmConfig::new(id.clone(), "x"),
+                disk: veyron_core::vm::DiskCreateSpec::default(),
+                iso_path: None,
+                confirmed: true,
+            }),
+            Err(Error::BackendNotReady { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_uri_reports_connection_failure() {
+        let backend = LibvirtHypervisor::new();
+        let err = backend
+            .connect("qemu+unix:///tmp/veyron-missing-libvirt/system")
+            .expect_err("missing libvirt socket should fail");
+        assert!(
+            matches!(
+                err,
+                Error::ConnectionFailed(_) | Error::Hypervisor(_) | Error::PermissionDenied(_)
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(matches!(
+            backend.readiness(),
+            BackendReadiness::NotConnected { .. } | BackendReadiness::Unavailable { .. }
+        ));
+        assert!(backend.list_vms().is_err());
+    }
+
+    #[test]
+    fn removal_cleanup_reports_partial_failure_and_preserves_unprocessed_paths() {
+        let mut attempted = Vec::new();
+        let error = delete_removal_storage_paths(
+            "guest",
+            &["/disk-a".into(), "/disk-b".into(), "/disk-c".into()],
+            |path| {
+                attempted.push(path.to_string());
+                if path == "/disk-b" {
+                    Err(Error::Hypervisor("simulated delete failure".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("second deletion should fail");
+        assert!(matches!(error, Error::PartialVmRemoval(_)));
+        let message = error.to_string();
+        assert!(message.contains("unregistered"));
+        assert!(message.contains("/disk-a"));
+        assert!(message.contains("/disk-b"));
+        assert!(message.contains("Remaining storage was preserved"));
+        assert_eq!(attempted, ["/disk-a", "/disk-b"]);
+    }
+
+    #[test]
+    fn session_uri_lists_registered_domains() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        assert_eq!(backend.uri().as_deref(), Some("qemu:///session"));
+        assert!(matches!(backend.readiness(), BackendReadiness::Ready));
+        let vms = backend.list_vms().expect("session inventory");
+        eprintln!("qemu:///session inventory: {} VM(s)", vms.len());
+        for vm in vms {
+            eprintln!("  {} {} {:?}", vm.name, vm.id, vm.state);
+            assert!(!vm.name.is_empty());
+            assert!(!vm.id.as_str().is_empty());
+            let details = backend.get_details(&vm.id).expect("session details");
+            assert_eq!(details.name, vm.name);
+            assert_eq!(details.state, vm.state);
+        }
+    }
+
+    #[test]
+    fn system_uri_lists_registered_domains() {
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        assert_eq!(backend.uri().as_deref(), Some("qemu:///system"));
+        assert!(matches!(backend.readiness(), BackendReadiness::Ready));
+        let vms = backend.list_vms().expect("system inventory");
+        eprintln!("qemu:///system inventory: {} VM(s)", vms.len());
+        for vm in &vms {
+            let details = backend.get_details(&vm.id).expect("system details");
+            eprintln!(
+                "  {} {} {:?} mem={}MiB vcpu={} fw={}",
+                vm.name, vm.id, vm.state, details.memory_mib, details.vcpus, details.firmware
+            );
+            assert!(!vm.name.is_empty());
+            assert_eq!(details.id, vm.id);
+            assert!(!details.firmware.is_empty());
+            let state = backend.power_state(&vm.id).expect("system power state");
+            assert_eq!(state, vm.state);
+        }
+    }
+
+    #[test]
+    fn switching_from_session_to_system_reloads_connection() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        if backend.connect("qemu:///system").is_err() {
+            return;
+        }
+        assert_eq!(backend.uri().as_deref(), Some("qemu:///system"));
+        backend.list_vms().expect("inventory after switch");
+        backend.disconnect();
+        assert!(backend.uri().is_none());
+        assert!(backend.list_vms().is_err());
+    }
+
+    #[test]
+    fn session_create_defines_powered_off_vm_and_refuses_overwrite() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let name = format!("veyron-phase5-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "aaaaaaaa-bbbb-cccc-dddd-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Uefi;
+        request.config.networks = vec![veyron_core::vm::config::NetworkConfig {
+            attachment: veyron_core::vm::config::NetworkAttachment::Nat,
+            model: veyron_core::vm::config::NetworkModel::Virtio,
+            bridge: None,
+            mac_address: None,
+        }];
+
+        let outcome = backend.create_vm(&request).expect("create session VM");
+        assert_eq!(outcome.summary.name, name);
+        assert_eq!(
+            outcome.summary.state,
+            veyron_core::vm::VmPowerState::ShutOff
+        );
+        assert!(std::path::Path::new(&outcome.disk_path).is_file());
+
+        let duplicate = backend.create_vm(&request).expect_err("duplicate create");
+        assert!(matches!(duplicate, Error::AlreadyExists(_)));
+
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        assert!(backend.list_vms().unwrap().iter().all(|vm| vm.name != name));
+    }
+
+    #[test]
+    fn session_vm_removal_preserves_storage_by_default_and_deletes_only_selected_owned_storage() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        for (tag, delete_storage) in [("preserve", false), ("delete", true)] {
+            let unrelated_before = backend
+                .list_vms()
+                .expect("read baseline inventory")
+                .into_iter()
+                .map(|vm| vm.id)
+                .collect::<Vec<_>>();
+            let name = format!("veyron-phase12-{tag}-{}", std::process::id());
+            let id = VmId::new(format!(
+                "12121212-1212-1212-1212-{:012x}",
+                std::process::id() * 2 + u32::from(delete_storage)
+            ));
+            let mut request =
+                veyron_core::vm::VmCreateRequest::new(VmConfig::new(id.clone(), name.clone()));
+            request.confirmed = true;
+            request.disk.size_gib = 1;
+            request.config.firmware = if delete_storage {
+                veyron_core::vm::config::FirmwareKind::Bios
+            } else {
+                veyron_core::vm::config::FirmwareKind::Uefi
+            };
+            request.config.memory.size_mib = 512;
+            let outcome = backend
+                .create_vm(&request)
+                .expect("create disposable session VM");
+            let nvram_path = (!delete_storage).then(|| nvram_path_for(&outcome.disk_path));
+            if let Some(nvram_path) = nvram_path.as_deref() {
+                let files = resolve_firmware(veyron_core::vm::config::FirmwareKind::Uefi)
+                    .expect("resolve UEFI firmware")
+                    .expect("UEFI firmware is installed");
+                ensure_nvram(&files, nvram_path).expect("create disposable NVRAM file");
+            }
+            let preview = backend.vm_removal_preview(&id).expect("removal preview");
+            assert_eq!(preview.storage.len(), 1);
+            let disk = &preview.storage[0];
+            assert!(
+                disk.deletable,
+                "created disk should be marked safe: {}",
+                disk.reason
+            );
+            let selected = if delete_storage {
+                vec![disk.path.clone()]
+            } else {
+                Vec::new()
+            };
+            backend
+                .undefine_vm(&veyron_core::vm::RemoveVmRequest {
+                    vm_id: id.clone(),
+                    delete_storage_paths: selected,
+                    confirmed: true,
+                })
+                .expect("remove disposable VM");
+            let after = backend.list_vms().expect("inventory after removal");
+            assert!(after.iter().all(|vm| vm.id != id));
+            assert!(
+                unrelated_before
+                    .iter()
+                    .all(|unrelated_id| after.iter().any(|vm| &vm.id == unrelated_id)),
+                "removal must preserve unrelated VM definitions"
+            );
+            let volume_exists = Connect::open(Some("qemu:///session"))
+                .and_then(|conn| conn.lookup_storage_vol_by_path(&outcome.disk_path))
+                .is_ok();
+            assert_eq!(volume_exists, !delete_storage);
+            if let Some(nvram_path) = nvram_path {
+                assert!(
+                    std::path::Path::new(&nvram_path).exists(),
+                    "VM removal must preserve firmware NVRAM"
+                );
+                let _ = std::fs::remove_file(nvram_path);
+            }
+            if !delete_storage {
+                // The test owns this disposable volume after proving default removal preserves it.
+                if let Ok(conn) = Connect::open(Some("qemu:///session")) {
+                    if let Ok(volume) = conn.lookup_storage_vol_by_path(&outcome.disk_path) {
+                        let _ = volume.delete(0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_saved_state_discard_is_verified_and_domain_remains_registered() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let name = format!("veyron-phase12-saved-{}", std::process::id());
+        let id = VmId::new(format!(
+            "abababab-cdcd-efef-1212-{:012x}",
+            std::process::id()
+        ));
+        let mut request =
+            veyron_core::vm::VmCreateRequest::new(VmConfig::new(id.clone(), name.clone()));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        let outcome = backend
+            .create_vm(&request)
+            .expect("create disposable saved-state VM");
+        backend.start_vm(&id).expect("start disposable VM");
+        let conn = Connect::open(Some("qemu:///session")).expect("open session connection");
+        let domain = conn
+            .lookup_domain_by_uuid_string(id.as_str())
+            .expect("lookup VM");
+        if let Err(error) = domain.managed_save(0) {
+            eprintln!("session libvirt managed-save unsupported here: {error}");
+            cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+            return;
+        }
+        assert_eq!(backend.power_state(&id).unwrap(), VmPowerState::Saved);
+        assert!(matches!(
+            backend.discard_saved_state(&veyron_core::vm::DiscardSavedStateRequest {
+                vm_id: id.clone(),
+                confirmed: false,
+            }),
+            Err(Error::SavedStateDiscardConfirmationRequired)
+        ));
+        backend
+            .discard_saved_state(&veyron_core::vm::DiscardSavedStateRequest {
+                vm_id: id.clone(),
+                confirmed: true,
+            })
+            .expect("discard managed save");
+        assert_eq!(backend.power_state(&id).unwrap(), VmPowerState::ShutOff);
+        assert!(!domain.has_managed_save(0).unwrap());
+        assert!(backend.list_vms().unwrap().iter().any(|vm| vm.id == id));
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+    }
+
+    #[test]
+    fn session_live_virtio_disk_hotplug_updates_live_and_persistent_xml() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let suffix = std::process::id();
+        let name = format!("veyron-phase14-disk-{suffix}");
+        let id = VmId::new(format!("14141414-1414-1414-1414-{suffix:012x}"));
+        let mut create =
+            veyron_core::vm::VmCreateRequest::new(VmConfig::new(id.clone(), name.clone()));
+        create.confirmed = true;
+        create.disk.size_gib = 1;
+        create.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        create.config.chipset = veyron_core::vm::config::Chipset::I440fx;
+        create.config.memory.size_mib = 512;
+        let outcome = backend
+            .create_vm(&create)
+            .expect("create disposable i440fx guest");
+        if let Err(error) = backend.start_vm(&id) {
+            cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+            panic!("start disposable guest: {error}");
+        }
+        let disk_path = std::env::temp_dir().join(format!("veyron-phase14-{}.qcow2", suffix));
+        let image = std::process::Command::new("qemu-img")
+            .args(["create", "-f", "qcow2"])
+            .arg(&disk_path)
+            .arg("1M")
+            .output()
+            .expect("create live disk fixture");
+        assert!(image.status.success());
+        let attached = match backend.attach_disk(&AttachDiskRequest {
+            vm_id: id.clone(),
+            path: disk_path.to_string_lossy().into_owned(),
+            format: veyron_core::vm::config::DiskFormat::Qcow2,
+            bus: veyron_core::vm::config::StorageControllerKind::Virtio,
+            create: None,
+        }) {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                let _ = backend.force_stop_vm(&id);
+                cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+                let _ = std::fs::remove_file(&disk_path);
+                panic!("live attach supported VirtIO disk: {error}");
+            }
+        };
+        let disk = attached
+            .disks
+            .iter()
+            .find(|disk| disk.path == disk_path.to_string_lossy())
+            .expect("attached disk inventory");
+        let active = Connect::open(Some("qemu:///session"))
+            .unwrap()
+            .lookup_domain_by_name(&name)
+            .unwrap()
+            .xml_desc(0)
+            .unwrap();
+        let inactive = backend.read_domain_xml(&id).unwrap();
+        assert!(device_fragment(&active, "disk", &disk.target).is_ok());
+        assert!(device_fragment(&inactive, "disk", &disk.target).is_ok());
+        let create_while_running = backend
+            .attach_disk(&AttachDiskRequest {
+                vm_id: id.clone(),
+                path: String::new(),
+                format: veyron_core::vm::config::DiskFormat::Qcow2,
+                bus: veyron_core::vm::config::StorageControllerKind::Virtio,
+                create: Some(CreateVolumeRequest {
+                    pool: "veyron".into(),
+                    name: format!("phase14-live-should-not-create-{suffix}"),
+                    format: veyron_core::vm::config::DiskFormat::Qcow2,
+                    size_gib: 1,
+                    confirmed: true,
+                }),
+            })
+            .expect_err("creating new storage while running is refused");
+        assert!(matches!(create_while_running, Error::InvalidState(_)));
+        let host_device = backend
+            .attach_disk(&AttachDiskRequest {
+                vm_id: id.clone(),
+                path: "/dev/null".into(),
+                format: veyron_core::vm::config::DiskFormat::Raw,
+                bus: veyron_core::vm::config::StorageControllerKind::Virtio,
+                create: None,
+            })
+            .expect_err("host devices are never eligible live disks");
+        assert!(matches!(host_device, Error::InvalidConfig(_)));
+        let unsupported_live_remove = backend
+            .detach_disk(&veyron_core::storage::DetachDiskRequest {
+                vm_id: id.clone(),
+                target: disk.target.clone(),
+                confirmed: true,
+            })
+            .expect_err("libvirt reported successful detach without removing the running disk");
+        assert!(matches!(unsupported_live_remove, Error::InvalidState(_)));
+        backend
+            .force_stop_vm(&id)
+            .expect("stop before offline detach");
+        let detached = backend
+            .detach_disk(&veyron_core::storage::DetachDiskRequest {
+                vm_id: id.clone(),
+                target: disk.target.clone(),
+                confirmed: true,
+            })
+            .expect("detach disk while powered off");
+        assert!(detached
+            .disks
+            .iter()
+            .all(|item| item.path != disk_path.to_string_lossy()));
+        assert!(disk_path.exists(), "detaching must preserve storage");
+        assert_eq!(backend.power_state(&id).unwrap(), VmPowerState::ShutOff);
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        let _ = std::fs::remove_file(disk_path);
+    }
+
+    /// Removes a disposable guest and its disk even when a test fails.
+    struct DisposableVm {
+        name: String,
+        disk_path: String,
+    }
+
+    impl Drop for DisposableVm {
+        fn drop(&mut self) {
+            cleanup_created_vm("qemu:///session", &self.name, &self.disk_path);
+        }
+    }
+
+    /// Create a small BIOS guest whose SPICE console requires `password`.
+    fn disposable_spice_vm(
+        backend: &LibvirtHypervisor,
+        label: &str,
+        id: &VmId,
+        chipset: veyron_core::vm::config::Chipset,
+        password: &str,
+    ) -> DisposableVm {
+        let name = format!("veyron-{label}-{}", std::process::id());
+        let mut request =
+            veyron_core::vm::VmCreateRequest::new(VmConfig::new(id.clone(), name.clone()));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.chipset = chipset;
+        request.config.memory.size_mib = 256;
+        request.config.display = veyron_core::vm::config::DisplayChannel::Spice;
+        let outcome = backend.create_vm(&request).expect("create disposable VM");
+        let vm = DisposableVm {
+            name,
+            disk_path: outcome.disk_path,
+        };
+        let conn = Connect::open(Some("qemu:///session")).unwrap();
+        let domain = conn.lookup_domain_by_name(&vm.name).unwrap();
+        let xml = domain.xml_desc(sys::VIR_DOMAIN_XML_INACTIVE).unwrap();
+        let protected = xml.replacen(
+            "<graphics type='spice'",
+            &format!("<graphics type='spice' passwd='{password}'"),
+            1,
+        );
+        assert_ne!(xml, protected);
+        conn.define_domain_xml(&protected).unwrap();
+        vm
+    }
+
+    fn saved_console_password(name: &str) -> Option<String> {
+        let xml = Connect::open(Some("qemu:///session"))
+            .unwrap()
+            .lookup_domain_by_name(name)
+            .unwrap()
+            .xml_desc(REDEFINE_XML_FLAGS)
+            .unwrap();
+        let rest = xml.split("passwd='").nth(1)?;
+        Some(rest.split('\'').next()?.to_string())
+    }
+
+    #[test]
+    fn session_live_nic_attach_is_verified_and_failed_attach_is_compensated() {
+        use veyron_core::vm::config::{Chipset, NetworkAttachment, NetworkModel};
+
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let id = VmId::new(format!(
+            "14141414-1414-1414-1515-{:012x}",
+            std::process::id()
+        ));
+        let vm = disposable_spice_vm(&backend, "phase14-nic", &id, Chipset::Q35, "nic-probe");
+        let request = |mac: &str| AttachNicRequest {
+            vm_id: id.clone(),
+            attachment: NetworkAttachment::Isolated,
+            source: String::new(),
+            model: NetworkModel::Virtio,
+            mac_address: mac.into(),
+            live: true,
+            confirmed: true,
+        };
+        assert!(matches!(
+            backend.attach_nic(&request("")),
+            Err(Error::InvalidState(_))
+        ));
+        backend.start_vm(&id).expect("start disposable Q35 guest");
+        let before = backend.vm_nics(&id).unwrap().interfaces.len();
+
+        let mac = "52:54:00:ab:cd:e1";
+        let inventory = backend
+            .attach_nic(&request(&mac.to_ascii_uppercase()))
+            .expect("attach a user-mode VirtIO NIC live");
+        assert_eq!(inventory.interfaces.len(), before + 1);
+        let conn = Connect::open(Some("qemu:///session")).unwrap();
+        let domain = conn.lookup_domain_by_name(&vm.name).unwrap();
+        assert_eq!(
+            NicPresence::read(&domain, mac).unwrap(),
+            NicPresence::EVERYWHERE
+        );
+        let duplicate = backend
+            .attach_nic(&request(mac))
+            .expect_err("a MAC address already in use");
+        assert!(matches!(duplicate, Error::AlreadyExists(_)));
+
+        // Fill the remaining hotplug ports. The next request must be refused
+        // before the saved definition is touched.
+        let refused = (0..16)
+            .find_map(|index| {
+                backend
+                    .attach_nic(&request(&format!("52:54:00:ab:ce:{index:02x}")))
+                    .err()
+            })
+            .expect("hotplug ports are finite");
+        assert!(
+            matches!(&refused, Error::InvalidState(reason) if reason.contains("hotplug port")),
+            "{refused}"
+        );
+
+        // Skip the preflight so QEMU really rejects the device after the saved
+        // definition was updated, which exercises the compensation path.
+        let before = backend.vm_nics(&id).unwrap();
+        let config = domain.xml_desc(REDEFINE_XML_FLAGS).unwrap();
+        let failed_mac = "52:54:00:ab:cf:01";
+        let failure = hotplug_isolated_nic(&conn, &domain, &config, failed_mac, true)
+            .expect_err("no port is left")
+            .to_string();
+        assert!(
+            failure.contains("absent from the running guest and the saved definition"),
+            "{failure}"
+        );
+        assert_eq!(backend.vm_nics(&id).unwrap(), before);
+        assert_eq!(
+            NicPresence::read(&domain, failed_mac).unwrap(),
+            NicPresence {
+                live_xml: false,
+                qemu: false,
+                persistent_xml: false
+            }
+        );
+        assert_eq!(
+            saved_console_password(&vm.name).as_deref(),
+            Some("nic-probe")
+        );
+
+        let index = inventory
+            .interfaces
+            .iter()
+            .find(|nic| nic.mac_address == mac)
+            .unwrap()
+            .index;
+        let detach = veyron_core::network::DetachNicRequest {
+            vm_id: id.clone(),
+            index,
+            confirmed: true,
+        };
+        assert!(matches!(
+            backend.detach_nic(&detach),
+            Err(Error::InvalidState(_))
+        ));
+        assert_eq!(
+            NicPresence::read(&domain, mac).unwrap(),
+            NicPresence::EVERYWHERE
+        );
+        backend.force_stop_vm(&id).unwrap();
+        let remaining = backend.detach_nic(&detach).expect("detach while off");
+        assert!(remaining
+            .interfaces
+            .iter()
+            .all(|nic| nic.mac_address != mac));
+        assert_eq!(
+            saved_console_password(&vm.name).as_deref(),
+            Some("nic-probe"),
+            "offline edits must keep the console password"
+        );
+    }
+
+    #[test]
+    fn free_hotplug_ports_ignore_occupied_and_non_hotplug_controllers() {
+        let xml = "<devices><disk><address type='drive' bus='0'/></disk>\
+            <interface><address type='pci' domain='0x0000' bus='0x01' slot='0x00'/></interface>\
+            <controller type='pci' index='0' model='pcie-root'/>\
+            <controller type='pci' index='1' model='pcie-root-port'>\
+            <address type='pci' bus='0x00' slot='0x02'/></controller>\
+            <controller type='pci' index='16' model='pcie-root-port'/></devices>";
+        assert_eq!(free_hotplug_ports(xml), 1);
+        assert_eq!(free_hotplug_ports(&xml.replace("0x01", "0x10")), 1);
+        assert_eq!(free_hotplug_ports("<devices/>"), 0);
+    }
+
+    /// Minimal driver for a root shell on a guest serial port.
+    struct GuestShell {
+        port: std::fs::File,
+        log: String,
+    }
+
+    impl GuestShell {
+        fn open(live_xml: &str) -> Self {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let serial = live_xml.split("<serial type='pty'>").nth(1).unwrap();
+            let path = serial.split("<source path='").nth(1).unwrap();
+            let path = path.split('\'').next().unwrap();
+            let port = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(0o4000 | 0o400) // O_NONBLOCK | O_NOCTTY
+                .open(path)
+                .expect("open guest serial port");
+            Self {
+                port,
+                log: String::new(),
+            }
+        }
+
+        fn wait_for(&mut self, text: &str, seconds: u64) -> String {
+            use std::io::Read;
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            let mut buffer = [0u8; 4096];
+            loop {
+                if let Some(end) = self.log.find(text) {
+                    let rest = self.log.split_off(end + text.len());
+                    return std::mem::replace(&mut self.log, rest);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "guest did not print {text:?}; output: {}",
+                    self.log
+                );
+                match self.port.read(&mut buffer) {
+                    Ok(count) if count > 0 => {
+                        self.log
+                            .push_str(&String::from_utf8_lossy(&buffer[..count]));
+                    }
+                    _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+                }
+            }
+        }
+
+        fn send(&mut self, line: &str) {
+            use std::io::Write;
+
+            self.port.write_all(line.as_bytes()).unwrap();
+            self.port.write_all(b"\n").unwrap();
+        }
+
+        /// Run a command and return its output. Panics when it fails.
+        fn run(&mut self, command: &str, seconds: u64) -> String {
+            // The echoed command line must not contain the finished marker.
+            self.send(&format!("{command}; echo \"DO\"\"NE=$?\""));
+            let output = self.wait_for("DONE=", seconds);
+            let status = self.wait_for("\n", 5);
+            println!("guest$ {command}\n{output}{status}");
+            assert_eq!(status.trim(), "0", "{command}: {output}");
+            output
+        }
+    }
+
+    /// Guest-level checks need an OS. Boots an Alpine "virt" ISO, which has a
+    /// serial console and a password-less root login. Needs outbound network
+    /// access from the guest to install the agents.
+    ///
+    /// VEYRON_TEST_GUEST_ISO=/path/alpine-virt.iso cargo test -p veyron-virt -- \
+    ///     --ignored --nocapture session_guest_os
+    #[test]
+    #[ignore = "boots a real guest; set VEYRON_TEST_GUEST_ISO"]
+    fn session_guest_os_uses_shared_folder_live_nic_and_agents() {
+        use veyron_core::guest::{
+            AgentHealth, SharedFolderAccess, SharedFolderMapping, SharedFolderTransport,
+        };
+        use veyron_core::vm::config::{NetworkAttachment, NetworkConfig, NetworkModel};
+
+        let iso = std::env::var("VEYRON_TEST_GUEST_ISO").expect("VEYRON_TEST_GUEST_ISO");
+        let backend = live("qemu:///session").expect("session libvirt");
+        let suffix = std::process::id();
+        let id = VmId::new(format!("15151515-1515-1515-1616-{suffix:012x}"));
+        let name = format!("veyron-phase15-guest-{suffix}");
+        let shared = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(shared.join("rw")).unwrap();
+        std::fs::create_dir_all(shared.join("ro")).unwrap();
+        std::fs::write(shared.join("rw/host.txt"), "from-host\n").unwrap();
+        std::fs::write(shared.join("ro/host.txt"), "read-only-host\n").unwrap();
+
+        let mut create =
+            veyron_core::vm::VmCreateRequest::new(VmConfig::new(id.clone(), name.clone()));
+        create.confirmed = true;
+        create.disk.size_gib = 1;
+        create.iso_path = Some(iso);
+        create.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        create.config.memory.size_mib = 2048;
+        create.config.networks = vec![NetworkConfig {
+            attachment: NetworkAttachment::Nat,
+            model: NetworkModel::Virtio,
+            bridge: None,
+            mac_address: None,
+        }];
+        let outcome = backend.create_vm(&create).expect("create guest");
+        let _vm = DisposableVm {
+            name: name.clone(),
+            disk_path: outcome.disk_path,
+        };
+        let original = backend.get_settings(&id).unwrap();
+        let mut edited = original.clone();
+        edited.advanced.serial_ports = 1;
+        edited.guest_integration.guest_agent_channel = true;
+        edited.guest_integration.spice_agent_channel = true;
+        for (tag, access) in [
+            ("rw", SharedFolderAccess::ReadWrite),
+            ("ro", SharedFolderAccess::ReadOnly),
+        ] {
+            edited
+                .guest_integration
+                .shared_folders
+                .push(SharedFolderMapping {
+                    id: tag.into(),
+                    host_path: shared.join(tag).display().to_string(),
+                    mount_tag: tag.into(),
+                    access,
+                    transport: SharedFolderTransport::VirtioFs,
+                    enabled: true,
+                });
+        }
+        backend
+            .update_settings(&veyron_core::vm::VmSettingsUpdate {
+                original,
+                edited,
+                confirmed: true,
+            })
+            .expect("configure guest integration");
+        let conn = Connect::open(Some("qemu:///session")).unwrap();
+        let domain = conn.lookup_domain_by_name(&name).unwrap();
+        // Shared folders and agent channels occupy the default hotplug ports.
+        let config = domain.xml_desc(REDEFINE_XML_FLAGS).unwrap();
+        conn.define_domain_xml(&config.replacen(
+            "</devices>",
+            "<controller type='pci' model='pcie-root-port'/></devices>",
+            1,
+        ))
+        .expect("add a spare hotplug port");
+        backend.start_vm(&id).expect("start guest with VirtIO-FS");
+        let mut shell = GuestShell::open(&domain.xml_desc(0).unwrap());
+        shell.wait_for("localhost login:", 120);
+        shell.send("root");
+        shell.wait_for("localhost:~#", 20);
+
+        // Without a running agent both channels must report that honestly.
+        let idle = backend.guest_information(&id).unwrap();
+        assert_ne!(idle.guest_agent.health, AgentHealth::Connected);
+        assert_ne!(idle.spice_agent.health, AgentHealth::Connected);
+
+        shell.run("modprobe virtiofs; mkdir -p /mnt/rw /mnt/ro", 10);
+        shell.run(
+            "mount -t virtiofs rw /mnt/rw && mount -t virtiofs ro /mnt/ro",
+            10,
+        );
+        assert!(shell.run("cat /mnt/rw/host.txt", 5).contains("from-host"));
+        assert!(shell
+            .run("cat /mnt/ro/host.txt", 5)
+            .contains("read-only-host"));
+        shell.run("echo from-guest > /mnt/rw/guest.txt && sync", 5);
+        assert_eq!(
+            std::fs::read_to_string(shared.join("rw/guest.txt")).unwrap(),
+            "from-guest\n"
+        );
+        shell.run("! touch /mnt/ro/guest.txt", 5);
+        assert!(!shared.join("ro/guest.txt").exists());
+
+        let mac = "52:54:00:ab:cd:e2";
+        backend
+            .attach_nic(&AttachNicRequest {
+                vm_id: id.clone(),
+                attachment: NetworkAttachment::Isolated,
+                source: String::new(),
+                model: NetworkModel::Virtio,
+                mac_address: mac.into(),
+                live: true,
+                confirmed: true,
+            })
+            .expect("live NIC attach to a running OS");
+        shell.run("sleep 2; cat /sys/class/net/eth1/address", 10);
+        shell.run(&format!("grep -qi {mac} /sys/class/net/eth1/address"), 5);
+        shell.run("ip link set eth1 up && udhcpc -i eth1 -q -n", 20);
+
+        shell.run("ip link set eth0 up && udhcpc -i eth0 -q -n", 20);
+        shell.run(
+            "echo https://dl-cdn.alpinelinux.org/alpine/latest-stable/main > /etc/apk/repositories; echo https://dl-cdn.alpinelinux.org/alpine/latest-stable/community >> /etc/apk/repositories; apk add -q qemu-guest-agent",
+            120,
+        );
+        // Alpine's live image has no udev rules for named VirtIO ports.
+        shell.run("mkdir -p /dev/virtio-ports; for p in /sys/class/virtio-ports/*; do ln -sf /dev/${p##*/} /dev/virtio-ports/$(cat $p/name); done; ls /dev/virtio-ports", 10);
+        shell.run(
+            "qemu-ga -d -m virtio-serial -p /dev/virtio-ports/org.qemu.guest_agent.0",
+            10,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let connected = loop {
+            let info = backend.guest_information(&id).unwrap();
+            if info.guest_agent.health == AgentHealth::Connected {
+                break info;
+            }
+            assert!(std::time::Instant::now() < deadline, "{info:?}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        };
+        println!("{connected:#?}");
+        assert!(connected.os.label().contains("Alpine"));
+        assert_eq!(connected.hostname, "localhost");
+        assert!(connected
+            .addresses
+            .iter()
+            .any(|item| item.mac_address == mac));
+
+        // Clipboard and resizing need the agent inside a desktop session.
+        shell.run("modprobe uinput; modprobe virtio_gpu; ls /dev/dri", 10);
+        shell.run(
+            "apk add -q xorg-server xrandr xclip spice-vdagent mesa-dri-gallium xf86-input-libinput",
+            240,
+        );
+        shell.run("mkdir -p /run/spice-vdagentd; (Xorg :0 vt7 >/tmp/x.log 2>&1 &); sleep 4; export DISPLAY=:0; xrandr | head -3", 20);
+        shell.run("spice-vdagentd -d -x >/tmp/vd.log 2>&1 & sleep 1; spice-vdagent >/tmp/va.log 2>&1; sleep 1; cat /tmp/vd.log; pgrep vdagentd", 20);
+        assert_eq!(
+            backend.guest_information(&id).unwrap().spice_agent.health,
+            AgentHealth::Connected
+        );
+
+        let endpoint = backend.console_endpoint(&id).unwrap();
+        let mut console = crate::ConsoleSession::connect(&endpoint).unwrap();
+        // Poll until `done` accepts the session, as the desktop client would.
+        let poll_until =
+            |console: &mut crate::ConsoleSession,
+             what: &str,
+             done: &mut dyn FnMut(&mut crate::ConsoleSession) -> bool| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                while !done(console) {
+                    assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                    console.poll().expect("poll guest console");
+                }
+            };
+        poll_until(
+            &mut console,
+            "agent announcement",
+            &mut |console| matches!(console, crate::ConsoleSession::Spice(client) if client.guest_agent_ready()),
+        );
+
+        console
+            .send_input(&veyron_core::vm::ConsoleInput::Clipboard(
+                "host clipboard ✓".into(),
+            ))
+            .unwrap();
+        shell.send("sleep 2; timeout 8 xclip -o -selection clipboard; echo \"DO\"\"NE=\"");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < until {
+            console.poll().unwrap();
+        }
+        let pasted = shell.wait_for("DONE=", 15);
+        println!("guest paste: {pasted}");
+        assert!(pasted.contains("host clipboard ✓"));
+
+        shell.send("printf guest-clipboard | xclip -i -selection clipboard");
+        let mut copied = None;
+        poll_until(&mut console, "guest clipboard", &mut |console| {
+            copied = copied.take().or_else(|| console.take_clipboard());
+            copied.is_some()
+        });
+        assert_eq!(copied.as_deref(), Some("guest-clipboard"));
+
+        console.request_desktop_size(1152, 864).unwrap();
+        // virtio-gpu offers the size as the preferred mode. A desktop
+        // environment applies it; this bare X server has to be told.
+        console.poll().unwrap();
+        let modes = shell.run("sleep 1; xrandr", 10);
+        assert!(modes.contains("1152x864"), "{modes}");
+        shell.run("xrandr --output Virtual-1 --preferred", 10);
+        poll_until(&mut console, "display resize", &mut |console| {
+            (console.frame().width, console.frame().height) == (1152, 864)
+        });
+        drop(console);
+        println!("{}", shell.run("xrandr | grep '*'", 10));
+
+        // A running OS releases the device, so compensation can really undo an
+        // attach that had already reached the guest.
+        let live_xml = domain.xml_desc(0).unwrap();
+        let nic = device_fragment(&live_xml, "interface", mac)
+            .unwrap()
+            .to_string();
+        let restored =
+            crate::nic_xml::detach_nic(&domain.xml_desc(REDEFINE_XML_FLAGS).unwrap(), 1).unwrap();
+        let report = compensate_live_nic_attach(&conn, &domain, &restored, &nic, mac);
+        assert_eq!(
+            report,
+            "the NIC is absent from the running guest and the saved definition"
+        );
+        shell.run("! test -e /sys/class/net/eth1", 5);
+
+        let _ = std::fs::remove_dir_all(shared);
+    }
+
+    #[test]
+    fn session_live_nic_attach_is_refused_on_unverified_chipsets() {
+        use veyron_core::vm::config::{Chipset, NetworkAttachment, NetworkModel};
+
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let id = VmId::new(format!(
+            "14141414-1414-1414-1616-{:012x}",
+            std::process::id()
+        ));
+        let _vm = disposable_spice_vm(&backend, "phase14-pc", &id, Chipset::I440fx, "pc-probe");
+        backend.start_vm(&id).unwrap();
+        let before = backend.vm_nics(&id).unwrap();
+        let refused = backend.attach_nic(&AttachNicRequest {
+            vm_id: id.clone(),
+            attachment: NetworkAttachment::Isolated,
+            source: String::new(),
+            model: NetworkModel::Virtio,
+            mac_address: String::new(),
+            live: true,
+            confirmed: true,
+        });
+        assert!(matches!(refused, Err(Error::InvalidConfig(_))));
+        assert_eq!(backend.vm_nics(&id).unwrap(), before);
+    }
+
+    #[test]
+    fn session_spice_password_is_accepted_and_wrong_password_is_rejected() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let id = VmId::new(format!(
+            "15151515-1515-1515-1717-{:012x}",
+            std::process::id()
+        ));
+        let _vm = disposable_spice_vm(
+            &backend,
+            "phase15-ticket",
+            &id,
+            veyron_core::vm::config::Chipset::Q35,
+            "spice-probe",
+        );
+        backend.start_vm(&id).unwrap();
+        let mut endpoint = backend.console_endpoint(&id).unwrap();
+        let connect = |endpoint: &ConsoleEndpoint, password: &str| {
+            crate::ConsoleSession::connect_with_password(endpoint, Some(password))
+        };
+        endpoint.password_protected = true;
+        let mut session = connect(&endpoint, "spice-probe").expect("correct SPICE password");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !session.poll().expect("poll authenticated console") {
+            assert!(std::time::Instant::now() < deadline, "no frame received");
+        }
+        // Firmware text must decode to visible pixels, not only to a size.
+        while !session
+            .frame()
+            .rgba
+            .chunks(4)
+            .any(|pixel| pixel[..3] != [0; 3])
+        {
+            assert!(std::time::Instant::now() < deadline, "frame stayed blank");
+            session.poll().unwrap();
+        }
+        drop(session);
+        let error = connect(&endpoint, "wrong").err().expect("wrong password");
+        assert!(
+            error.to_string().contains("authentication failed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn session_virtual_nvme_attach_inventory_and_detach_round_trip() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let host_nvme = backend
+            .list_host_nvme_namespaces()
+            .expect("read-only host NVMe discovery");
+        assert!(host_nvme.iter().all(|device| {
+            device.device_path.starts_with("/dev/nvme")
+                && (device.safety_label().contains("never assign")
+                    || device.safety_label().contains("passthrough unavailable"))
+        }));
+        let suffix = std::process::id();
+        let name = format!("veyron-phase13-nvme-{suffix}");
+        let id = VmId::new(format!("13131313-1313-1313-1313-{suffix:012x}"));
+        let mut create =
+            veyron_core::vm::VmCreateRequest::new(VmConfig::new(id.clone(), name.clone()));
+        create.confirmed = true;
+        create.disk.size_gib = 1;
+        create.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        create.config.memory.size_mib = 512;
+        let outcome = backend
+            .create_vm(&create)
+            .expect("create disposable NVMe test VM");
+        let original = backend
+            .vm_storage(&id)
+            .expect("read original disk inventory");
+        assert_eq!(original.disks.len(), 1);
+        let disk_name = format!("nvme-extra-{suffix}");
+        let attached = backend
+            .attach_disk(&AttachDiskRequest {
+                vm_id: id.clone(),
+                path: String::new(),
+                format: veyron_core::vm::config::DiskFormat::Qcow2,
+                bus: veyron_core::vm::config::StorageControllerKind::Nvme,
+                create: Some(CreateVolumeRequest {
+                    pool: "veyron".into(),
+                    name: disk_name,
+                    format: veyron_core::vm::config::DiskFormat::Qcow2,
+                    size_gib: 1,
+                    confirmed: true,
+                }),
+            })
+            .expect("attach file-backed virtual NVMe namespace");
+        assert_eq!(attached.disks.len(), 2);
+        assert!(attached.disks.iter().any(|disk| {
+            disk.path == original.disks[0].path
+                && disk.target == original.disks[0].target
+                && disk.bus == original.disks[0].bus
+        }));
+        let nvme_disk = attached
+            .disks
+            .iter()
+            .find(|disk| disk.bus == veyron_core::vm::config::StorageControllerKind::Nvme)
+            .expect("NVMe disk in inventory");
+        assert_eq!(nvme_disk.target, "nvme0n1");
+        let nvme_path = nvme_disk.path.clone();
+        let xml = backend.read_domain_xml(&id).expect("read defined NVMe XML");
+        assert!(xml.contains("<controller type='nvme' index='0'>"));
+        assert!(xml.contains("<serial>VY131313131313131313</serial>"));
+        assert!(xml.contains("bus='nvme'"));
+
+        if let Err(error) = backend.start_vm(&id) {
+            cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+            panic!("QEMU could not start the disposable virtual NVMe guest: {error}");
+        }
+        assert_eq!(backend.power_state(&id).unwrap(), VmPowerState::Running);
+        backend
+            .force_stop_vm(&id)
+            .expect("stop disposable NVMe integration guest");
+        assert_eq!(backend.power_state(&id).unwrap(), VmPowerState::ShutOff);
+
+        let rejected_host_device = backend
+            .attach_disk(&AttachDiskRequest {
+                vm_id: id.clone(),
+                path: "/dev/null".into(),
+                format: veyron_core::vm::config::DiskFormat::Raw,
+                bus: veyron_core::vm::config::StorageControllerKind::Nvme,
+                create: None,
+            })
+            .expect_err("physical and non-file host devices must not attach as virtual NVMe");
+        assert!(matches!(rejected_host_device, Error::InvalidConfig(_)));
+
+        let detached = backend
+            .detach_disk(&veyron_core::storage::DetachDiskRequest {
+                vm_id: id.clone(),
+                target: nvme_disk.target.clone(),
+                confirmed: true,
+            })
+            .expect("detach virtual NVMe namespace");
+        assert_eq!(detached.disks.len(), 1);
+        assert_eq!(detached.disks[0].path, original.disks[0].path);
+        assert!(
+            Connect::open(Some("qemu:///session"))
+                .and_then(|conn| conn.lookup_storage_vol_by_path(&nvme_path))
+                .is_ok(),
+            "detaching must preserve the backing volume"
+        );
+        if let Ok(conn) = Connect::open(Some("qemu:///session")) {
+            if let Ok(volume) = conn.lookup_storage_vol_by_path(&nvme_path) {
+                let _ = volume.delete(0);
+            }
+        }
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+    }
+
+    #[test]
+    fn session_failed_storage_attach_rollback_removes_only_the_new_volume() {
+        let Some(_backend) = live("qemu:///session") else {
+            return;
+        };
+        let conn = Connect::open(Some("qemu:///session")).expect("open session connection");
+        let suffix = std::process::id();
+        let volume_name = format!("phase13-rollback-{suffix}");
+        let volume = crate::storage::create_volume_for_vm(
+            &conn,
+            "qemu:///session",
+            &CreateVolumeRequest {
+                pool: "veyron".into(),
+                name: volume_name,
+                format: veyron_core::vm::config::DiskFormat::Qcow2,
+                size_gib: 1,
+                confirmed: true,
+            },
+            &format!("fefefefe-1313-1313-1313-{suffix:012x}"),
+        )
+        .expect("create disposable volume that simulates pre-attach state");
+        let created = (
+            volume.pool.clone(),
+            volume.name.clone(),
+            volume.path.clone(),
+        );
+        assert!(conn.lookup_storage_vol_by_path(&volume.path).is_ok());
+        // This is the same cleanup helper used after XML edits and libvirt
+        // define failures in attach_disk.
+        rollback_created(&conn, Some(&created));
+        assert!(conn.lookup_storage_vol_by_path(&volume.path).is_err());
+    }
+
+    #[test]
+    fn session_removal_preview_refuses_shared_storage() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let suffix = std::process::id();
+        let name = format!("veyron-phase12-shared-a-{suffix}");
+        let shared_name = format!("veyron-phase12-shared-b-{suffix}");
+        let id = VmId::new(format!("cdcdcdcd-1212-3434-5656-{suffix:012x}"));
+        let shared_id = VmId::new(format!("dededede-1212-3434-5656-{suffix:012x}"));
+        let mut request =
+            veyron_core::vm::VmCreateRequest::new(VmConfig::new(id.clone(), name.clone()));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        let outcome = backend.create_vm(&request).expect("create source VM");
+        let mut second_config = backend.get_config(&id).expect("read source config");
+        second_config.id = shared_id.clone();
+        second_config.name = shared_name.clone();
+        backend
+            .define_vm(&second_config)
+            .expect("define second VM using same disk");
+
+        let preview = backend
+            .vm_removal_preview(&id)
+            .expect("preview shared disk");
+        assert_eq!(preview.storage.len(), 1);
+        assert!(!preview.storage[0].deletable);
+        assert!(preview.storage[0].reason.contains("shared"));
+        let error = backend
+            .undefine_vm(&veyron_core::vm::RemoveVmRequest {
+                vm_id: id.clone(),
+                delete_storage_paths: vec![outcome.disk_path.clone()],
+                confirmed: true,
+            })
+            .expect_err("shared disk must not be deleted");
+        assert!(matches!(error, Error::InvalidConfig(_)));
+        assert!(backend.list_vms().unwrap().iter().any(|vm| vm.id == id));
+        assert!(backend
+            .list_vms()
+            .unwrap()
+            .iter()
+            .any(|vm| vm.id == shared_id));
+        cleanup_created_vm("qemu:///session", &shared_name, &outcome.disk_path);
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+    }
+
+    #[test]
+    fn session_lifecycle_start_pause_resume_shutdown_and_confirmed_force_stop() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let name = format!("veyron-phase6-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "cccccccc-dddd-eeee-ffff-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        request.config.networks = vec![veyron_core::vm::config::NetworkConfig {
+            attachment: veyron_core::vm::config::NetworkAttachment::Nat,
+            model: veyron_core::vm::config::NetworkModel::Virtio,
+            bridge: None,
+            mac_address: None,
+        }];
+
+        let outcome = backend.create_vm(&request).expect("create lifecycle VM");
+        let id = outcome.summary.id.clone();
+
+        let pause_off = backend.pause_vm(&id).expect_err("pause powered-off VM");
+        assert!(matches!(pause_off, Error::InvalidState(_)));
+
+        backend.start_vm(&id).expect("start session VM");
+        assert_eq!(
+            backend.power_state(&id).unwrap(),
+            veyron_core::vm::VmPowerState::Running
+        );
+
+        backend.pause_vm(&id).expect("pause session VM");
+        assert_eq!(
+            backend.power_state(&id).unwrap(),
+            veyron_core::vm::VmPowerState::Paused
+        );
+
+        backend.resume_vm(&id).expect("resume session VM");
+        assert_eq!(
+            backend.power_state(&id).unwrap(),
+            veyron_core::vm::VmPowerState::Running
+        );
+
+        backend
+            .shutdown_vm(&id)
+            .expect("ACPI shutdown request is accepted");
+        let after_shutdown = backend.power_state(&id).unwrap();
+        assert!(
+            matches!(
+                after_shutdown,
+                veyron_core::vm::VmPowerState::Running | veyron_core::vm::VmPowerState::ShutOff
+            ),
+            "shutdown must not force-stop the guest: {after_shutdown:?}"
+        );
+
+        if after_shutdown != veyron_core::vm::VmPowerState::ShutOff {
+            backend.force_stop_vm(&id).expect("confirmed force stop");
+        }
+        assert_eq!(
+            backend.power_state(&id).unwrap(),
+            veyron_core::vm::VmPowerState::ShutOff
+        );
+
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        assert!(backend.list_vms().unwrap().iter().all(|vm| vm.name != name));
+    }
+
+    #[test]
+    fn session_console_discovery_reads_live_spice_and_vnc_endpoints() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+
+        for (suffix, display) in [
+            ("spice", veyron_core::vm::config::DisplayChannel::Spice),
+            ("vnc", veyron_core::vm::config::DisplayChannel::Vnc),
+        ] {
+            let name = format!("veyron-phase7-{suffix}-{}", std::process::id());
+            let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+                veyron_core::ids::VmId::new(format!(
+                    "dddddddd-eeee-ffff-aaaa-{:012x}",
+                    std::process::id() as u64 + suffix.len() as u64
+                )),
+                name.clone(),
+            ));
+            request.confirmed = true;
+            request.disk.size_gib = 1;
+            request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+            request.config.memory.size_mib = 512;
+            request.config.display = display;
+            request.config.networks = vec![veyron_core::vm::config::NetworkConfig {
+                attachment: veyron_core::vm::config::NetworkAttachment::Nat,
+                model: veyron_core::vm::config::NetworkModel::Virtio,
+                bridge: None,
+                mac_address: None,
+            }];
+
+            let outcome = backend.create_vm(&request).expect("create console VM");
+            let id = outcome.summary.id.clone();
+            let shutoff = backend
+                .console_endpoint(&id)
+                .expect_err("console requires a running guest");
+            assert!(matches!(shutoff, Error::InvalidState(_)));
+
+            backend.start_vm(&id).expect("start console VM");
+            let endpoint = backend
+                .console_endpoint(&id)
+                .expect("discover live graphical console");
+            match display {
+                veyron_core::vm::config::DisplayChannel::Spice => {
+                    assert_eq!(endpoint.protocol, veyron_core::vm::ConsoleProtocol::Spice);
+                }
+                _ => {
+                    assert_eq!(endpoint.protocol, veyron_core::vm::ConsoleProtocol::Vnc);
+                }
+            }
+            assert!(
+                endpoint.port.is_some() || endpoint.socket.is_some() || endpoint.tls_port.is_some()
+            );
+            let uri = endpoint.connection_uri().expect("console URI");
+            assert!(!uri.contains("passwd"));
+            assert!(!format!("{endpoint:?}").contains("passwd"));
+
+            backend.force_stop_vm(&id).expect("stop console VM");
+            cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        }
+    }
+
+    #[test]
+    fn session_embedded_console_connects_spice_and_vnc_then_reconnects() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+
+        for (suffix, display) in [
+            ("spice", veyron_core::vm::config::DisplayChannel::Spice),
+            ("vnc", veyron_core::vm::config::DisplayChannel::Vnc),
+        ] {
+            let name = format!("veyron-phase15-{suffix}-{}", std::process::id());
+            let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+                veyron_core::ids::VmId::new(format!(
+                    "eeeeeeee-ffff-aaaa-bbbb-{:012x}",
+                    std::process::id() as u64 + suffix.len() as u64
+                )),
+                name.clone(),
+            ));
+            request.confirmed = true;
+            request.disk.size_gib = 1;
+            request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+            request.config.memory.size_mib = 512;
+            request.config.display = display;
+            request.config.networks = vec![veyron_core::vm::config::NetworkConfig {
+                attachment: veyron_core::vm::config::NetworkAttachment::Nat,
+                model: veyron_core::vm::config::NetworkModel::Virtio,
+                bridge: None,
+                mac_address: None,
+            }];
+
+            let outcome = backend
+                .create_vm(&request)
+                .expect("create embedded console VM");
+            let id = outcome.summary.id.clone();
+            backend.start_vm(&id).expect("start embedded console VM");
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let endpoint = backend
+                .console_endpoint(&id)
+                .expect("discover live graphical console");
+
+            let mut session = crate::ConsoleSession::connect(&endpoint)
+                .unwrap_or_else(|error| panic!("connect {suffix} console: {error}"));
+            let mut saw_frame = false;
+            for _ in 0..80 {
+                match session.poll() {
+                    Ok(true) => {
+                        saw_frame = session.frame().width > 0 && !session.frame().rgba.is_empty();
+                        if saw_frame {
+                            break;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => panic!("poll {suffix} console: {error}"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            session
+                .send_input(&veyron_core::vm::ConsoleInput::Key {
+                    keysym: 0xff0d,
+                    scancode: 0x1c,
+                    pressed: true,
+                })
+                .unwrap_or_else(|error| panic!("send {suffix} key: {error}"));
+            session
+                .send_input(&veyron_core::vm::ConsoleInput::Pointer {
+                    x: 10,
+                    y: 10,
+                    buttons: 0,
+                })
+                .unwrap_or_else(|error| panic!("send {suffix} pointer: {error}"));
+            drop(session);
+
+            let mut reconnected = crate::ConsoleSession::connect(&endpoint)
+                .unwrap_or_else(|error| panic!("reconnect {suffix} console: {error}"));
+            let _ = reconnected.poll();
+            drop(reconnected);
+
+            assert!(
+                saw_frame,
+                "{suffix} embedded console produced no framebuffer"
+            );
+
+            backend
+                .force_stop_vm(&id)
+                .expect("stop embedded console VM");
+            cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        }
+    }
+
+    #[test]
+    fn system_console_is_unavailable_while_existing_guests_are_powered_off() {
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        let before = backend.list_vms().expect("system inventory");
+        for vm in &before {
+            if vm.state == veyron_core::vm::VmPowerState::ShutOff {
+                let error = backend
+                    .console_endpoint(&vm.id)
+                    .expect_err("powered-off guest has no live console");
+                assert!(matches!(error, Error::InvalidState(_)));
+            }
+        }
+        let after = backend
+            .list_vms()
+            .expect("system inventory after console checks");
+        assert_eq!(before.len(), after.len());
+        for vm in &before {
+            assert!(after
+                .iter()
+                .any(|other| other.id == vm.id && other.state == vm.state));
+        }
+    }
+
+    #[test]
+    fn system_lifecycle_refuses_gpu_passthrough_start_without_changing_existing_vms() {
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        let before = backend.list_vms().expect("system inventory");
+        for vm in &before {
+            let details = backend.get_details(&vm.id).expect("system details");
+            let gpu_guest = details
+                .gpu_assignment
+                .to_lowercase()
+                .contains("passthrough")
+                || details.gpu_assignment.to_lowercase().contains("handoff")
+                || details.gpu_assignment.to_lowercase().contains("pci");
+            if gpu_guest && vm.state == veyron_core::vm::VmPowerState::ShutOff {
+                let start = backend
+                    .start_vm(&vm.id)
+                    .expect_err("GPU passthrough start must stay refused");
+                assert!(
+                    matches!(start, Error::InvalidConfig(_)),
+                    "unexpected GPU start error for {}: {start}",
+                    vm.name
+                );
+            }
+        }
+        let missing = backend
+            .start_vm(&VmId::new("00000000-0000-0000-0000-000000000001"))
+            .expect_err("missing domain");
+        assert!(matches!(missing, Error::NotFound(_)));
+        let after = backend
+            .list_vms()
+            .expect("system inventory after lifecycle checks");
+        assert_eq!(before.len(), after.len());
+        for vm in &before {
+            let current = after
+                .iter()
+                .find(|other| other.id == vm.id)
+                .expect("existing VM remains registered");
+            assert_eq!(current.name, vm.name);
+            assert_eq!(current.state, vm.state);
+        }
+    }
+
+    #[test]
+    fn system_create_reports_storage_or_permission_errors_without_touching_existing_vms() {
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        let before = backend.list_vms().expect("system inventory before create");
+        let name = format!("veyron-phase5-sys-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "bbbbbbbb-cccc-dddd-eeee-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        match backend.create_vm(&request) {
+            Ok(outcome) => {
+                assert_eq!(
+                    outcome.summary.state,
+                    veyron_core::vm::VmPowerState::ShutOff
+                );
+                cleanup_created_vm("qemu:///system", &name, &outcome.disk_path);
+            }
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error,
+                        Error::PermissionDenied(_)
+                            | Error::Hypervisor(_)
+                            | Error::ConnectionFailed(_)
+                    ),
+                    "unexpected system create error: {error}"
+                );
+            }
+        }
+        let after = backend.list_vms().expect("system inventory after create");
+        assert_eq!(before.len(), after.len());
+        for vm in &before {
+            assert!(after
+                .iter()
+                .any(|other| other.id == vm.id && other.name == vm.name));
+        }
+    }
+
+    #[test]
+    fn session_settings_update_offline_guest_and_refuse_running_edits() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let name = format!("veyron-phase8-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "eeeeeeee-ffff-aaaa-bbbb-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        request.config.networks = vec![veyron_core::vm::config::NetworkConfig {
+            attachment: veyron_core::vm::config::NetworkAttachment::Nat,
+            model: veyron_core::vm::config::NetworkModel::Virtio,
+            bridge: None,
+            mac_address: None,
+        }];
+
+        let outcome = backend.create_vm(&request).expect("create settings VM");
+        let id = outcome.summary.id.clone();
+        let original = backend.get_settings(&id).expect("load settings");
+        assert_eq!(original.general.name, name);
+        assert_eq!(original.system.memory_mib, 512);
+        assert!(!original.storage.disks.is_empty());
+
+        let mut edited = original.clone();
+        edited.system.memory_mib = 768;
+        edited.general.description = "phase 8 guest".into();
+        backend
+            .update_settings(&veyron_core::vm::VmSettingsUpdate {
+                original: original.clone(),
+                edited,
+                confirmed: true,
+            })
+            .expect("save offline settings");
+        let saved = backend.get_settings(&id).expect("reload settings");
+        assert_eq!(saved.system.memory_mib, 768);
+        assert_eq!(saved.general.description, "phase 8 guest");
+        assert_eq!(saved.storage.disks[0].path, original.storage.disks[0].path);
+        assert!(std::path::Path::new(&outcome.disk_path).is_file());
+
+        backend.start_vm(&id).expect("start settings VM");
+        let running = backend.get_settings(&id).expect("load running settings");
+        let mut running_edit = running.clone();
+        running_edit.system.memory_mib = 1024;
+        let refused = backend
+            .update_settings(&veyron_core::vm::VmSettingsUpdate {
+                original: running,
+                edited: running_edit,
+                confirmed: true,
+            })
+            .expect_err("running edits refused");
+        assert!(matches!(refused, Error::InvalidState(_)));
+        backend.force_stop_vm(&id).expect("stop settings VM");
+
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        assert!(backend.list_vms().unwrap().iter().all(|vm| vm.name != name));
+    }
+
+    #[test]
+    fn session_settings_define_virtiofs_share_when_host_capability_exists() {
+        if !veyron_core::guest::GuestIntegrationCapabilities::detect().virtiofs_available {
+            return;
+        }
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let suffix = std::process::id();
+        let name = format!("veyron-phase15-share-{suffix}");
+        let id = VmId::new(format!("15151515-1515-1515-1515-{suffix:012x}"));
+        let path = std::env::temp_dir().join(format!("veyron-phase15-share-{suffix}"));
+        std::fs::create_dir_all(&path).expect("create disposable shared directory");
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(id, name.clone()));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        let outcome = backend
+            .create_vm(&request)
+            .expect("create disposable shared-folder VM");
+        let vm_id = outcome.summary.id.clone();
+        let original = backend.get_settings(&vm_id).expect("read VM settings");
+        let mut edited = original.clone();
+        edited
+            .guest_integration
+            .shared_folders
+            .push(veyron_core::guest::SharedFolderMapping {
+                id: "phase15-docs".into(),
+                host_path: path.display().to_string(),
+                mount_tag: "docs".into(),
+                access: veyron_core::guest::SharedFolderAccess::ReadOnly,
+                transport: veyron_core::guest::SharedFolderTransport::VirtioFs,
+                enabled: true,
+            });
+        backend
+            .update_settings(&veyron_core::vm::VmSettingsUpdate {
+                original,
+                edited,
+                confirmed: true,
+            })
+            .expect("define offline VirtIO-FS share");
+        let xml = backend
+            .read_domain_xml(&vm_id)
+            .expect("read updated domain XML");
+        assert!(xml.contains("driver type='virtiofs'"));
+        assert!(xml.contains("target dir='docs'"));
+        assert!(xml.contains("<readonly/>"));
+        assert!(xml.contains("<memoryBacking>"));
+        let saved = backend
+            .get_settings(&vm_id)
+            .expect("reload shared-folder settings");
+        assert_eq!(
+            saved.guest_integration.shared_folders[0].host_path,
+            path.display().to_string()
+        );
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn system_settings_load_does_not_change_existing_guests() {
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        let before = backend.list_vms().expect("system inventory");
+        let mut snapshots = Vec::new();
+        for vm in &before {
+            let settings = backend.get_settings(&vm.id).expect("system settings");
+            snapshots.push((vm.id.clone(), settings.general.name.clone(), vm.state));
+            let refused = backend.update_settings(&veyron_core::vm::VmSettingsUpdate {
+                original: settings.clone(),
+                edited: settings,
+                confirmed: true,
+            });
+            assert!(refused.is_err());
+        }
+        let after = backend.list_vms().expect("system inventory after settings");
+        assert_eq!(before.len(), after.len());
+        for (id, name, state) in snapshots {
+            let current = after.iter().find(|vm| vm.id == id).expect("guest remains");
+            assert_eq!(current.name, name);
+            assert_eq!(current.state, state);
+        }
+    }
+
+    #[test]
+    fn session_usb_discovery_and_hardware_settings_round_trip() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let devices = backend
+            .list_host_usb_devices()
+            .expect("discover host USB devices");
+        for device in &devices {
+            assert!(!device.vendor_id.is_empty());
+            assert!(!device.product_id.is_empty());
+        }
+        let firmware = backend
+            .list_firmware_configs()
+            .expect("discover firmware configurations");
+        assert_eq!(firmware.len(), 2);
+        let capabilities = backend
+            .host_hardware_capabilities()
+            .expect("host hardware capabilities");
+        assert!(capabilities.host_cpus >= 1);
+
+        let name = format!("veyron-phase11-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "aaaaaaaa-bbbb-cccc-dddd-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        let outcome = backend.create_vm(&request).expect("create phase 11 VM");
+        let id = outcome.summary.id.clone();
+        let original = backend.get_settings(&id).expect("load hardware settings");
+        assert!(original.system.ballooning);
+        let mut edited = original.clone();
+        edited.advanced.rng = true;
+        edited.advanced.serial_ports = 1;
+        edited.advanced.input.pointing_device = "usb-tablet".into();
+        backend
+            .update_settings(&veyron_core::vm::VmSettingsUpdate {
+                original: original.clone(),
+                edited,
+                confirmed: true,
+            })
+            .expect("save hardware settings");
+        let saved = backend.get_settings(&id).expect("reload hardware settings");
+        assert!(saved.advanced.rng);
+        assert_eq!(saved.advanced.serial_ports, 1);
+        assert!(saved.usb.devices.is_empty());
+        assert_eq!(saved.storage.disks[0].path, original.storage.disks[0].path);
+
+        let mut incompatible = saved.clone();
+        incompatible.system.chipset = veyron_core::vm::Chipset::I440fx;
+        incompatible.system.firmware = veyron_core::vm::FirmwareKind::UefiSecureBoot;
+        let refused = backend.update_settings(&veyron_core::vm::VmSettingsUpdate {
+            original: saved.clone(),
+            edited: incompatible,
+            confirmed: true,
+        });
+        assert!(refused.is_err());
+
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+    }
+
+    #[test]
+    fn firmware_nvram_is_preserved_when_settings_change() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        if crate::firmware::resolve_firmware(veyron_core::vm::FirmwareKind::Uefi).is_err() {
+            return;
+        }
+        let name = format!("veyron-phase11-nvram-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "bbbbbbbb-cccc-dddd-eeee-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::FirmwareKind::Uefi;
+        request.config.memory.size_mib = 512;
+        let outcome = match backend.create_vm(&request) {
+            Ok(outcome) => outcome,
+            Err(_) => return,
+        };
+        let id = outcome.summary.id.clone();
+        let xml = backend.read_domain_xml(&id).unwrap_or_default();
+        let nvram = crate::firmware::existing_nvram_path(&xml);
+        let before = nvram.as_ref().and_then(|path| std::fs::read(path).ok());
+        let original = backend.get_settings(&id).expect("load uefi settings");
+        let mut edited = original.clone();
+        edited.general.description = "preserve nvram".into();
+        backend
+            .update_settings(&veyron_core::vm::VmSettingsUpdate {
+                original,
+                edited,
+                confirmed: true,
+            })
+            .expect("save uefi settings");
+        if let (Some(path), Some(before)) = (nvram, before) {
+            let after = std::fs::read(&path).expect("nvram remains");
+            assert_eq!(before, after);
+        }
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        if let Some(path) = crate::firmware::existing_nvram_path(&xml) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn session_storage_create_resize_attach_detach_and_delete() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let name = format!("veyron-phase9-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "99999999-aaaa-bbbb-cccc-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        let outcome = backend.create_vm(&request).expect("create storage VM");
+        let id = outcome.summary.id.clone();
+        let original_disk = outcome.disk_path.clone();
+
+        let pools = backend.list_storage_pools().expect("list pools");
+        assert!(!pools.is_empty());
+        let pool = pools
+            .iter()
+            .find(|item| item.name == "veyron" || item.name == "default")
+            .or(pools.first())
+            .expect("a storage pool")
+            .name
+            .clone();
+
+        let extra_name = format!("{name}-extra");
+        let created = backend
+            .create_volume(&veyron_core::storage::CreateVolumeRequest {
+                pool: pool.clone(),
+                name: extra_name.clone(),
+                format: veyron_core::vm::config::DiskFormat::Qcow2,
+                size_gib: 1,
+                confirmed: true,
+            })
+            .expect("create extra volume");
+        assert!(std::path::Path::new(&created.path).is_file());
+        assert!(created.capacity_bytes >= veyron_core::storage::gib_to_bytes(1));
+
+        let duplicate = backend
+            .create_volume(&veyron_core::storage::CreateVolumeRequest {
+                pool: pool.clone(),
+                name: extra_name.clone(),
+                format: veyron_core::vm::config::DiskFormat::Qcow2,
+                size_gib: 1,
+                confirmed: true,
+            })
+            .expect_err("duplicate volume");
+        assert!(matches!(duplicate, Error::AlreadyExists(_)));
+        assert!(std::path::Path::new(&created.path).is_file());
+
+        let invalid = backend
+            .create_volume(&veyron_core::storage::CreateVolumeRequest {
+                pool: pool.clone(),
+                name: format!("{name}-bad"),
+                format: veyron_core::vm::config::DiskFormat::Qcow2,
+                size_gib: 0,
+                confirmed: true,
+            })
+            .expect_err("invalid size");
+        assert!(matches!(invalid, Error::InvalidConfig(_)));
+        assert!(std::path::Path::new(&original_disk).is_file());
+
+        let missing = backend
+            .list_storage_volumes("veyron-missing-pool")
+            .expect_err("missing pool");
+        assert!(matches!(missing, Error::NotFound(_) | Error::Hypervisor(_)));
+
+        let shrunk = backend
+            .resize_volume(&veyron_core::storage::ResizeVolumeRequest {
+                pool: pool.clone(),
+                name: created.name.clone(),
+                size_gib: 1,
+            })
+            .expect_err("resize must grow");
+        assert!(matches!(shrunk, Error::InvalidConfig(_)));
+
+        let resized = backend
+            .resize_volume(&veyron_core::storage::ResizeVolumeRequest {
+                pool: pool.clone(),
+                name: created.name.clone(),
+                size_gib: 2,
+            })
+            .expect("grow volume");
+        assert!(resized.capacity_bytes >= veyron_core::storage::gib_to_bytes(2));
+
+        let attached = backend
+            .attach_disk(&veyron_core::storage::AttachDiskRequest {
+                vm_id: id.clone(),
+                path: created.path.clone(),
+                format: veyron_core::vm::config::DiskFormat::Qcow2,
+                bus: veyron_core::vm::config::StorageControllerKind::Virtio,
+                create: None,
+            })
+            .expect("attach extra disk");
+        assert!(attached.disks.len() >= 2);
+        assert!(attached
+            .disks
+            .iter()
+            .any(|disk| disk.path == created.path && !disk.target.is_empty()));
+
+        let storage = backend.vm_storage(&id).expect("inspect VM storage");
+        assert!(storage.disks[0].capacity_bytes > 0);
+        let extra_target = storage
+            .disks
+            .iter()
+            .find(|disk| disk.path == created.path)
+            .expect("attached disk")
+            .target
+            .clone();
+
+        backend.start_vm(&id).expect("start storage VM");
+        let running = backend
+            .detach_disk(&veyron_core::storage::DetachDiskRequest {
+                vm_id: id.clone(),
+                target: extra_target.clone(),
+                confirmed: true,
+            })
+            .expect_err("running storage edits refused");
+        assert!(matches!(running, Error::InvalidState(_)));
+        backend.force_stop_vm(&id).expect("stop storage VM");
+
+        let detached = backend
+            .detach_disk(&veyron_core::storage::DetachDiskRequest {
+                vm_id: id.clone(),
+                target: extra_target,
+                confirmed: true,
+            })
+            .expect("detach extra disk");
+        assert!(detached.disks.iter().all(|disk| disk.path != created.path));
+        assert!(std::path::Path::new(&created.path).is_file());
+        assert!(std::path::Path::new(&original_disk).is_file());
+
+        let with_cd = backend
+            .add_cdrom(&veyron_core::storage::AddCdromRequest {
+                vm_id: id.clone(),
+                bus: veyron_core::vm::config::StorageControllerKind::Sata,
+            })
+            .expect("add cdrom");
+        let iso = std::env::temp_dir().join(format!("{name}.iso"));
+        std::fs::write(&iso, b"veyron-iso").expect("write temp iso");
+        let iso_path = iso.display().to_string();
+        let cd_target = with_cd
+            .optical
+            .last()
+            .map(|disk| disk.target.clone())
+            .unwrap_or_else(|| "sdb".into());
+        // The create path may already include an empty or populated cdrom; attach to the added drive.
+        backend
+            .attach_iso(&veyron_core::storage::AttachIsoRequest {
+                vm_id: id.clone(),
+                target: cd_target.clone(),
+                iso_path: iso_path.clone(),
+            })
+            .expect("attach iso");
+        let loaded = backend.vm_storage(&id).expect("iso inventory");
+        assert!(loaded.optical.iter().any(|disk| disk.path == iso_path));
+        backend
+            .detach_iso(&veyron_core::storage::DetachIsoRequest {
+                vm_id: id.clone(),
+                target: cd_target.clone(),
+            })
+            .expect("eject iso");
+        let _ = std::fs::remove_file(&iso);
+
+        let unconfirmed = backend
+            .delete_volume(&veyron_core::storage::DeleteVolumeRequest {
+                pool: pool.clone(),
+                name: created.name.clone(),
+                confirmed: false,
+            })
+            .expect_err("delete requires confirmation");
+        assert!(matches!(
+            unconfirmed,
+            Error::StorageDeleteConfirmationRequired
+        ));
+        assert!(std::path::Path::new(&created.path).is_file());
+
+        backend
+            .delete_volume(&veyron_core::storage::DeleteVolumeRequest {
+                pool: pool.clone(),
+                name: created.name.clone(),
+                confirmed: true,
+            })
+            .expect("delete detached volume");
+        assert!(!std::path::Path::new(&created.path).is_file());
+        assert!(std::path::Path::new(&original_disk).is_file());
+
+        cleanup_created_vm("qemu:///session", &name, &original_disk);
+        assert!(backend.list_vms().unwrap().iter().all(|vm| vm.name != name));
+    }
+
+    #[test]
+    fn system_guest_images_report_capacity_when_readable() {
+        let path =
+            "/var/lib/libvirt/images/dynamicgpu-win11/Windows11_Client_x64_en-us_26300_9457.iso";
+        if !std::path::Path::new(path).is_file() {
+            return;
+        }
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        let vms = backend.list_vms().expect("system inventory");
+        let Some(win11) = vms.iter().find(|vm| vm.name == "dynamicgpu-win11") else {
+            return;
+        };
+        let storage = backend.vm_storage(&win11.id).expect("win11 storage");
+        let iso = storage
+            .optical
+            .iter()
+            .find(|disk| disk.path == path)
+            .expect("windows iso attached");
+        assert!(
+            iso.capacity_bytes > 0,
+            "iso capacity {}",
+            iso.capacity_bytes
+        );
+        assert!(
+            iso.allocation_bytes > 0,
+            "iso allocation {}",
+            iso.allocation_bytes
+        );
+        let disk = storage.disks.first().expect("win11 disk");
+        assert!(disk.capacity_bytes > 0);
+        assert!(disk.allocation_bytes > 0);
+    }
+
+    #[test]
+    fn system_storage_listing_does_not_change_existing_guests() {
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        let before = backend.list_vms().expect("system inventory");
+        let mut snapshots = Vec::new();
+        for vm in &before {
+            let xml_storage = backend.vm_storage(&vm.id).ok();
+            snapshots.push((vm.id.clone(), vm.name.clone(), vm.state, xml_storage));
+        }
+        match backend.list_storage_pools() {
+            Ok(pools) => {
+                for pool in pools {
+                    let _ = backend.list_storage_volumes(&pool.name);
+                }
+            }
+            Err(error) => {
+                assert!(matches!(
+                    error,
+                    Error::PermissionDenied(_) | Error::Hypervisor(_) | Error::ConnectionFailed(_)
+                ));
+            }
+        }
+        let denied = backend.create_volume(&veyron_core::storage::CreateVolumeRequest {
+            pool: "veyron-phase9-missing".into(),
+            name: "should-not-exist.qcow2".into(),
+            format: veyron_core::vm::config::DiskFormat::Raw,
+            size_gib: 1,
+            confirmed: true,
+        });
+        assert!(denied.is_err());
+        let after = backend.list_vms().expect("system inventory after storage");
+        assert_eq!(before.len(), after.len());
+        for (id, name, state, storage) in snapshots {
+            let current = after.iter().find(|vm| vm.id == id).expect("guest remains");
+            assert_eq!(current.name, name);
+            assert_eq!(current.state, state);
+            if let Some(original) = storage {
+                let now = backend.vm_storage(&id).expect("storage remains readable");
+                assert_eq!(now.disks.len(), original.disks.len());
+                for (left, right) in now.disks.iter().zip(original.disks.iter()) {
+                    assert_eq!(left.path, right.path);
+                    assert_eq!(left.target, right.target);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_network_maps_to_not_found() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let missing = backend
+            .get_network("veyron-phase10-missing")
+            .expect_err("missing network");
+        assert!(matches!(missing, Error::NotFound(_) | Error::Hypervisor(_)));
+    }
+
+    #[test]
+    fn unavailable_bridge_is_refused() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let refused = backend
+            .create_network(&veyron_core::network::CreateNetworkRequest {
+                name: format!("veyron-phase10-br-{}", std::process::id()),
+                mode: veyron_core::network::VirtualNetworkMode::Bridged,
+                subnet: String::new(),
+                prefix: 24,
+                ipv4_address: String::new(),
+                netmask: String::new(),
+                dhcp_enabled: false,
+                dhcp_start: String::new(),
+                dhcp_end: String::new(),
+                reservations: Vec::new(),
+                dns_forwarders: Vec::new(),
+                dns_hosts: Vec::new(),
+                bridge: "veyron-missing-bridge".into(),
+                available_bridges: Vec::new(),
+                confirmed: true,
+            })
+            .expect_err("missing host bridge");
+        assert!(matches!(refused, Error::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn session_network_create_edit_nics_and_delete() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let net_name = format!("veyron-p10-{}", std::process::id());
+        let vm_name = format!("veyron-p10vm-{}", std::process::id());
+        cleanup_created_network("qemu:///session", &net_name);
+
+        let created = backend.create_network(&veyron_core::network::CreateNetworkRequest {
+            name: net_name.clone(),
+            mode: veyron_core::network::VirtualNetworkMode::Isolated,
+            subnet: "192.168.180.0/24".into(),
+            prefix: 24,
+            ipv4_address: String::new(),
+            netmask: String::new(),
+            dhcp_enabled: true,
+            dhcp_start: "192.168.180.10".into(),
+            dhcp_end: "192.168.180.200".into(),
+            reservations: vec![veyron_core::network::DhcpReservation {
+                mac: "52:54:00:aa:bb:cc".into(),
+                ip: "192.168.180.20".into(),
+                name: "guest".into(),
+            }],
+            dns_forwarders: vec!["1.1.1.1".into()],
+            dns_hosts: vec![veyron_core::network::DnsHost {
+                ip: "192.168.180.1".into(),
+                hostname: "gateway".into(),
+            }],
+            bridge: String::new(),
+            available_bridges: Vec::new(),
+            confirmed: true,
+        });
+        let created = match created {
+            Ok(network) => network,
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error,
+                        Error::PermissionDenied(_)
+                            | Error::Hypervisor(_)
+                            | Error::ConnectionFailed(_)
+                    ),
+                    "unexpected session network create error: {error}"
+                );
+                return;
+            }
+        };
+        assert_eq!(created.name, net_name);
+        assert!(!created.active);
+        assert_eq!(
+            created.mode,
+            veyron_core::network::VirtualNetworkMode::Isolated
+        );
+        assert_eq!(created.reservations[0].ip, "192.168.180.20");
+
+        let duplicate = backend
+            .create_network(&veyron_core::network::CreateNetworkRequest {
+                name: net_name.clone(),
+                mode: veyron_core::network::VirtualNetworkMode::Isolated,
+                subnet: "192.168.180.0/24".into(),
+                prefix: 24,
+                ipv4_address: String::new(),
+                netmask: String::new(),
+                dhcp_enabled: true,
+                dhcp_start: "192.168.180.10".into(),
+                dhcp_end: "192.168.180.200".into(),
+                reservations: Vec::new(),
+                dns_forwarders: Vec::new(),
+                dns_hosts: Vec::new(),
+                bridge: String::new(),
+                available_bridges: Vec::new(),
+                confirmed: true,
+            })
+            .expect_err("duplicate network");
+        assert!(matches!(duplicate, Error::AlreadyExists(_)));
+
+        let updated = backend
+            .update_network(&veyron_core::network::UpdateNetworkRequest {
+                name: net_name.clone(),
+                mode: veyron_core::network::VirtualNetworkMode::Isolated,
+                subnet: "192.168.180.0/24".into(),
+                prefix: 24,
+                ipv4_address: "192.168.180.1".into(),
+                netmask: "255.255.255.0".into(),
+                dhcp_enabled: true,
+                dhcp_start: "192.168.180.20".into(),
+                dhcp_end: "192.168.180.180".into(),
+                reservations: vec![veyron_core::network::DhcpReservation {
+                    mac: "52:54:00:aa:bb:cc".into(),
+                    ip: "192.168.180.30".into(),
+                    name: "guest".into(),
+                }],
+                dns_forwarders: Vec::new(),
+                dns_hosts: Vec::new(),
+                bridge: String::new(),
+                available_bridges: Vec::new(),
+                confirmed: true,
+            })
+            .expect("edit inactive network");
+        assert_eq!(updated.uuid, created.uuid);
+        assert_eq!(updated.dhcp_ranges[0].start, "192.168.180.20");
+        assert_eq!(updated.reservations[0].ip, "192.168.180.30");
+
+        match backend.start_network(&veyron_core::network::StartNetworkRequest {
+            name: net_name.clone(),
+        }) {
+            Ok(active) => {
+                assert!(active.active);
+                let edit_active =
+                    backend.update_network(&veyron_core::network::UpdateNetworkRequest {
+                        name: net_name.clone(),
+                        mode: veyron_core::network::VirtualNetworkMode::Isolated,
+                        subnet: "192.168.180.0/24".into(),
+                        prefix: 24,
+                        ipv4_address: "192.168.180.1".into(),
+                        netmask: "255.255.255.0".into(),
+                        dhcp_enabled: true,
+                        dhcp_start: "192.168.180.20".into(),
+                        dhcp_end: "192.168.180.180".into(),
+                        reservations: Vec::new(),
+                        dns_forwarders: Vec::new(),
+                        dns_hosts: Vec::new(),
+                        bridge: String::new(),
+                        available_bridges: Vec::new(),
+                        confirmed: true,
+                    });
+                assert!(matches!(edit_active, Err(Error::InvalidState(_))));
+                backend
+                    .stop_network(&veyron_core::network::StopNetworkRequest {
+                        name: net_name.clone(),
+                    })
+                    .expect("stop temporary network");
+            }
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error,
+                        Error::PermissionDenied(_)
+                            | Error::Hypervisor(_)
+                            | Error::InvalidState(_)
+                            | Error::ConnectionFailed(_)
+                    ),
+                    "unexpected session network start error: {error}"
+                );
+            }
+        }
+
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "aaaaaaaa-bbbb-cccc-dddd-{:012x}",
+                std::process::id()
+            )),
+            vm_name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        let outcome = backend.create_vm(&request).expect("create network VM");
+        let id = outcome.summary.id.clone();
+        let original_nics = backend.vm_nics(&id).expect("original NICs");
+
+        backend
+            .attach_nic(&veyron_core::network::AttachNicRequest {
+                vm_id: id.clone(),
+                attachment: veyron_core::vm::config::NetworkAttachment::Isolated,
+                source: String::new(),
+                model: veyron_core::vm::config::NetworkModel::Virtio,
+                mac_address: "52:54:00:10:20:20".into(),
+                live: false,
+                confirmed: false,
+            })
+            .expect("attach first NIC");
+        backend.start_vm(&id).expect("start network VM");
+        let running = backend
+            .attach_nic(&veyron_core::network::AttachNicRequest {
+                vm_id: id.clone(),
+                attachment: veyron_core::vm::config::NetworkAttachment::Isolated,
+                source: String::new(),
+                model: veyron_core::vm::config::NetworkModel::E1000,
+                mac_address: "52:54:00:10:20:30".into(),
+                live: false,
+                confirmed: false,
+            })
+            .expect_err("running NIC edits refused");
+        assert!(matches!(running, Error::InvalidState(_)));
+        backend.force_stop_vm(&id).expect("stop network VM");
+
+        let attached = backend
+            .attach_nic(&veyron_core::network::AttachNicRequest {
+                vm_id: id.clone(),
+                attachment: veyron_core::vm::config::NetworkAttachment::HostOnly,
+                source: net_name.clone(),
+                model: veyron_core::vm::config::NetworkModel::E1000,
+                mac_address: "52:54:00:10:20:30".into(),
+                live: false,
+                confirmed: false,
+            })
+            .expect("attach second NIC");
+        assert_eq!(
+            attached.interfaces.len(),
+            original_nics.interfaces.len() + 2
+        );
+        assert!(attached.interfaces.iter().any(|nic| {
+            nic.source == net_name && nic.model == veyron_core::vm::config::NetworkModel::E1000
+        }));
+
+        let listed = backend.get_network(&net_name).expect("network with guest");
+        assert!(listed
+            .connected_guests
+            .iter()
+            .any(|guest| guest.name == vm_name));
+        let delete_busy = backend
+            .delete_network(&veyron_core::network::DeleteNetworkRequest {
+                name: net_name.clone(),
+                confirmed: true,
+            })
+            .expect_err("network still has a guest");
+        assert!(matches!(delete_busy, Error::InvalidConfig(_)));
+
+        let extra_index = attached
+            .interfaces
+            .iter()
+            .find(|nic| nic.source == net_name)
+            .expect("attached NIC")
+            .index;
+
+        backend
+            .update_nic(&veyron_core::network::UpdateNicRequest {
+                vm_id: id.clone(),
+                index: extra_index,
+                attachment: veyron_core::vm::config::NetworkAttachment::Isolated,
+                source: String::new(),
+                model: veyron_core::vm::config::NetworkModel::Rtl8139,
+                mac_address: "52:54:00:10:20:31".into(),
+            })
+            .expect("update NIC");
+        let unconfirmed = backend
+            .detach_nic(&veyron_core::network::DetachNicRequest {
+                vm_id: id.clone(),
+                index: extra_index,
+                confirmed: false,
+            })
+            .expect_err("detach requires confirmation");
+        assert!(matches!(unconfirmed, Error::NicDetachConfirmationRequired));
+        let detached = backend
+            .detach_nic(&veyron_core::network::DetachNicRequest {
+                vm_id: id.clone(),
+                index: extra_index,
+                confirmed: true,
+            })
+            .expect("detach NIC");
+        assert!(detached
+            .interfaces
+            .iter()
+            .all(|nic| nic.mac_address != "52:54:00:10:20:31"));
+
+        cleanup_created_vm("qemu:///session", &vm_name, &outcome.disk_path);
+        backend
+            .delete_network(&veyron_core::network::DeleteNetworkRequest {
+                name: net_name.clone(),
+                confirmed: true,
+            })
+            .expect("delete unused temporary network");
+        assert!(backend
+            .list_networks()
+            .unwrap()
+            .iter()
+            .all(|network| network.name != net_name));
+
+        let nat_name = format!("veyron-p10nat-{}", std::process::id());
+        cleanup_created_network("qemu:///session", &nat_name);
+        let nat = backend.create_network(&veyron_core::network::CreateNetworkRequest {
+            name: nat_name.clone(),
+            mode: veyron_core::network::VirtualNetworkMode::Nat,
+            subnet: "192.168.181.0/24".into(),
+            prefix: 24,
+            ipv4_address: String::new(),
+            netmask: String::new(),
+            dhcp_enabled: true,
+            dhcp_start: "192.168.181.10".into(),
+            dhcp_end: "192.168.181.200".into(),
+            reservations: Vec::new(),
+            dns_forwarders: Vec::new(),
+            dns_hosts: Vec::new(),
+            bridge: String::new(),
+            available_bridges: Vec::new(),
+            confirmed: true,
+        });
+        match nat {
+            Ok(network) => {
+                assert_eq!(network.mode, veyron_core::network::VirtualNetworkMode::Nat);
+                assert!(!network.active);
+                let _ = backend.start_network(&veyron_core::network::StartNetworkRequest {
+                    name: nat_name.clone(),
+                });
+                if backend
+                    .get_network(&nat_name)
+                    .map(|item| item.active)
+                    .unwrap_or(false)
+                {
+                    let _ = backend.stop_network(&veyron_core::network::StopNetworkRequest {
+                        name: nat_name.clone(),
+                    });
+                }
+                backend
+                    .delete_network(&veyron_core::network::DeleteNetworkRequest {
+                        name: nat_name.clone(),
+                        confirmed: true,
+                    })
+                    .expect("delete temporary NAT network");
+            }
+            Err(error) => {
+                assert!(
+                    matches!(
+                        error,
+                        Error::PermissionDenied(_)
+                            | Error::Hypervisor(_)
+                            | Error::ConnectionFailed(_)
+                    ),
+                    "unexpected session NAT create error: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn system_network_listing_does_not_change_existing_guests() {
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        let before_vms = backend.list_vms().expect("system inventory");
+        let mut snapshots = Vec::new();
+        for vm in &before_vms {
+            let nics = backend.vm_nics(&vm.id).ok();
+            snapshots.push((vm.id.clone(), vm.name.clone(), vm.state, nics));
+        }
+        let before_networks = backend.list_networks().unwrap_or_default();
+        let default_before = before_networks
+            .iter()
+            .find(|network| network.name == "default")
+            .cloned();
+        let denied = backend.create_network(&veyron_core::network::CreateNetworkRequest {
+            name: "default".into(),
+            mode: veyron_core::network::VirtualNetworkMode::Nat,
+            subnet: "192.168.122.0/24".into(),
+            prefix: 24,
+            ipv4_address: "192.168.122.1".into(),
+            netmask: "255.255.255.0".into(),
+            dhcp_enabled: true,
+            dhcp_start: "192.168.122.2".into(),
+            dhcp_end: "192.168.122.254".into(),
+            reservations: Vec::new(),
+            dns_forwarders: Vec::new(),
+            dns_hosts: Vec::new(),
+            bridge: String::new(),
+            available_bridges: Vec::new(),
+            confirmed: true,
+        });
+        assert!(denied.is_err());
+        let after_networks = backend.list_networks().unwrap_or_default();
+        if let Some(original) = default_before {
+            let current = after_networks
+                .iter()
+                .find(|network| network.name == "default")
+                .expect("default network remains");
+            assert_eq!(current.uuid, original.uuid);
+            assert_eq!(current.active, original.active);
+            assert_eq!(current.ipv4_address, original.ipv4_address);
+            assert_eq!(current.bridge, original.bridge);
+            assert_eq!(current.dhcp_ranges, original.dhcp_ranges);
+        }
+        let after_vms = backend.list_vms().expect("system inventory after networks");
+        assert_eq!(before_vms.len(), after_vms.len());
+        for (id, name, state, nics) in snapshots {
+            let current = after_vms
+                .iter()
+                .find(|vm| vm.id == id)
+                .expect("guest remains");
+            assert_eq!(current.name, name);
+            assert_eq!(current.state, state);
+            if let Some(original) = nics {
+                let now = backend.vm_nics(&id).expect("NICs remain readable");
+                assert_eq!(now.interfaces.len(), original.interfaces.len());
+                for (left, right) in now.interfaces.iter().zip(original.interfaces.iter()) {
+                    assert_eq!(left.mac_address, right.mac_address);
+                    assert_eq!(left.source, right.source);
+                    assert_eq!(left.model, right.model);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_snapshots_restore_rename_delete_and_clones() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let system_before = live("qemu:///system").and_then(|system| {
+            let vms = system.list_vms().ok()?;
+            let mut snapshots = Vec::new();
+            for vm in &vms {
+                snapshots.push((vm.id.clone(), vm.name.clone(), vm.state));
+            }
+            Some(snapshots)
+        });
+
+        let name = format!("veyron-phase12-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "12121212-aaaa-bbbb-cccc-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        let outcome = backend.create_vm(&request).expect("create snapshot VM");
+        let id = outcome.summary.id.clone();
+        let original_disk = outcome.disk_path.clone();
+
+        let listed = backend.list_snapshots(&id).expect("list empty snapshots");
+        assert!(listed.snapshots.is_empty());
+        assert!(listed.capabilities.internal || listed.capabilities.external);
+
+        let created = backend
+            .create_snapshot(&veyron_core::snapshot::CreateSnapshotRequest {
+                vm_id: id.clone(),
+                name: "before-upgrade".into(),
+                description: "clean install".into(),
+                kind: veyron_core::snapshot::SnapshotKind::Internal,
+                include_memory: false,
+            })
+            .expect("create internal snapshot");
+        assert_eq!(created.snapshots.len(), 1);
+        assert_eq!(created.snapshots[0].name, "before-upgrade");
+        assert_eq!(created.snapshots[0].description, "clean install");
+        assert!(
+            created.current.as_deref() == Some("before-upgrade") || created.snapshots[0].current
+        );
+
+        let duplicate = backend
+            .create_snapshot(&veyron_core::snapshot::CreateSnapshotRequest {
+                vm_id: id.clone(),
+                name: "before-upgrade".into(),
+                description: String::new(),
+                kind: veyron_core::snapshot::SnapshotKind::Internal,
+                include_memory: false,
+            })
+            .expect_err("duplicate snapshot");
+        assert!(matches!(duplicate, Error::AlreadyExists(_)));
+
+        if created.capabilities.external {
+            let child = backend
+                .create_snapshot(&veyron_core::snapshot::CreateSnapshotRequest {
+                    vm_id: id.clone(),
+                    name: "overlay".into(),
+                    description: "external child".into(),
+                    kind: veyron_core::snapshot::SnapshotKind::External,
+                    include_memory: false,
+                })
+                .expect("create external snapshot");
+            assert!(child.snapshots.iter().any(|item| item.name == "overlay"));
+            assert!(child
+                .snapshots
+                .iter()
+                .any(|item| item.name == "overlay" && item.depth >= 1 || item.parent.is_some()));
+        }
+
+        let renamed = backend
+            .rename_snapshot(&veyron_core::snapshot::RenameSnapshotRequest {
+                vm_id: id.clone(),
+                current_name: "before-upgrade".into(),
+                new_name: "clean-install".into(),
+            })
+            .expect_err("the qcow2 tag of an internal snapshot cannot change");
+        assert!(matches!(renamed, Error::InvalidConfig(_)));
+
+        backend
+            .restore_snapshot(&veyron_core::snapshot::RestoreSnapshotRequest {
+                vm_id: id.clone(),
+                name: "before-upgrade".into(),
+                confirmed: true,
+            })
+            .expect("restore powered-off snapshot");
+        backend
+            .start_vm(&id)
+            .expect("start guest before restore of powered-off snapshot");
+        let restored = backend
+            .restore_snapshot(&veyron_core::snapshot::RestoreSnapshotRequest {
+                vm_id: id.clone(),
+                name: "before-upgrade".into(),
+                confirmed: true,
+            })
+            .expect("restore snapshot");
+        assert_eq!(
+            backend.power_state(&id).unwrap(),
+            veyron_core::vm::VmPowerState::ShutOff
+        );
+        assert!(restored
+            .snapshots
+            .iter()
+            .any(|item| item.name == "before-upgrade"));
+
+        let unconfirmed = backend
+            .delete_snapshot(&veyron_core::snapshot::DeleteSnapshotRequest {
+                vm_id: id.clone(),
+                name: "before-upgrade".into(),
+                delete_children: true,
+                confirmed: false,
+            })
+            .expect_err("delete confirmation");
+        assert!(matches!(
+            unconfirmed,
+            Error::SnapshotDeleteConfirmationRequired
+        ));
+        backend
+            .delete_snapshot(&veyron_core::snapshot::DeleteSnapshotRequest {
+                vm_id: id.clone(),
+                name: "before-upgrade".into(),
+                delete_children: true,
+                confirmed: true,
+            })
+            .expect("delete snapshot tree");
+        assert!(backend.list_snapshots(&id).unwrap().snapshots.is_empty());
+
+        let pools = backend.list_storage_pools().expect("list pools");
+        let pool = pools
+            .iter()
+            .find(|item| item.name == "veyron" || item.name == "default")
+            .or(pools.first())
+            .expect("a storage pool")
+            .name
+            .clone();
+        let storage = backend.vm_storage(&id).expect("source storage");
+        let source_path = storage.disks[0].path.clone();
+
+        // Snapshots legitimately changed image metadata; cloning must not.
+        let original_bytes = std::fs::read(&original_disk).expect("read source disk");
+        let clone_name = format!("{name}-full");
+        let cloned = backend
+            .clone_vm(
+                &veyron_core::clone::CloneVmRequest {
+                    source_id: id.clone(),
+                    name: clone_name.clone(),
+                    kind: veyron_core::clone::CloneKind::Full,
+                    pool: pool.clone(),
+                    disks: vec![veyron_core::clone::CloneDiskTarget {
+                        source_path: source_path.clone(),
+                        target_name: format!("{clone_name}.qcow2"),
+                    }],
+                    confirmed: true,
+                },
+                &veyron_core::clone::NoopCloneControl,
+            )
+            .expect("full clone");
+        assert_ne!(cloned.summary.id, id);
+        assert_eq!(cloned.summary.state, veyron_core::vm::VmPowerState::ShutOff);
+        assert_ne!(cloned.disk_paths[0], original_disk);
+        assert!(std::path::Path::new(&cloned.disk_paths[0]).is_file());
+        let clone_storage = backend.vm_storage(&cloned.summary.id).expect("clone disks");
+        assert_eq!(clone_storage.disks[0].path, cloned.disk_paths[0]);
+        assert_eq!(
+            backend.get_details(&id).unwrap().name,
+            name,
+            "source name stays the same"
+        );
+        assert!(
+            std::fs::read(&original_disk).unwrap() == original_bytes,
+            "cloning changed the source disk"
+        );
+
+        let duplicate_clone = backend
+            .clone_vm(
+                &veyron_core::clone::CloneVmRequest {
+                    source_id: id.clone(),
+                    name: clone_name.clone(),
+                    kind: veyron_core::clone::CloneKind::Full,
+                    pool: pool.clone(),
+                    disks: vec![veyron_core::clone::CloneDiskTarget {
+                        source_path: source_path.clone(),
+                        target_name: format!("{clone_name}-again.qcow2"),
+                    }],
+                    confirmed: true,
+                },
+                &veyron_core::clone::NoopCloneControl,
+            )
+            .expect_err("duplicate clone name");
+        assert!(matches!(duplicate_clone, Error::AlreadyExists(_)));
+
+        let missing_pool = backend
+            .clone_vm(
+                &veyron_core::clone::CloneVmRequest {
+                    source_id: id.clone(),
+                    name: format!("{name}-missing"),
+                    kind: veyron_core::clone::CloneKind::Full,
+                    pool: "veyron-phase12-missing-pool".into(),
+                    disks: vec![veyron_core::clone::CloneDiskTarget {
+                        source_path: source_path.clone(),
+                        target_name: format!("{name}-missing.qcow2"),
+                    }],
+                    confirmed: true,
+                },
+                &veyron_core::clone::NoopCloneControl,
+            )
+            .expect_err("missing pool");
+        assert!(missing_pool.to_string().len() > 8);
+        assert!(backend
+            .list_vms()
+            .unwrap()
+            .iter()
+            .all(|vm| vm.name != format!("{name}-missing")));
+
+        let occupied = format!("{name}-occupied.qcow2");
+        backend
+            .create_volume(&veyron_core::storage::CreateVolumeRequest {
+                pool: pool.clone(),
+                name: occupied.clone(),
+                format: veyron_core::vm::config::DiskFormat::Qcow2,
+                size_gib: 1,
+                confirmed: true,
+            })
+            .expect("occupy clone destination");
+        let partial = backend
+            .clone_vm(
+                &veyron_core::clone::CloneVmRequest {
+                    source_id: id.clone(),
+                    name: format!("{name}-partial"),
+                    kind: veyron_core::clone::CloneKind::Full,
+                    pool: pool.clone(),
+                    disks: vec![veyron_core::clone::CloneDiskTarget {
+                        source_path: source_path.clone(),
+                        target_name: occupied.clone(),
+                    }],
+                    confirmed: true,
+                },
+                &veyron_core::clone::NoopCloneControl,
+            )
+            .expect_err("occupied volume");
+        assert!(matches!(partial, Error::AlreadyExists(_)));
+        assert!(backend
+            .list_vms()
+            .unwrap()
+            .iter()
+            .all(|vm| vm.name != format!("{name}-partial")));
+        assert_eq!(std::fs::read(&original_disk).unwrap(), original_bytes);
+
+        let linked_name = format!("{name}-linked");
+        match backend.clone_vm(
+            &veyron_core::clone::CloneVmRequest {
+                source_id: id.clone(),
+                name: linked_name.clone(),
+                kind: veyron_core::clone::CloneKind::Linked,
+                pool: pool.clone(),
+                disks: vec![veyron_core::clone::CloneDiskTarget {
+                    source_path: source_path.clone(),
+                    target_name: format!("{linked_name}.qcow2"),
+                }],
+                confirmed: true,
+            },
+            &veyron_core::clone::NoopCloneControl,
+        ) {
+            Ok(linked) => {
+                assert_ne!(linked.disk_paths[0], original_disk);
+                assert_eq!(std::fs::read(&original_disk).unwrap(), original_bytes);
+                cleanup_created_vm("qemu:///session", &linked_name, &linked.disk_paths[0]);
+            }
+            Err(error) => {
+                assert!(
+                    matches!(error, Error::InvalidConfig(_) | Error::Hypervisor(_)),
+                    "unexpected linked clone error: {error}"
+                );
+            }
+        }
+
+        cleanup_created_vm("qemu:///session", &clone_name, &cloned.disk_paths[0]);
+        cleanup_created_vm("qemu:///session", &name, &original_disk);
+        if let Ok(conn) = Connect::open(Some("qemu:///session")) {
+            if let Ok(pool_handle) = conn.lookup_storage_pool_by_name(&pool) {
+                if let Ok(volume) = pool_handle.lookup_storage_vol_by_name(&occupied) {
+                    let _ = volume.delete(0);
+                }
+            }
+        }
+
+        if let (Some(system), Some(before)) = (live("qemu:///system"), system_before) {
+            let after = system.list_vms().expect("system inventory after phase 12");
+            assert_eq!(before.len(), after.len());
+            for (sid, sname, state) in before {
+                let current = after.iter().find(|vm| vm.id == sid).expect("guest remains");
+                assert_eq!(current.name, sname);
+                assert_eq!(current.state, state);
+            }
+        }
+    }
+
+    #[test]
+    fn system_snapshot_listing_does_not_change_existing_guests() {
+        let Some(backend) = live("qemu:///system") else {
+            return;
+        };
+        let before = backend.list_vms().expect("system inventory");
+        let mut snapshots = Vec::new();
+        for vm in &before {
+            let listed = backend.list_snapshots(&vm.id).ok();
+            snapshots.push((vm.id.clone(), vm.name.clone(), vm.state, listed));
+        }
+        let after = backend.list_vms().expect("system inventory after listing");
+        assert_eq!(before.len(), after.len());
+        for (id, name, state, listed) in snapshots {
+            let current = after.iter().find(|vm| vm.id == id).expect("guest remains");
+            assert_eq!(current.name, name);
+            assert_eq!(current.state, state);
+            if let Some(original) = listed {
+                if let Ok(now) = backend.list_snapshots(&id) {
+                    assert_eq!(now.snapshots.len(), original.snapshots.len());
+                }
+            }
+        }
+    }
+
+    fn cleanup_created_network(uri: &str, name: &str) {
+        let Ok(conn) = Connect::open(Some(uri)) else {
+            return;
+        };
+        if let Ok(network) = conn.lookup_network_by_name(name) {
+            if network.is_active().unwrap_or(false) {
+                let _ = network.destroy();
+            }
+            let _ = network.undefine();
+        }
+    }
+
+    fn cleanup_created_vm(uri: &str, name: &str, disk_path: &str) {
+        let Ok(conn) = Connect::open(Some(uri)) else {
+            return;
+        };
+        if let Ok(domain) = conn.lookup_domain_by_name(name) {
+            if domain.is_active().unwrap_or(false) {
+                let _ = domain.destroy();
+            }
+            let _ = domain.undefine();
+        }
+        if let Ok(pool) = conn.lookup_storage_pool_by_name("veyron") {
+            let volume_name = std::path::Path::new(disk_path)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or(name);
+            if let Ok(volume) = pool.lookup_storage_vol_by_name(volume_name) {
+                let _ = volume.delete(0);
+            }
+        }
+    }
+
+    #[test]
+    fn session_reads_continue_while_a_change_is_running() {
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let change = backend.changes.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (done, finished) = std::sync::mpsc::channel();
+            let backend = &backend;
+            scope.spawn(move || {
+                // Reconnecting must not interrupt operations in progress.
+                backend.connect("qemu:///session").unwrap();
+                assert!(matches!(backend.readiness(), BackendReadiness::Ready));
+                backend.list_vms().unwrap();
+                let _ = done.send(());
+            });
+            let result = finished.recv_timeout(std::time::Duration::from_secs(10));
+            drop(change);
+            result.expect("reads waited for the running change");
+        });
+    }
+}

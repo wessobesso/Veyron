@@ -1,0 +1,67 @@
+import { Button, Palette } from "std-widgets.slint";
+import { MutedText, SectionTitle } from "widgets.slint";
+
+export component AboutWindow inherits Window {
+    title: "About Veyron";
+    preferred-width: 480px;
+    preferred-height: 320px;
+    min-width: 420px;
+    min-height: 280px;
+    background: Palette.background;
+
+    in-out property <int> theme-index: 0;
+    callback close-requested();
+
+    changed theme-index => {
+        root.apply-theme();
+    }
+
+    init => {
+        root.apply-theme();
+    }
+
+    public function apply-theme() {
+        Palette.color-scheme = root.theme-index == 1 ? ColorScheme.light
+            : root.theme-index == 2 ? ColorScheme.dark
+            : ColorScheme.unknown;
+    }
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 10px;
+
+        SectionTitle {
+            text: "Veyron";
+            font-size: 24px;
+        }
+
+        Text {
+            text: "Version 0.1.0";
+            color: Palette.foreground;
+        }
+
+        MutedText {
+            text: "Linux desktop virtualization manager.";
+        }
+
+        MutedText {
+            text: "Copyright (C) Veyron contributors. Licensed under the GNU General Public License, version 3 or later. This program comes with ABSOLUTELY NO WARRANTY.";
+        }
+
+        MutedText {
+            text: "Slint is used under the GNU GPLv3. DynamicGPU is optional, proprietary, and external to Veyron.";
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        HorizontalLayout {
+            alignment: end;
+            Button {
+                text: "Close";
+                clicked => {
+                    root.close-requested();
+                }
+            }
+        }
+    }
+}

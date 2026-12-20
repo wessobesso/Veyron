@@ -1,0 +1,22 @@
+[package]
+name = "veyron"
+description = "Veyron desktop virtualization application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "veyron"
+path = "src/main.rs"
+
+[dependencies]
+slint.workspace = true
+veyron-core.workspace = true
+veyron-virt.workspace = true
+veyron-gpu.workspace = true
+veyron-ipc.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
