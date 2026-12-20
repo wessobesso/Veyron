@@ -460,7 +460,7 @@ impl AppRuntime {
             .iter()
             .find(|machine| machine.vm_id == *id && machine.connection == connection)
             .ok_or_else(|| {
-                crate::error::Error::InvalidState(
+                crate::error::Error::GpuRefused(
                     "the host PCI devices of this virtual machine could not be read".into(),
                 )
             })?;
@@ -560,7 +560,7 @@ impl AppRuntime {
         use crate::error::Error;
 
         let outdated = || {
-            Error::InvalidState(
+            Error::GpuRefused(
                 "the situation changed since the review; review the change again".into(),
             )
         };
@@ -568,12 +568,12 @@ impl AppRuntime {
             return Err(outdated());
         }
         let reviewed = review.preview.as_ref().ok_or_else(|| {
-            Error::InvalidState("this assignment was refused by a compatibility check".into())
+            Error::GpuRefused("this assignment was refused by a compatibility check".into())
         })?;
         if let Some(gpu) = &review.gpu {
             let now = self.review_gpu_assignment(review.change.vm_id(), gpu)?;
             if let Some(blocker) = crate::gpu::passthrough::first_blocker(&now.checks) {
-                return Err(Error::InvalidState(
+                return Err(Error::GpuRefused(
                     blocker.detail.trim_end_matches('.').to_string(),
                 ));
             }

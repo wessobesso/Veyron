@@ -499,7 +499,7 @@ fn check_driver(gpu: &GpuDevice, ready: bool) -> Check {
     );
     if let Some((address, driver)) = gpu.passthrough_functions().iter().find_map(|function| {
         let pinned = function.driver_override.as_ref()?;
-        (pinned != VFIO_DRIVER).then(|| (&function.address, pinned))
+        (pinned != VFIO_DRIVER).then_some((&function.address, pinned))
     }) {
         detail.push_str(&format!(
             " Something on this computer pins {address} to {driver}."
@@ -624,8 +624,11 @@ pub fn require_ready_to_start(
     machine: &VmPciAssignment,
     assignments: &PciAssignments,
 ) -> Result<()> {
-    let refuse = |reason: String| Err(Error::InvalidState(reason));
+    let refuse = |reason: String| Err(Error::GpuRefused(reason));
     require_startable_definition(machine)?;
+    if inventory.simulated && !machine.devices.is_empty() {
+        return refuse("simulated hardware cannot be used to start a virtual machine".into());
+    }
     let mut remaining: Vec<&PciAddress> = machine.devices.iter().map(|dev| &dev.address).collect();
     for gpu in inventory.gpus.iter().filter(|gpu| machine.uses(gpu)) {
         let functions = gpu.passthrough_functions();
@@ -685,22 +688,22 @@ pub fn require_ready_to_start(
 /// The part of the start check that needs only the definition.
 pub fn require_startable_definition(machine: &VmPciAssignment) -> Result<()> {
     if machine.role == GpuRole::DynamicHandoff {
-        return Err(Error::InvalidState(
+        return Err(Error::GpuRefused(
             "dynamic GPU handoff is not available yet, so this virtual machine cannot start".into(),
         ));
     }
     if machine.devices.iter().any(|device| !device.in_definition) {
-        return Err(Error::InvalidState(
+        return Err(Error::GpuRefused(
             "a host GPU was requested for this virtual machine but never added to its definition; assign or remove it in the GPU window".into(),
         ));
     }
     if machine.devices.iter().any(|device| device.managed) {
-        return Err(Error::InvalidState(
+        return Err(Error::GpuRefused(
             "this definition tells libvirt to take a PCI device from its host driver, which can stop the host desktop; Veyron does not start it".into(),
         ));
     }
     if !machine.devices.is_empty() && !machine.saved_by_veyron {
-        return Err(Error::InvalidState(
+        return Err(Error::GpuRefused(
             "the host PCI devices of this virtual machine were not assigned by Veyron, so it does not start it".into(),
         ));
     }
@@ -999,6 +1002,10 @@ mod tests {
             unchecked: Vec::new(),
         };
         assert!(refused(&host, &machine("mine", &both, false), &used).contains("other"));
+        // A test folder says nothing about this computer.
+        host.simulated = true;
+        assert!(refused(&host, &machine("mine", &both, false), &none).contains("simulated"));
+        host.simulated = false;
         // One function went back to the host.
         host.gpus[0].functions[1].driver = Some("snd_hda_intel".into());
         assert!(refused(&host, &machine("mine", &both, false), &none).contains("02:00.1"));

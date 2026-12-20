@@ -317,10 +317,17 @@ impl GpuManagerWindow {
             .as_ref()
             .map(|preview| (tidy(&preview.added), tidy(&preview.removed)))
             .unwrap_or_default();
+        dialog.set_added_lines(added.lines().count() as i32);
+        dialog.set_removed_lines(removed.lines().count() as i32);
         dialog.set_added(added.into());
         dialog.set_removed(removed.into());
         dialog.set_checks(checks_model(&review.checks));
-        dialog.set_host_steps(strings(review.host_steps.clone()));
+        // Preparing the host does not help an assignment that is refused.
+        let steps = match review.preview {
+            Some(_) => review.host_steps.clone(),
+            None => Vec::new(),
+        };
+        dialog.set_host_steps(strings(steps));
         dialog.set_theme_index((self.context)().theme);
         let _ = dialog.show();
     }
@@ -646,7 +653,7 @@ fn assignment_state(gpu: &GpuDevice, machine: &VmPciAssignment) -> &'static str 
     } else if machine.devices.iter().any(|device| device.managed) {
         "Set up outside Veyron. libvirt would take the GPU from the host at start, so Veyron does not start this machine."
     } else if gpu.is_ready_for_passthrough() {
-        "Saved. The host is prepared, but passthrough is not tested."
+        "Saved. vfio-pci has the GPU, but passthrough is not tested."
     } else {
         "Saved. The host still owns the GPU, so the machine cannot start."
     }
@@ -784,21 +791,20 @@ pub fn inventory_status(readiness: &BackendReadiness) -> &'static str {
     }
 }
 
-/// Remove the indentation that only makes sense inside the definition.
+/// Indent by nesting. The parts come from different depths of the definition.
 fn tidy(xml: &str) -> String {
-    let lines: Vec<&str> = xml.lines().filter(|line| !line.trim().is_empty()).collect();
-    let indent = |line: &&str| line.len() - line.trim_start().len();
-    let common = lines
-        .iter()
-        .filter(|line| line.starts_with(' '))
-        .map(indent)
-        .min()
-        .unwrap_or(0);
-    lines
-        .iter()
-        .map(|line| &line[common.min(indent(line))..])
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut depth = 0_usize;
+    let mut lines = Vec::new();
+    for line in xml.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line.starts_with("</") {
+            depth = depth.saturating_sub(1);
+        }
+        lines.push(format!("{}{line}", "  ".repeat(depth)));
+        if line.starts_with('<') && !line.ends_with("/>") && !line.contains("</") {
+            depth += 1;
+        }
+    }
+    lines.join("\n")
 }
 
 fn kind(support: Support) -> &'static str {
@@ -888,10 +894,10 @@ mod tests {
     }
 
     #[test]
-    fn proposed_xml_is_shown_without_outer_indentation() {
+    fn proposed_xml_is_indented_by_nesting() {
         assert_eq!(
-            tidy("<gpu>\n      </gpu>\n    <hostdev>\n      <source/>\n    </hostdev>\n"),
-            "<gpu>\n  </gpu>\n<hostdev>\n  <source/>\n</hostdev>"
+            tidy("<gpu>\n      <device>a</device>\n  </gpu>\n    <hostdev>\n      <source/>\n    </hostdev>\n"),
+            "<gpu>\n  <device>a</device>\n</gpu>\n<hostdev>\n  <source/>\n</hostdev>"
         );
     }
 }

@@ -39,6 +39,10 @@ pub enum Error {
     #[error("this operation is not available yet: {0}")]
     ReadOnly(&'static str),
 
+    /// A GPU assignment, or the start of a machine that has one, was refused.
+    #[error("GPU assignment refused: {0}")]
+    GpuRefused(String),
+
     /// The hypervisor returned an error during a hypervisor operation.
     #[error("hypervisor error: {0}")]
     Hypervisor(String),
@@ -173,6 +177,9 @@ impl Error {
             | Self::ExportConfirmationRequired
             | Self::TemplateDeleteConfirmationRequired => {
                 "Review the confirmation dialog and confirm only if the described change is intended."
+            }
+            Self::GpuRefused(_) => {
+                "The GPUs window shows every check and the host preparation that is missing."
             }
             Self::InvalidState(_) => {
                 "Wait until the virtual machine reaches a compatible power state, then retry."

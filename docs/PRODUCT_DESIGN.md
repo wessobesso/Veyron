@@ -115,16 +115,17 @@ Settings uses a category list on the left and a form on the right. Categories ar
 | USB | Controller generation and device filters later |
 | Shared folders | Offline VirtIO-FS host directory mappings, read-only/read-write access, guest mount tags; guest-side mounting remains the user's responsibility |
 | User interface | Mini-toolbar and console window options later |
-| Passthrough | Host PCI devices for permanent assignment |
-| Dynamic GPU | Visible only as an explicit optional mode; requires DynamicGPU when used |
+| Passthrough | Permanent GPU assignment, in the separate GPUs window |
+| Dynamic GPU | Not offered before Phase 17 |
 
-GPU assignment lives under Display, with three exclusive modes:
+GPU assignment has its own window, because it depends on the GPU, the virtual machine, and all other machines at once:
 
-1. Emulated display
-2. Permanent GPU passthrough
-3. Dynamic GPU handoff through DynamicGPU
+1. The list shows each GPU with its address, driver, IOMMU group, display use, assignment, and status.
+2. The details explain every check, the PCI functions, and the machines that have the GPU.
+3. The user selects a machine and opens the review, which shows the exact change and the missing host preparation.
+4. After confirmation the definition is saved and read back. The result says "saved", never "working".
 
-Permanent passthrough remains available when DynamicGPU is not installed. Dynamic handoff is hidden or disabled unless the user explicitly chooses it, and it is refused at start time if DynamicGPU is unavailable.
+The creation wizard does not ask for PCI addresses. It can open the GPUs window for the new machine.
 
 ## Global preferences
 
@@ -136,7 +137,7 @@ Application preferences are separate from VM settings:
 | Input | Host key later |
 | Display | Color theme, compact toolbar, larger inventory text |
 | Network | Awareness of host networks; no hidden network daemon in Veyron itself |
-| GPU | Read-only host GPU summary later; DynamicGPU availability |
+| GPU | Pointer to the GPUs window; DynamicGPU availability |
 | Language | Later |
 | About | Version, license notice, third-party credits |
 
@@ -159,8 +160,8 @@ Console windows stay separate from the manager window so the manager remains res
 The UI treats DynamicGPU as an optional capability:
 
 - If DynamicGPU is absent, the manager still lists VMs, creates VMs, and can configure permanent passthrough.
-- Dynamic handoff settings explain that DynamicGPU must be installed and reachable.
-- Start of a dynamic-handoff VM fails closed with a clear message when DynamicGPU is unavailable.
+- Dynamic handoff is not offered until it is implemented.
+- Start of a dynamic-handoff VM fails closed with a clear message.
 - Permanent passthrough never routes through DynamicGPU controls.
 
 Veyron does not present invented DynamicGPU commands, sockets, or protocol fields. When DynamicGPU publishes an interface, the UI consumes availability and handoff results through Veyron’s integration port.
@@ -180,4 +181,4 @@ Veyron may follow widely known desktop hypervisor interaction patterns: sidebar,
 
 ## Current UI status
 
-Phases 11–15 add USB, TPM, Secure Boot, advanced hardware, safe VM removal, virtual NVMe, limited live disk and network interface attachment, and offline VirtIO-FS shared-folder settings. Shared-folder paths and tags appear in the settings review before saving; the host must have `virtiofsd`, and the guest must support and mount VirtIO-FS. Settings changes other than the verified live disk and NIC attachment paths are offline. Live NIC attachment is offered in the Network window for running guests, after confirmation. Live disk and NIC removal, live USB changes, and live CPU/memory changes remain unavailable. Host GPU assignment is not activated by these settings features.
+Phases 11–15 add USB, TPM, Secure Boot, advanced hardware, safe VM removal, virtual NVMe, limited live disk and network interface attachment, and offline VirtIO-FS shared-folder settings. Shared-folder paths and tags appear in the settings review before saving; the host must have `virtiofsd`, and the guest must support and mount VirtIO-FS. Settings changes other than the verified live disk and NIC attachment paths are offline. Live NIC attachment is offered in the Network window for running guests, after confirmation. Live disk and NIC removal, live USB changes, and live CPU/memory changes remain unavailable. Phase 16 adds the GPUs window for permanent assignment.

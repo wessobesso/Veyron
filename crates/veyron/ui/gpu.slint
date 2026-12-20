@@ -259,6 +259,8 @@ export component GpuReviewWindow inherits Window {
     in property <[CheckItem]> checks: [];
     in property <string> added: "";
     in property <string> removed: "";
+    in property <int> added-lines: 0;
+    in property <int> removed-lines: 0;
     in property <[string]> host-steps: [];
     in property <bool> allowed: false;
     in property <string> acknowledgement: "";
@@ -306,7 +308,7 @@ export component GpuReviewWindow inherits Window {
                         read-only: true;
                         wrap: no-wrap;
                         font-size: 12px;
-                        height: 230px;
+                        height: min(300px, root.added-lines * 16px + 30px);
                     }
                     if root.removed != "": SectionTitle { text: "Removed from the definition"; font-size: 15px; }
                     if root.removed != "": TextEdit {
@@ -314,7 +316,7 @@ export component GpuReviewWindow inherits Window {
                         read-only: true;
                         wrap: no-wrap;
                         font-size: 12px;
-                        height: root.added == "" ? 230px : 150px;
+                        height: min(300px, root.removed-lines * 16px + 30px);
                     }
                     if root.checks.length > 0: SectionTitle { text: "Checks"; font-size: 15px; }
                     CheckList { checks: root.checks; }

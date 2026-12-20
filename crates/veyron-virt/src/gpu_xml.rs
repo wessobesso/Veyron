@@ -135,7 +135,7 @@ pub fn assign(xml: &str, functions: &[PciAddress]) -> Result<GpuEdit> {
 /// Remove a GPU that Veyron assigned. Other devices are never touched.
 pub fn remove(xml: &str) -> Result<GpuEdit> {
     if stored_mode(xml).as_deref() != Some(PERMANENT) || !saved_by_veyron(xml) {
-        return Err(Error::InvalidState(
+        return Err(Error::GpuRefused(
             "this GPU assignment was not saved by Veyron, so Veyron does not change it".into(),
         ));
     }

@@ -1534,7 +1534,7 @@ impl VmManager for LibvirtHypervisor {
         self.with_conn(|conn| {
             let (_, original) = Self::offline_gpu_domain(conn, change.vm_id())?;
             if crate::gpu_xml::fingerprint(&original) != fingerprint {
-                return Err(Error::InvalidState(
+                return Err(Error::GpuRefused(
                     "the virtual machine was changed since the review; review the change again"
                         .into(),
                 ));
@@ -3466,7 +3466,7 @@ mod tests {
             if machine.devices.iter().any(|device| device.managed) {
                 let refused = LibvirtHypervisor::refuse_gpu_start(&conn, domain)
                     .expect_err("libvirt would detach a host device");
-                assert!(matches!(refused, Error::InvalidState(_)), "{refused}");
+                assert!(matches!(refused, Error::GpuRefused(_)), "{refused}");
             }
         }
     }
