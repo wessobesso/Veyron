@@ -54,7 +54,7 @@ impl VncClient {
         let mut stream = ConsoleStream::connect(endpoint)?;
         set_timeouts(&stream, Duration::from_secs(5), Duration::from_secs(5));
         handshake(&mut stream, password)?;
-        let (width, height, format) = read_server_init(&mut stream)?;
+        let (width, height) = read_server_init(&mut stream)?;
         write_pixel_format(&mut stream)?;
         write_encodings(&mut stream)?;
         stream.set_nonblocking_poll();
@@ -66,7 +66,6 @@ impl VncClient {
             u16::try_from(width).unwrap_or(u16::MAX),
             u16::try_from(height).unwrap_or(u16::MAX),
         )?;
-        let _ = format;
         Ok(Self {
             stream,
             frame: ConsoleFrame::new(width, height),
@@ -293,15 +292,6 @@ impl VncClient {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PixelFormat {
-    bits_per_pixel: u8,
-    big_endian: bool,
-    red_shift: u8,
-    green_shift: u8,
-    blue_shift: u8,
-}
-
 fn handshake(stream: &mut ConsoleStream, password: Option<&str>) -> Result<()> {
     let mut version = [0u8; 12];
     read_exact_deadline(stream, &mut version, Duration::from_secs(5))?;
@@ -354,18 +344,13 @@ fn handshake(stream: &mut ConsoleStream, password: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn read_server_init(stream: &mut ConsoleStream) -> Result<(u32, u32, PixelFormat)> {
+/// Read the size of the screen. The pixel format that the server announces does
+/// not matter: `write_pixel_format` makes it send the one this client decodes.
+fn read_server_init(stream: &mut ConsoleStream) -> Result<(u32, u32)> {
     let mut header = [0u8; 24];
     read_exact_deadline(stream, &mut header, Duration::from_secs(5))?;
     let width = u16::from_be_bytes([header[0], header[1]]) as u32;
     let height = u16::from_be_bytes([header[2], header[3]]) as u32;
-    let format = PixelFormat {
-        bits_per_pixel: header[4],
-        big_endian: header[6] != 0,
-        red_shift: header[14],
-        green_shift: header[15],
-        blue_shift: header[16],
-    };
     let name_len = u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as usize;
     if name_len > 4096 {
         return Err(Error::ConsoleUnavailable(
@@ -379,7 +364,7 @@ fn read_server_init(stream: &mut ConsoleStream) -> Result<(u32, u32, PixelFormat
             "VNC framebuffer size is unsupported".into(),
         ));
     }
-    Ok((width, height, format))
+    Ok((width, height))
 }
 
 fn write_pixel_format(stream: &mut ConsoleStream) -> Result<()> {
@@ -683,16 +668,20 @@ mod tests {
             let mut init = Vec::new();
             init.extend_from_slice(&2u16.to_be_bytes());
             init.extend_from_slice(&2u16.to_be_bytes());
-            init.extend_from_slice(&[32, 24, 0, 1]);
-            init.extend_from_slice(&255u16.to_be_bytes());
-            init.extend_from_slice(&255u16.to_be_bytes());
-            init.extend_from_slice(&255u16.to_be_bytes());
-            init.extend_from_slice(&[16, 8, 0, 0, 0, 0]);
+            // The server's own format is big-endian RGB565, unlike the client's.
+            init.extend_from_slice(&[16, 16, 1, 1]);
+            init.extend_from_slice(&31u16.to_be_bytes());
+            init.extend_from_slice(&63u16.to_be_bytes());
+            init.extend_from_slice(&31u16.to_be_bytes());
+            init.extend_from_slice(&[11, 5, 0, 0, 0, 0]);
             init.extend_from_slice(&4u32.to_be_bytes());
             init.extend_from_slice(b"demo");
             stream.write_all(&init).unwrap();
             let mut setup = [0u8; 20];
             stream.read_exact(&mut setup).unwrap();
+            // The client asks for little-endian BGRX, so that is what it gets.
+            assert_eq!(setup[..8], [CLIENT_SET_PIXEL_FORMAT, 0, 0, 0, 32, 24, 0, 1]);
+            assert_eq!(setup[8..17], [0, 255, 0, 255, 0, 255, 16, 8, 0]);
             let mut encodings_header = [0u8; 4];
             stream.read_exact(&mut encodings_header).unwrap();
             let count = u16::from_be_bytes([encodings_header[2], encodings_header[3]]);

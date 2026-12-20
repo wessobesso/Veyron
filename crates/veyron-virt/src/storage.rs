@@ -84,10 +84,6 @@ pub fn ensure_disk_volume(
     })
 }
 
-pub fn lookup_pool_by_name(conn: &Connect, name: &str) -> Result<StoragePool> {
-    lookup_pool(conn, name)
-}
-
 pub fn resolve_pool_by_name(conn: &Connect, uri: &str, name: &str) -> Result<StoragePool> {
     resolve_pool(conn, uri, name)
 }

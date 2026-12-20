@@ -353,36 +353,6 @@ pub fn storage_pool_path(conn: &Connect, pool: &str) -> Result<String> {
     pool_directory(&found)
 }
 
-pub fn inspect_image_format(path: &str) -> (ImageFormat, u64) {
-    inspect_format(path)
-}
-
-pub fn convert_disk_image(source: &str, dest: &str, dest_format: DiskFormat) -> Result<()> {
-    validate_new_file(dest)?;
-    let format_name = match dest_format {
-        DiskFormat::Raw => "raw",
-        DiskFormat::Qcow2 => "qcow2",
-        DiskFormat::Iso => {
-            return Err(Error::InvalidConfig(
-                "ISO images are not conversion targets".into(),
-            ))
-        }
-    };
-    let output = Command::new("qemu-img")
-        .args(["convert", "-O", format_name, source, dest])
-        .output()
-        .map_err(|err| Error::Hypervisor(format!("qemu-img convert failed to start: {err}")))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(dest);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::Hypervisor(format!(
-            "could not convert {source} to {format_name}: {}",
-            stderr.trim()
-        )));
-    }
-    Ok(())
-}
-
 fn export_definition(
     source_xml: &str,
     parsed: &ParsedDomain,
@@ -2024,20 +1994,24 @@ mod tests {
         assert_eq!(inspect_format(raw.to_str().unwrap()).0, ImageFormat::Raw);
         assert_eq!(inspect_format(vmdk.to_str().unwrap()).0, ImageFormat::Vmdk);
         let converted = dir.join("from-vmdk.qcow2");
-        convert_disk_image(
+        copy_image(
             vmdk.to_str().unwrap(),
+            None,
             converted.to_str().unwrap(),
-            DiskFormat::Qcow2,
+            Some(DiskFormat::Qcow2),
+            &NoopControl,
         )
         .unwrap();
         assert_eq!(
             inspect_format(converted.to_str().unwrap()).0,
             ImageFormat::Qcow2
         );
-        let exists = convert_disk_image(
+        let exists = copy_image(
             vmdk.to_str().unwrap(),
+            None,
             converted.to_str().unwrap(),
-            DiskFormat::Qcow2,
+            Some(DiskFormat::Qcow2),
+            &NoopControl,
         );
         assert!(matches!(exists, Err(Error::AlreadyExists(_))));
         let _ = fs::remove_dir_all(&dir);

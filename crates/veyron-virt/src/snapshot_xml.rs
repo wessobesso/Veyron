@@ -2,7 +2,6 @@ use veyron_core::snapshot::{
     format_unix_time, SnapshotDiskInfo, SnapshotGuestState, SnapshotKind, SnapshotMemory,
     SnapshotSummary,
 };
-use veyron_core::storage::format_bytes;
 
 use crate::domain_xml::escape;
 
@@ -127,24 +126,6 @@ fn parse_disks(xml: &str) -> Vec<SnapshotDiskInfo> {
 
 fn parent_name(xml: &str) -> Option<String> {
     first_element(xml, "parent").and_then(|parent| child_text(parent, "name"))
-}
-
-pub fn memory_summary(snapshot: &SnapshotSummary) -> String {
-    if !snapshot.memory.included() {
-        return "No memory state stored.".into();
-    }
-    if snapshot.memory_file.is_empty() {
-        format!("{} ({})", snapshot.memory.label(), snapshot.state.label())
-    } else if snapshot.memory_bytes > 0 {
-        format!(
-            "{} · {} · {}",
-            snapshot.memory.label(),
-            snapshot.memory_file,
-            format_bytes(snapshot.memory_bytes)
-        )
-    } else {
-        format!("{} · {}", snapshot.memory.label(), snapshot.memory_file)
-    }
 }
 
 fn child_text(xml: &str, tag: &str) -> Option<String> {

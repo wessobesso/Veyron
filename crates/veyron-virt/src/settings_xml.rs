@@ -2473,6 +2473,7 @@ mod tests {
         preserve_tpm_and_nvram(&xml, &switched, &original, &edited).unwrap();
     }
 
+    #[test]
     fn incomplete_xml_is_refused() {
         let error = parse_settings("<name>demo</name>", VmId::new("x")).unwrap_err();
         assert!(matches!(error, Error::InvalidConfig(_)));

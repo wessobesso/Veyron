@@ -167,12 +167,6 @@ impl GuestIntegrationSettings {
             .filter(|folder| folder.enabled && folder.transport == SharedFolderTransport::VirtioFs)
     }
 
-    pub fn enabled_webdav(&self) -> impl Iterator<Item = &SharedFolderMapping> {
-        self.shared_folders.iter().filter(|folder| {
-            folder.enabled && folder.transport == SharedFolderTransport::SpiceWebDav
-        })
-    }
-
     pub fn summary(&self) -> String {
         // Include the host paths in the settings review. A count alone is not
         // sufficient for a user to confirm which directories will be exposed

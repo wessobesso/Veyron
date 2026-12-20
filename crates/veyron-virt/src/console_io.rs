@@ -115,56 +115,6 @@ pub fn set_timeouts(stream: &ConsoleStream, read: Duration, write: Duration) {
     }
 }
 
-pub fn read_exact(stream: &mut ConsoleStream, buf: &mut [u8]) -> Result<()> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match stream.read(&mut buf[filled..]) {
-            Ok(0) => {
-                return Err(Error::ConsoleUnavailable(
-                    "the graphical console closed the connection".into(),
-                ));
-            }
-            Ok(count) => filled += count,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if filled == 0 {
-                    return Err(Error::Interrupted("console read timed out".into()));
-                }
-            }
-            Err(err) => {
-                return Err(Error::ConsoleUnavailable(format!(
-                    "console read failed: {err}"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn read_exact_timeout(
-    stream: &mut ConsoleStream,
-    buf: &mut [u8],
-    timeout: Duration,
-) -> Result<bool> {
-    match stream {
-        ConsoleStream::Tcp(stream) => {
-            stream.set_read_timeout(Some(timeout)).ok();
-        }
-        ConsoleStream::Unix(stream) => {
-            stream.set_read_timeout(Some(timeout)).ok();
-        }
-    }
-    let result = read_exact(stream, buf);
-    stream.set_nonblocking_poll();
-    match result {
-        Ok(()) => Ok(true),
-        Err(Error::Interrupted(_)) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 /// Keep retrying short poll timeouts until the buffer is filled or the deadline expires.
 pub fn read_exact_deadline(
     stream: &mut ConsoleStream,
@@ -205,34 +155,4 @@ pub fn write_all(stream: &mut ConsoleStream, buf: &[u8]) -> Result<()> {
         .map_err(|err| Error::ConsoleUnavailable(format!("console write failed: {err}")))?;
     stream.flush().ok();
     Ok(())
-}
-
-pub fn read_u8(stream: &mut ConsoleStream) -> Result<u8> {
-    let mut buf = [0; 1];
-    read_exact(stream, &mut buf)?;
-    Ok(buf[0])
-}
-
-pub fn read_u16_be(stream: &mut ConsoleStream) -> Result<u16> {
-    let mut buf = [0; 2];
-    read_exact(stream, &mut buf)?;
-    Ok(u16::from_be_bytes(buf))
-}
-
-pub fn read_u32_be(stream: &mut ConsoleStream) -> Result<u32> {
-    let mut buf = [0; 4];
-    read_exact(stream, &mut buf)?;
-    Ok(u32::from_be_bytes(buf))
-}
-
-pub fn read_u16_le(stream: &mut ConsoleStream) -> Result<u16> {
-    let mut buf = [0; 2];
-    read_exact(stream, &mut buf)?;
-    Ok(u16::from_le_bytes(buf))
-}
-
-pub fn read_u32_le(stream: &mut ConsoleStream) -> Result<u32> {
-    let mut buf = [0; 4];
-    read_exact(stream, &mut buf)?;
-    Ok(u32::from_le_bytes(buf))
 }

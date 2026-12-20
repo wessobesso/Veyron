@@ -61,13 +61,6 @@ pub fn apply_guest_integration(
     Ok(updated)
 }
 
-pub fn spice_webdav_directories(settings: &GuestIntegrationSettings) -> Vec<String> {
-    settings
-        .enabled_webdav()
-        .map(|folder| folder.host_path.clone())
-        .collect()
-}
-
 fn parse_clipboard(xml: &str) -> bool {
     if let Some(graphics) = spice_graphics(xml) {
         if let Some(clipboard) = first_element(graphics, "clipboard") {
