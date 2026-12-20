@@ -237,7 +237,17 @@ Three states are reported separately: the channel is configured, the agent answe
 | SPICE text clipboard, both directions | Yes, embedded client with `spice-vdagent` under X11 |
 | SPICE display resize | Yes; the guest receives the size as its preferred mode and its desktop must apply it |
 
-The embedded SPICE and VNC client is a `veyron-virt` library component. `console_ui.rs` shows it in one window for each VM, and `console_worker.rs` runs the blocking client on its own thread: it waits for the endpoint, reconnects after a lost connection as long as the VM runs, and gives up when another viewer takes the console again. The external viewer remains available for consoles that the client cannot open, such as TLS-only ones. The window does not use clipboard sharing and resizing of the guest yet. Windows and Wayland guests were not tested.
+The embedded SPICE and VNC client is a `veyron-virt` library component. `console_ui.rs` shows it in one window for each VM, and `console_worker.rs` runs the blocking client on its own thread: it waits for the endpoint, reconnects after a lost connection as long as the VM runs, and gives up when another viewer takes the console again.
+
+Input of the console:
+
+- **Pointer** — Absolute positions are used whenever the server offers them. SPICE only announces this when the guest starts its tablet driver, so the client asks again at that time. Otherwise the pointer is locked and raw movement is sent, never a difference between positions.
+- **Keys** — `console_host.rs` reads physical keys from winit and sends scancodes, so the guest applies its own layout. VNC uses the key extension of QEMU if the server has it.
+- **Desktop shortcuts** — While the keyboard is captured, Veyron asks the compositor for them with the Wayland protocol keyboard-shortcuts-inhibit. Only the compositor can decide this. Without its agreement the Super key is not sent to the guest. X11 sessions have no such grab in Veyron.
+
+libvirt prints each error before the caller sees it. Veyron therefore does not ask for a current snapshot or a guest agent that the known state already rules out. `report.rs` keeps "not found" quiet for lookups that expect it. All other errors are still printed.
+
+The external viewer remains available for consoles that the client cannot open, such as TLS-only ones. The window does not use clipboard sharing and resizing of the guest yet. Windows and Wayland guests were not tested.
 
 ### Start sequence
 

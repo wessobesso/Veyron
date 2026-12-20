@@ -14,6 +14,7 @@ use virt::sys;
 use crate::error::map_virt_error;
 use crate::network_xml::{render_from_request, ParsedNetwork};
 use crate::nic_xml::parse_nics;
+use crate::report::if_absent;
 use crate::state::map_domain_state;
 
 const LIST_FLAGS: sys::virConnectListAllNetworksFlags =
@@ -71,7 +72,7 @@ pub fn create_network(
     request: &CreateNetworkRequest,
 ) -> Result<VirtualNetworkSummary> {
     request.validate()?;
-    if conn.lookup_network_by_name(request.name.trim()).is_ok() {
+    if if_absent(|| conn.lookup_network_by_name(request.name.trim())).is_ok() {
         return Err(Error::AlreadyExists(format!(
             "virtual network {} already exists",
             request.name.trim()
@@ -207,8 +208,7 @@ pub fn delete_network(conn: &Connect, request: &DeleteNetworkRequest) -> Result<
 }
 
 pub fn vm_nics(conn: &Connect, id: &VmId) -> Result<VmNicInventory> {
-    let domain = conn
-        .lookup_domain_by_uuid_string(id.as_str())
+    let domain = if_absent(|| conn.lookup_domain_by_uuid_string(id.as_str()))
         .or_else(|_| conn.lookup_domain_by_name(id.as_str()))
         .map_err(|err| map_virt_error(err, &format!("lookup {}", id.as_str())))?;
     let xml = domain

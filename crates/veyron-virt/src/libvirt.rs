@@ -40,6 +40,7 @@ use crate::nic_xml::{
     apply_nics, attach_nic as xml_attach_nic, detach_nic as xml_detach_nic,
     update_nic as xml_update_nic,
 };
+use crate::report::if_absent;
 use crate::settings_xml::{apply_settings, firmware_files_for_change, parse_settings};
 use crate::state::map_domain_state;
 use crate::storage::{
@@ -429,7 +430,7 @@ impl LibvirtHypervisor {
     }
 
     fn lookup<'a>(conn: &'a Connect, id: &VmId) -> Result<Domain> {
-        conn.lookup_domain_by_uuid_string(id.as_str())
+        if_absent(|| conn.lookup_domain_by_uuid_string(id.as_str()))
             .or_else(|_| conn.lookup_domain_by_name(id.as_str()))
             .map_err(|err| map_virt_error(err, &format!("lookup {}", id.as_str())))
     }
@@ -674,19 +675,13 @@ impl VmManager for LibvirtHypervisor {
             let uri = conn
                 .uri()
                 .map_err(|err| map_virt_error(err, "read connection URI"))?;
-            if conn
-                .lookup_domain_by_name(request.config.name.trim())
-                .is_ok()
-            {
+            if if_absent(|| conn.lookup_domain_by_name(request.config.name.trim())).is_ok() {
                 return Err(Error::AlreadyExists(format!(
                     "virtual machine {} already exists",
                     request.config.name
                 )));
             }
-            if conn
-                .lookup_domain_by_uuid_string(request.config.id.as_str())
-                .is_ok()
-            {
+            if if_absent(|| conn.lookup_domain_by_uuid_string(request.config.id.as_str())).is_ok() {
                 return Err(Error::AlreadyExists(format!(
                     "virtual machine UUID {} already exists",
                     request.config.id
@@ -938,8 +933,7 @@ impl VmManager for LibvirtHypervisor {
                 crate::nvme::require_emulated_nvme_support(conn)?;
             }
             if update.original.general.name != update.edited.general.name
-                && conn
-                    .lookup_domain_by_name(update.edited.general.name.trim())
+                && if_absent(|| conn.lookup_domain_by_name(update.edited.general.name.trim()))
                     .is_ok()
             {
                 return Err(Error::AlreadyExists(format!(
@@ -1836,10 +1830,7 @@ impl LibvirtHypervisor {
         {
             crate::nvme::require_emulated_nvme_support(conn)?;
         }
-        if conn
-            .lookup_domain_by_name(request.config.name.trim())
-            .is_ok()
-        {
+        if if_absent(|| conn.lookup_domain_by_name(request.config.name.trim())).is_ok() {
             return Err(Error::AlreadyExists(format!(
                 "virtual machine {} already exists",
                 request.config.name

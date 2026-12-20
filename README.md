@@ -93,7 +93,7 @@ VEYRON_TEST_GUEST_ISO=/path/to/alpine-virt.iso \
 
 ## Console
 
-The console of a VM opens in its own window after a successful start. **Preferences > Display** turns that off. **Open Console** in the toolbar, the **Machine** menu, the details, or the right-click menu of the list opens it at any time while the VM runs. Veyron shows SPICE and VNC consoles itself, and can hand them to an external viewer. Press Right Ctrl to give the keyboard back to the window. Closing a console, or Veyron, does not stop a VM, unless you set up automatic shutdown.
+The console of a VM opens in its own window after a successful start. **Preferences > Display** turns that off. **Open Console** in the toolbar, the **Machine** menu, the details, or the right-click menu of the list opens it at any time while the VM runs. Veyron shows SPICE and VNC consoles itself, and can hand them to an external viewer. Click the screen to capture the keyboard, and press Right Ctrl to release it; the key can be changed in the same place. On Wayland the desktop then passes its own shortcuts, such as the Super key, to the VM. The line above the screen shows whether it agreed. Closing a console, or Veyron, does not stop a VM, unless you set up automatic shutdown.
 
 ## GPU modes
 

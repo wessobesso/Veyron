@@ -19,6 +19,7 @@ use virt::sys;
 
 use crate::domain_xml::escape;
 use crate::error::map_virt_error;
+use crate::report::if_absent;
 
 const POOL_FLAGS: sys::virConnectListAllStoragePoolsFlags =
     sys::VIR_CONNECT_LIST_STORAGE_POOLS_ACTIVE
@@ -52,7 +53,7 @@ pub fn ensure_disk_volume(
     let pool = ensure_pool(conn, uri)?;
     refresh_pool(&pool)?;
 
-    if pool.lookup_storage_vol_by_name(volume_name).is_ok() {
+    if if_absent(|| pool.lookup_storage_vol_by_name(volume_name)).is_ok() {
         return Err(Error::AlreadyExists(format!(
             "storage volume {volume_name} already exists"
         )));
@@ -109,7 +110,7 @@ pub fn volume_exists(conn: &Connect, uri: &str, volume_name: &str) -> Result<boo
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let pool = ensure_pool(conn, uri)?;
-    Ok(pool.lookup_storage_vol_by_name(volume_name).is_ok())
+    Ok(if_absent(|| pool.lookup_storage_vol_by_name(volume_name)).is_ok())
 }
 
 pub fn delete_created_volume(conn: &Connect, uri: &str, volume_name: &str) -> Result<()> {
@@ -117,7 +118,7 @@ pub fn delete_created_volume(conn: &Connect, uri: &str, volume_name: &str) -> Re
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let pool = ensure_pool(conn, uri)?;
-    if let Ok(volume) = pool.lookup_storage_vol_by_name(volume_name) {
+    if let Ok(volume) = if_absent(|| pool.lookup_storage_vol_by_name(volume_name)) {
         volume
             .delete(0)
             .map_err(|err| map_virt_error(err, "roll back storage volume"))?;
@@ -187,7 +188,7 @@ fn create_volume_with_owner(
         .map(|owner| format!("veyron-{owner}-{}", request.name))
         .unwrap_or_else(|| request.name.clone());
     let name = volume_file_name(&request_name, request.format);
-    if pool.lookup_storage_vol_by_name(&name).is_ok() {
+    if if_absent(|| pool.lookup_storage_vol_by_name(&name)).is_ok() {
         return Err(Error::AlreadyExists(format!(
             "storage volume {name} already exists"
         )));
@@ -295,7 +296,7 @@ pub fn inspect_path(conn: &Connect, path: &str) -> (DiskFormat, u64, u64) {
     if path.is_empty() || path == "unspecified" {
         return (DiskFormat::Raw, 0, 0);
     }
-    if let Ok(volume) = conn.lookup_storage_vol_by_path(path) {
+    if let Ok(volume) = if_absent(|| conn.lookup_storage_vol_by_path(path)) {
         let format = volume_format(&volume).unwrap_or(DiskFormat::Raw);
         if let Ok(info) = volume.info() {
             return (format, info.capacity, info.allocation);
@@ -542,11 +543,11 @@ fn volume_file_name(name: &str, format: DiskFormat) -> String {
 }
 
 fn ensure_pool(conn: &Connect, uri: &str) -> Result<StoragePool> {
-    if let Ok(pool) = conn.lookup_storage_pool_by_name(VEYRON_POOL) {
+    if let Ok(pool) = if_absent(|| conn.lookup_storage_pool_by_name(VEYRON_POOL)) {
         activate_pool(&pool)?;
         return Ok(pool);
     }
-    if let Ok(pool) = conn.lookup_storage_pool_by_name("default") {
+    if let Ok(pool) = if_absent(|| conn.lookup_storage_pool_by_name("default")) {
         activate_pool(&pool)?;
         return Ok(pool);
     }

@@ -15,8 +15,10 @@ use virt::domain_snapshot::DomainSnapshot;
 use virt::sys;
 
 use crate::error::map_virt_error;
+use crate::report::if_absent;
 use crate::snapshot_xml::{
     parse_snapshot_xml, render_snapshot_xml, rewrite_snapshot_name, rewrite_snapshot_parent,
+    snapshot_parent,
 };
 use crate::storage::inspect_path;
 use crate::xml::ParsedDomain;
@@ -34,7 +36,7 @@ pub fn create_snapshot(
     request.validate()?;
     require_snapshotable_state(state)?;
     let domain = lookup_domain(conn, &request.vm_id)?;
-    if Domain::lookup_snapshot_by_name(&domain, request.name.trim(), 0).is_ok() {
+    if if_absent(|| Domain::lookup_snapshot_by_name(&domain, request.name.trim(), 0)).is_ok() {
         return Err(Error::AlreadyExists(format!(
             "snapshot {} already exists",
             request.name.trim()
@@ -131,7 +133,7 @@ pub fn rename_snapshot(
 ) -> Result<SnapshotInventory> {
     request.validate()?;
     let domain = lookup_domain(conn, &request.vm_id)?;
-    if Domain::lookup_snapshot_by_name(&domain, request.new_name.trim(), 0).is_ok() {
+    if if_absent(|| Domain::lookup_snapshot_by_name(&domain, request.new_name.trim(), 0)).is_ok() {
         return Err(Error::AlreadyExists(format!(
             "snapshot {} already exists",
             request.new_name.trim()
@@ -332,10 +334,12 @@ fn inventory_for(
     for snapshot in snapshots {
         summaries.push(summarize_snapshot(conn, &snapshot)?);
     }
-    let current = domain
-        .current_snapshot(0)
-        .ok()
-        .and_then(|snapshot| snapshot.name().ok());
+    // Asking for the current snapshot is an error if there is none. The list
+    // already answers it.
+    let current = summaries
+        .iter()
+        .find(|snapshot: &&SnapshotSummary| snapshot.current)
+        .map(|snapshot| snapshot.name.clone());
     Ok(SnapshotInventory {
         vm_id: id.clone(),
         vm_state: state,
@@ -349,11 +353,10 @@ fn summarize_snapshot(conn: &Connect, snapshot: &DomainSnapshot) -> Result<Snaps
     let xml = snapshot
         .xml_desc(0)
         .map_err(|err| map_virt_error(err, "read snapshot XML"))?;
-    let current = snapshot.is_current(0).unwrap_or(false);
-    let parent = snapshot
-        .parent(0)
-        .ok()
-        .and_then(|parent| parent.name().ok());
+    let current = snapshot
+        .is_current(0)
+        .map_err(|err| map_virt_error(err, "find the current snapshot"))?;
+    let parent = snapshot_parent(&xml);
     let mut summary = parse_snapshot_xml(&xml, current, parent);
     for disk in &mut summary.disks {
         if disk.source.is_empty() {
@@ -374,7 +377,7 @@ fn summarize_snapshot(conn: &Connect, snapshot: &DomainSnapshot) -> Result<Snaps
 }
 
 fn lookup_domain(conn: &Connect, id: &VmId) -> Result<Domain> {
-    conn.lookup_domain_by_uuid_string(id.as_str())
+    if_absent(|| conn.lookup_domain_by_uuid_string(id.as_str()))
         .or_else(|_| conn.lookup_domain_by_name(id.as_str()))
         .map_err(|err| map_virt_error(err, &format!("lookup {}", id.as_str())))
 }
@@ -395,4 +398,75 @@ fn current_state(domain: &Domain) -> Result<VmPowerState> {
         .info()
         .map_err(|err| map_virt_error(err, "read domain state"))?;
     Ok(crate::state::map_domain_state(info.state, managed_save))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{printed, simulated};
+
+    fn list(conn: &Connect, domain: &Domain) -> Result<SnapshotInventory> {
+        let id = VmId::new(domain.uuid_string().unwrap());
+        list_snapshots(conn, &id, VmPowerState::Running)
+    }
+
+    fn create(domain: &Domain, name: &str) {
+        let xml = format!("<domainsnapshot><name>{name}</name></domainsnapshot>");
+        domain.create_snapshot_xml(&xml, 0).unwrap();
+    }
+
+    #[test]
+    fn a_machine_without_a_current_snapshot_prints_nothing() {
+        let (conn, domain) = simulated();
+        // No snapshot at all.
+        let count = printed(|| {
+            let inventory = list(&conn, &domain).unwrap();
+            assert!(inventory.snapshots.is_empty() && inventory.current.is_none());
+        });
+        assert_eq!(count, 0);
+        // The first one has no parent, the second one is current.
+        create(&domain, "first");
+        create(&domain, "second");
+        let count = printed(|| {
+            let inventory = list(&conn, &domain).unwrap();
+            assert_eq!(inventory.current.as_deref(), Some("second"));
+            let parent = |name: &str| {
+                let found = inventory.snapshots.iter().find(|item| item.name == name);
+                found.unwrap().parent.clone()
+            };
+            assert_eq!(parent("first"), None);
+            assert_eq!(parent("second").as_deref(), Some("first"));
+        });
+        assert_eq!(count, 0);
+        // Snapshots, but none of them is current.
+        let second = Domain::lookup_snapshot_by_name(&domain, "second", 0).unwrap();
+        second.delete(0).unwrap();
+        let first = Domain::lookup_snapshot_by_name(&domain, "first", 0).unwrap();
+        first.delete(0).unwrap();
+        assert_eq!(printed(|| drop(list(&conn, &domain).unwrap())), 0);
+    }
+
+    #[test]
+    fn a_real_snapshot_failure_is_returned_and_printed() {
+        let (conn, _) = simulated();
+        let gone = VmId::new("11111111-2222-3333-4444-555555555555");
+        let count = printed(|| {
+            let error = list_snapshots(&conn, &gone, VmPowerState::Running).unwrap_err();
+            assert!(matches!(error, Error::NotFound(_)), "{error}");
+        });
+        assert!(count > 0);
+
+        let (conn, domain) = simulated();
+        let id = VmId::new(domain.uuid_string().unwrap());
+        let count = printed(|| {
+            let request = DeleteSnapshotRequest {
+                vm_id: id,
+                name: "missing".into(),
+                delete_children: false,
+                confirmed: true,
+            };
+            assert!(delete_snapshot(&conn, &request).is_err());
+        });
+        assert!(count > 0);
+    }
 }

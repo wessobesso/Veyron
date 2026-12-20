@@ -242,6 +242,12 @@ pub enum ConsoleInput {
         y: u16,
         buttons: u8,
     },
+    /// Movement for a guest whose pointing device has no absolute position.
+    Motion {
+        dx: i32,
+        dy: i32,
+        buttons: u8,
+    },
     Clipboard(String),
 }
 
@@ -299,7 +305,8 @@ pub fn map_pointer_to_guest(
         ((pointer_x - view.offset_x) / view.scale).clamp(0.0, guest_width.saturating_sub(1) as f32);
     let local_y = ((pointer_y - view.offset_y) / view.scale)
         .clamp(0.0, guest_height.saturating_sub(1) as f32);
-    (local_x.round() as u16, local_y.round() as u16)
+    // A guest pixel covers the whole area up to the next one.
+    (local_x.floor() as u16, local_y.floor() as u16)
 }
 
 /// True when the configured host key should release captured input.
@@ -360,6 +367,118 @@ pub fn map_console_key(key_name: &str, text: &str) -> Option<(u32, u32)> {
     Some(character_key(ch))
 }
 
+/// The XT scancode of a Linux key code. It names the key itself, so the guest
+/// applies its own keyboard layout.
+pub fn scancode_from_evdev(code: u32) -> Option<u32> {
+    Some(match code {
+        // The main block, the keypad, and F1 to F12 share their numbers.
+        1..=83 | 86..=88 => code,
+        89 => 0x73,
+        92 => 0x79,
+        93 => 0x70,
+        94 => 0x7b,
+        96 => 0xe01c,
+        97 => 0xe01d,
+        98 => 0xe035,
+        99 => 0xe037,
+        100 => 0xe038,
+        102 => 0xe047,
+        103 => 0xe048,
+        104 => 0xe049,
+        105 => 0xe04b,
+        106 => 0xe04d,
+        107 => 0xe04f,
+        108 => 0xe050,
+        109 => 0xe051,
+        110 => 0xe052,
+        111 => 0xe053,
+        113 => 0xe020,
+        114 => 0xe02e,
+        115 => 0xe030,
+        117 => 0x59,
+        119 => 0xe046,
+        124 => 0x7d,
+        125 => 0xe05b,
+        126 => 0xe05c,
+        127 => 0xe05d,
+        163 => 0xe019,
+        164 => 0xe022,
+        165 => 0xe010,
+        166 => 0xe024,
+        _ => return None,
+    })
+}
+
+/// The name of a key that does not type a character.
+pub fn scancode_name(scancode: u32) -> &'static str {
+    const NAMES: [&str; 43] = [
+        "Escape",
+        "Return",
+        "Tab",
+        "Backspace",
+        "Delete",
+        "Insert",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "Left",
+        "Up",
+        "Right",
+        "Down",
+        "ShiftLeft",
+        "ShiftRight",
+        "ControlLeft",
+        "ControlRight",
+        "AltLeft",
+        "AltRight",
+        "SuperLeft",
+        "SuperRight",
+        "Menu",
+        "CapsLock",
+        "ScrollLock",
+        "NumLock",
+        "PrintScreen",
+        "Pause",
+        "Space",
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "F6",
+        "F7",
+        "F8",
+        "F9",
+        "F10",
+        "F11",
+        "F12",
+        "KeypadEnter",
+        "KeypadDivide",
+    ];
+    NAMES
+        .into_iter()
+        .find(|name| named_key(name).is_some_and(|(_, code)| code == scancode))
+        .unwrap_or("")
+}
+
+/// The keysym of a physical key. `text` is what it types on the host, if
+/// anything.
+pub fn keysym_for(scancode: u32, text: &str) -> u32 {
+    let name = match scancode_name(scancode) {
+        // The keypad without Num Lock: the same keys as in the block beside it.
+        "" if text.is_empty() => scancode_name(0xe000 | scancode),
+        name => name,
+    };
+    if let Some((keysym, _)) = named_key(name) {
+        return keysym;
+    }
+    text.chars()
+        .next()
+        .filter(|ch| !ch.is_control())
+        .map_or(0, |ch| character_key(ch).0)
+}
+
 fn named_key(name: &str) -> Option<(u32, u32)> {
     Some(match name {
         "Escape" | "Esc" => (0xff1b, 0x01),
@@ -387,6 +506,9 @@ fn named_key(name: &str) -> Option<(u32, u32)> {
         "Menu" => (0xff67, 0xe05d),
         "CapsLock" => (0xffe5, 0x3a),
         "ScrollLock" => (0xff14, 0x46),
+        "NumLock" => (0xff7f, 0x45),
+        "KeypadEnter" => (0xff8d, 0xe01c),
+        "KeypadDivide" => (0xffaf, 0xe035),
         "PrintScreen" => (0xff61, 0xe037),
         "F1" => (0xffbe, 0x3b),
         "F2" => (0xffbf, 0x3c),
@@ -400,7 +522,7 @@ fn named_key(name: &str) -> Option<(u32, u32)> {
         "F10" => (0xffc7, 0x44),
         "F11" => (0xffc8, 0x57),
         "F12" => (0xffc9, 0x58),
-        "Pause" => (0xff13, 0xe11d),
+        "Pause" => (0xff13, 0xe046),
         "Space" | " " => (0x20, 0x39),
         _ => return None,
     })
@@ -590,6 +712,72 @@ mod tests {
         let view = scale_framebuffer(800, 600, 400.0, 300.0, DisplayScaleMode::FitToWindow, 1.0);
         let (x, y) = map_pointer_to_guest(200.0, 150.0, view, 800, 600);
         assert_eq!((x, y), (400, 300));
+    }
+
+    #[test]
+    fn every_guest_pixel_can_be_reached_and_stays_under_the_pointer() {
+        let guests = [(640, 480), (1024, 768), (1920, 1080), (1080, 1920)];
+        // Letterboxed above and below, at the sides, larger, and smaller.
+        let windows = [
+            (1040.0, 776.0),
+            (1707.0, 900.0),
+            (480.0, 1000.0),
+            (333.0, 222.0),
+        ];
+        for (guest_width, guest_height) in guests {
+            for (width, height) in windows {
+                let view = scale_framebuffer(
+                    guest_width,
+                    guest_height,
+                    width,
+                    height,
+                    DisplayScaleMode::FitToWindow,
+                    1.0,
+                );
+                assert!((view.width / guest_width as f32 - view.scale).abs() < 0.001);
+                assert!((view.height / guest_height as f32 - view.scale).abs() < 0.001);
+                assert!((view.offset_x * 2.0 + view.width - width).abs() < 0.1);
+                assert!((view.offset_y * 2.0 + view.height - height).abs() < 0.1);
+                let to_guest = |x, y| map_pointer_to_guest(x, y, view, guest_width, guest_height);
+                // The middle of a drawn pixel is that pixel.
+                for (x, y) in [
+                    (0, 0),
+                    (guest_width / 3, guest_height / 7),
+                    (guest_width - 1, guest_height - 1),
+                ] {
+                    let at = |pixel: u32, offset: f32| offset + (pixel as f32 + 0.5) * view.scale;
+                    assert_eq!(
+                        to_guest(at(x, view.offset_x), at(y, view.offset_y)),
+                        (x as u16, y as u16)
+                    );
+                }
+                // The bars belong to the nearest edge.
+                assert_eq!(to_guest(-5.0, -5.0), (0, 0));
+                assert_eq!(
+                    to_guest(width + 5.0, height + 5.0),
+                    (guest_width as u16 - 1, guest_height as u16 - 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn physical_keys_do_not_depend_on_the_host_layout() {
+        assert_eq!(scancode_from_evdev(30), Some(0x1e));
+        assert_eq!(scancode_from_evdev(125), Some(0xe05b));
+        assert_eq!(scancode_from_evdev(119), Some(0xe046));
+        assert_eq!(scancode_from_evdev(500), None);
+        assert_eq!(scancode_name(0xe05b), "SuperLeft");
+        assert_eq!(scancode_name(0xe01d), "ControlRight");
+        assert_eq!(scancode_name(0x1e), "");
+        assert_eq!(keysym_for(0x1e, "A"), 0x41);
+        // The same key with an Arabic layout.
+        assert_eq!(keysym_for(0x1e, "ش"), 0x0100_0634);
+        assert_eq!(keysym_for(0x1c, "\r"), 0xff0d);
+        assert_eq!(keysym_for(0x0f, "\t"), 0xff09);
+        // The keypad with and without Num Lock.
+        assert_eq!(keysym_for(0x47, "7"), 0x37);
+        assert_eq!(keysym_for(0x47, ""), 0xff50);
     }
 
     #[test]

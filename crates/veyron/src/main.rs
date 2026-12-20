@@ -1,6 +1,7 @@
 mod activity;
 mod clone_form;
 mod compose;
+mod console_host;
 mod console_ui;
 mod console_worker;
 mod diagnostics;

@@ -18,6 +18,10 @@ const ENC_RAW: i32 = 0;
 const ENC_COPY_RECT: i32 = 1;
 const ENC_DESKTOP_SIZE: i32 = -223;
 const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
+/// QEMU: the guest changed between absolute and relative pointing.
+const ENC_POINTER_TYPE: i32 = -257;
+/// QEMU: keys may be sent with their scancodes.
+const ENC_EXTENDED_KEY: i32 = -258;
 const MSG_FRAMEBUFFER_UPDATE: u8 = 0;
 const MSG_SET_COLOUR_MAP: u8 = 1;
 const MSG_BELL: u8 = 2;
@@ -29,6 +33,9 @@ const CLIENT_KEY: u8 = 4;
 const CLIENT_POINTER: u8 = 5;
 const CLIENT_CUT_TEXT: u8 = 6;
 const CLIENT_SET_DESKTOP_SIZE: u8 = 251;
+const CLIENT_QEMU: u8 = 255;
+/// The centre that relative movement is added to.
+const MOTION_ORIGIN: i32 = 0x7fff;
 
 /// Live VNC console session.
 pub struct VncClient {
@@ -42,6 +49,8 @@ pub struct VncClient {
     clipboard: Option<String>,
     closed: bool,
     dirty: bool,
+    absolute: bool,
+    extended_keys: bool,
 }
 
 impl VncClient {
@@ -77,11 +86,18 @@ impl VncClient {
             clipboard: None,
             closed: false,
             dirty: false,
+            // Servers that never say anything else only know positions.
+            absolute: true,
+            extended_keys: false,
         })
     }
 
     pub fn frame(&self) -> &ConsoleFrame {
         &self.frame
+    }
+
+    pub fn absolute_pointer(&self) -> bool {
+        self.absolute
     }
 
     pub fn take_clipboard(&mut self) -> Option<String> {
@@ -97,7 +113,7 @@ impl VncClient {
         let mut progressed = false;
         loop {
             let mut kind = [0u8; 1];
-            match read_exact_deadline(&mut self.stream, &mut kind, Duration::from_millis(20)) {
+            match read_exact_deadline(&mut self.stream, &mut kind, Duration::from_millis(5)) {
                 Ok(()) => {}
                 Err(Error::Interrupted(_)) => break,
                 Err(error) => {
@@ -136,6 +152,20 @@ impl VncClient {
     pub fn send_input(&mut self, input: &ConsoleInput) -> Result<()> {
         match input {
             ConsoleInput::Key {
+                keysym,
+                scancode,
+                pressed,
+            } if self.extended_keys && *scancode != 0 => {
+                let mut msg = [0u8; 12];
+                msg[0] = CLIENT_QEMU;
+                msg[3] = u8::from(*pressed);
+                msg[4..8].copy_from_slice(&keysym.to_be_bytes());
+                msg[8..12].copy_from_slice(&qemu_keycode(*scancode).to_be_bytes());
+                write_all(&mut self.stream, &msg)
+            }
+            // A key without a symbol cannot be named here.
+            ConsoleInput::Key { keysym: 0, .. } => Ok(()),
+            ConsoleInput::Key {
                 keysym, pressed, ..
             } => {
                 let mut msg = [0u8; 8];
@@ -144,14 +174,15 @@ impl VncClient {
                 msg[4..8].copy_from_slice(&keysym.to_be_bytes());
                 write_all(&mut self.stream, &msg)
             }
-            ConsoleInput::Pointer { x, y, buttons } => {
-                let mut msg = [0u8; 6];
-                msg[0] = CLIENT_POINTER;
-                msg[1] = *buttons;
-                msg[2..4].copy_from_slice(&x.to_be_bytes());
-                msg[4..6].copy_from_slice(&y.to_be_bytes());
-                write_all(&mut self.stream, &msg)
+            ConsoleInput::Pointer { x, y, buttons } if self.absolute => {
+                self.send_pointer(*x, *y, *buttons)
             }
+            ConsoleInput::Motion { dx, dy, buttons } if !self.absolute => {
+                let field = |delta: &i32| (MOTION_ORIGIN + delta).clamp(0, 0xffff) as u16;
+                self.send_pointer(field(dx), field(dy), *buttons)
+            }
+            // Meant for the kind of pointer that the guest had a moment ago.
+            ConsoleInput::Pointer { .. } | ConsoleInput::Motion { .. } => Ok(()),
             ConsoleInput::Clipboard(text) => {
                 let bytes = text.as_bytes();
                 let mut msg = Vec::with_capacity(8 + bytes.len());
@@ -162,6 +193,15 @@ impl VncClient {
                 write_all(&mut self.stream, &msg)
             }
         }
+    }
+
+    fn send_pointer(&mut self, x: u16, y: u16, buttons: u8) -> Result<()> {
+        let mut msg = [0u8; 6];
+        msg[0] = CLIENT_POINTER;
+        msg[1] = buttons;
+        msg[2..4].copy_from_slice(&x.to_be_bytes());
+        msg[4..6].copy_from_slice(&y.to_be_bytes());
+        write_all(&mut self.stream, &msg)
     }
 
     pub fn request_resize(&mut self, width: u16, height: u16) -> Result<()> {
@@ -215,6 +255,8 @@ impl VncClient {
                         request_update(&mut self.stream, false, 0, 0, width, height)?;
                     }
                 }
+                ENC_POINTER_TYPE => self.absolute = x != 0,
+                ENC_EXTENDED_KEY => self.extended_keys = true,
                 other => {
                     return Err(Error::ConsoleUnavailable(format!(
                         "unsupported VNC encoding {other}"
@@ -289,6 +331,15 @@ impl VncClient {
             read_exact_deadline(&mut self.stream, &mut skip, Duration::from_secs(5))?;
         }
         Ok(())
+    }
+}
+
+/// QEMU marks keys with the prefix E0 by the high bit.
+fn qemu_keycode(scancode: u32) -> u32 {
+    if scancode > 0xff {
+        scancode & 0x7f | 0x80
+    } else {
+        scancode
     }
 }
 
@@ -389,6 +440,8 @@ fn write_encodings(stream: &mut ConsoleStream) -> Result<()> {
         ENC_COPY_RECT,
         ENC_DESKTOP_SIZE,
         ENC_EXTENDED_DESKTOP_SIZE,
+        ENC_POINTER_TYPE,
+        ENC_EXTENDED_KEY,
     ];
     let mut msg = Vec::with_capacity(4 + encodings.len() * 4);
     msg.push(CLIENT_SET_ENCODINGS);
@@ -775,8 +828,8 @@ mod tests {
             init[1] = 2;
             init[3] = 1;
             stream.write_all(&init).unwrap();
-            // SetPixelFormat and SetEncodings with four entries.
-            stream.read_exact(&mut [0; 40]).unwrap();
+            // SetPixelFormat and SetEncodings with six entries.
+            stream.read_exact(&mut [0; 48]).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_millis(300)))
                 .unwrap();
@@ -810,5 +863,86 @@ mod tests {
         client.poll().unwrap();
         // One initial request and one after the size really changed.
         assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn qemu_extensions_select_relative_movement_and_scancodes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        let stream = ConsoleStream::Tcp(near);
+        stream.set_nonblocking_poll();
+        let mut client = VncClient {
+            stream,
+            frame: ConsoleFrame::new(4, 4),
+            bytes_per_pixel: 4,
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+            big_endian: false,
+            clipboard: None,
+            closed: false,
+            dirty: false,
+            absolute: true,
+            extended_keys: false,
+        };
+        let pseudo = |x: u16, encoding: i32| {
+            let mut bytes = vec![MSG_FRAMEBUFFER_UPDATE, 0, 0, 1];
+            bytes.extend(x.to_be_bytes());
+            bytes.extend([0; 6]);
+            bytes.extend(encoding.to_be_bytes());
+            bytes
+        };
+        let mut sent = |client: &mut VncClient, input: ConsoleInput, len: usize| {
+            client.send_input(&input).unwrap();
+            let mut bytes = vec![0; len];
+            far.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            far.read_exact(&mut bytes).ok().map(|()| bytes)
+        };
+        let key = || ConsoleInput::Key {
+            keysym: 0xffeb,
+            scancode: 0xe05b,
+            pressed: true,
+        };
+        let motion = || ConsoleInput::Motion {
+            dx: -2,
+            dy: 3,
+            buttons: 1,
+        };
+        assert_eq!(
+            sent(&mut client, key(), 8).unwrap(),
+            [CLIENT_KEY, 1, 0, 0, 0, 0, 0xff, 0xeb]
+        );
+        assert_eq!(sent(&mut client, motion(), 1), None);
+
+        client.stream = {
+            let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            server.write_all(&pseudo(0, ENC_POINTER_TYPE)).unwrap();
+            server.write_all(&pseudo(0, ENC_EXTENDED_KEY)).unwrap();
+            far = server;
+            let stream = ConsoleStream::Tcp(near);
+            stream.set_nonblocking_poll();
+            stream
+        };
+        client.poll().unwrap();
+        assert!(!client.absolute_pointer());
+        let mut request = [0u8; 10];
+        far.read_exact(&mut request).unwrap();
+        let mut sent = |client: &mut VncClient, input: ConsoleInput, len: usize| {
+            client.send_input(&input).unwrap();
+            let mut bytes = vec![0; len];
+            far.read_exact(&mut bytes).unwrap();
+            bytes
+        };
+        assert_eq!(
+            sent(&mut client, key(), 12),
+            [CLIENT_QEMU, 0, 0, 1, 0, 0, 0xff, 0xeb, 0, 0, 0, 0xdb]
+        );
+        assert_eq!(
+            sent(&mut client, motion(), 6),
+            [CLIENT_POINTER, 1, 0x7f, 0xfd, 0x80, 0x02]
+        );
     }
 }

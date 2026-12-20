@@ -15,6 +15,7 @@ export component PreferencesWindow inherits Window {
     in-out property <bool> compact-ui: false;
     in-out property <bool> large-text: false;
     in-out property <bool> open-console: true;
+    in-out property <int> console-key-index: 0;
     in property <string> hypervisor-status: "";
     in property <string> hypervisor-detail: "";
     in property <string> privilege-hint: "";
@@ -210,6 +211,16 @@ export component PreferencesWindow inherits Window {
                             text: "Open the console after a virtual machine starts";
                             checked <=> root.open-console;
                             toggled => { root.appearance-changed(); }
+                        }
+                        Text {
+                            text: "Key that captures and releases the keyboard";
+                            color: Palette.foreground;
+                        }
+                        ComboBox {
+                            model: ["Right Ctrl", "Ctrl+Alt", "Ctrl+Shift+Alt", "Pause"];
+                            current-index <=> root.console-key-index;
+                            accessible-label: "Key that captures and releases the keyboard";
+                            selected => { root.appearance-changed(); }
                         }
                         MutedText {
                             text: "Open Console in the main window works either way. Closing a console never stops the machine.";

@@ -325,6 +325,7 @@ pub fn run(runtime: AppRuntime) -> Result<(), String> {
 
 /// `step` names the work in progress, for the error report.
 fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint::PlatformError> {
+    crate::console_host::select_backend()?;
     let window = AppWindow::new()?;
     *step = "creating the dialog windows";
     let preferences = PreferencesWindow::new()?;
@@ -1508,7 +1509,16 @@ fn bind_preferences_window(
                 stored.compact_ui = preferences.get_compact_ui();
                 stored.large_text = preferences.get_large_text();
                 stored.open_console = preferences.get_open_console();
+                stored.console_host_key = veyron_core::vm::ConsoleHostKey::from_index(
+                    preferences.get_console_key_index(),
+                )
+                .as_str()
+                .into();
             });
+            let consoles = lock_state(&state).consoles.clone();
+            if let Some(consoles) = consoles {
+                consoles.refresh_hints();
+            }
             if let Some(window) = window_weak.upgrade() {
                 refresh_main(&window, &lock_state(&state));
             }
@@ -2975,6 +2985,9 @@ fn refresh_preferences(window: &PreferencesWindow, state: &UiState) {
     window.set_compact_ui(state.preferences.compact_ui);
     window.set_large_text(state.preferences.large_text);
     window.set_open_console(state.preferences.open_console);
+    window.set_console_key_index(
+        veyron_core::vm::ConsoleHostKey::parse(&state.preferences.console_host_key).index(),
+    );
     window.set_privilege_hint(privilege_hint(state.connection).into());
     window.set_hypervisor_status(status.virtualization.label().into());
     window.set_hypervisor_detail(hypervisor_detail(state).into());

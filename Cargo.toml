@@ -17,7 +17,9 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 thiserror = "2"
-slint = "1.19.1"
+# The winit interface may change in a minor release. The console needs it for
+# physical keys, raw mouse movement, and the pointer lock.
+slint = { version = "~1.19.1", features = ["unstable-winit-030"] }
 slint-build = "1.19.1"
 virt = { version = "0.5.0", features = ["qemu"] }
 uuid = { version = "1", features = ["v4"] }
@@ -25,6 +27,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Already used by the window toolkit. Talks to the desktop file dialog.
 zbus = "5"
+# Also used by the window toolkit. Asks the desktop for its keyboard shortcuts.
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 veyron-core = { path = "crates/veyron-core" }
 veyron-virt = { path = "crates/veyron-virt" }
 veyron-gpu = { path = "crates/veyron-gpu" }

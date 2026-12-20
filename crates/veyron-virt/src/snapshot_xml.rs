@@ -6,6 +6,14 @@ use veyron_core::snapshot::{
 use crate::domain_xml::escape;
 
 /// Parse a libvirt snapshot XML document into a typed summary.
+/// The snapshot that this one was made from. The definition of the machine
+/// comes last and can contain other elements with this name.
+pub fn snapshot_parent(xml: &str) -> Option<String> {
+    let head = xml.split("<domain>").next().unwrap_or(xml);
+    let head = head.split("<domain ").next().unwrap_or(head);
+    child_text(first_element(head, "parent")?, "name").filter(|name| !name.is_empty())
+}
+
 pub fn parse_snapshot_xml(xml: &str, current: bool, parent: Option<String>) -> SnapshotSummary {
     let name = child_text(xml, "name").unwrap_or_else(|| "unnamed".into());
     let description = child_text(xml, "description").unwrap_or_default();

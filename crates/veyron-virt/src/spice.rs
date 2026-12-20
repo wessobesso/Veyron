@@ -91,7 +91,8 @@ const MAX_PENDING_MOTION: u32 = 8;
 const PIXMAP_CACHE_PIXELS: i64 = 4 * 1024 * 1024;
 const MAX_SURFACE_SIDE: u32 = 16384;
 
-const POLL_WAIT: Duration = Duration::from_millis(5);
+/// The channels are read in turn, and input is sent after each round.
+const POLL_WAIT: Duration = Duration::from_millis(1);
 /// Uncompressed frames are sent whole; this covers an 8K 32-bit update.
 const MAX_MESSAGE_BYTES: usize = 160 * 1024 * 1024;
 const LINK_MESS_BYTES: usize = 18;
@@ -109,8 +110,8 @@ pub struct SpiceClient {
     cache: HashMap<u64, CachedImage>,
     mouse_mode: u32,
     buttons: u16,
-    last_x: u16,
-    last_y: u16,
+    /// Relative motion that has not been sent yet.
+    motion: (i32, i32),
     pending_motion: u32,
     primary_surface: u32,
     agent: AgentLink,
@@ -156,11 +157,7 @@ impl SpiceClient {
         if init.supported_mouse_modes & MOUSE_MODE_CLIENT != 0
             && init.current_mouse_mode != MOUSE_MODE_CLIENT
         {
-            // `mouse_mode` is a 16-bit flags field in client messages.
-            main.write_message(
-                MSGC_MAIN_MOUSE_MODE_REQUEST,
-                &(MOUSE_MODE_CLIENT as u16).to_le_bytes(),
-            )?;
+            main.request_absolute_pointer()?;
         }
         let mut client = Self {
             main,
@@ -170,8 +167,7 @@ impl SpiceClient {
             cache: HashMap::new(),
             mouse_mode: init.current_mouse_mode,
             buttons: 0,
-            last_x: 0,
-            last_y: 0,
+            motion: (0, 0),
             pending_motion: 0,
             primary_surface: 0,
             agent: AgentLink::new(init.agent_tokens),
@@ -281,7 +277,8 @@ impl SpiceClient {
                 }
                 Ok(())
             }
-            ConsoleInput::Pointer { x, y, buttons } => self.send_pointer(*x, *y, *buttons),
+            ConsoleInput::Pointer { x, y, buttons } => self.send_position(*x, *y, *buttons),
+            ConsoleInput::Motion { dx, dy, buttons } => self.send_motion(*dx, *dy, *buttons),
             ConsoleInput::Clipboard(text) => {
                 self.agent.offer_clipboard(text);
                 self.flush_agent()
@@ -289,29 +286,55 @@ impl SpiceClient {
         }
     }
 
-    fn send_pointer(&mut self, x: u16, y: u16, host_buttons: u8) -> Result<()> {
-        let Some(inputs) = self.inputs.as_mut() else {
+    /// Whether the guest accepts absolute positions at this moment.
+    pub fn absolute_pointer(&self) -> bool {
+        self.mouse_mode == MOUSE_MODE_CLIENT
+    }
+
+    fn send_position(&mut self, x: u16, y: u16, host_buttons: u8) -> Result<()> {
+        // A position means nothing to a guest that only knows movement.
+        if self.absolute_pointer() {
+            if let Some(inputs) = self.inputs.as_mut() {
+                let body = mouse_position_payload(x, y, spice_buttons(host_buttons));
+                inputs.write_message(MSGC_INPUTS_MOUSE_POSITION, &body)?;
+            }
+        }
+        self.send_buttons(host_buttons)
+    }
+
+    fn send_motion(&mut self, dx: i32, dy: i32, host_buttons: u8) -> Result<()> {
+        if !self.absolute_pointer() {
+            self.motion.0 += dx;
+            self.motion.1 += dy;
+            self.flush_motion()?;
+        }
+        self.send_buttons(host_buttons)
+    }
+
+    /// The server takes a few movements at a time. The rest is kept and sent as
+    /// one, so nothing is lost.
+    fn flush_motion(&mut self) -> Result<()> {
+        let (dx, dy) = self.motion;
+        if (dx, dy) == (0, 0) || self.pending_motion >= MAX_PENDING_MOTION {
             return Ok(());
-        };
-        let previous = self.buttons;
-        self.buttons = spice_buttons(host_buttons);
-        if self.mouse_mode == MOUSE_MODE_CLIENT {
-            inputs.write_message(
-                MSGC_INPUTS_MOUSE_POSITION,
-                &mouse_position_payload(x, y, self.buttons),
-            )?;
-            (self.last_x, self.last_y) = (x, y);
-        } else if (x, y) != (self.last_x, self.last_y) && self.pending_motion < MAX_PENDING_MOTION {
-            // Unsent motion accumulates because the last position is kept.
-            let dx = i32::from(x) - i32::from(self.last_x);
-            let dy = i32::from(y) - i32::from(self.last_y);
+        }
+        if let Some(inputs) = self.inputs.as_mut() {
             inputs.write_message(
                 MSGC_INPUTS_MOUSE_MOTION,
                 &mouse_motion_payload(dx, dy, self.buttons),
             )?;
             self.pending_motion += 1;
-            (self.last_x, self.last_y) = (x, y);
+            self.motion = (0, 0);
         }
+        Ok(())
+    }
+
+    fn send_buttons(&mut self, host_buttons: u8) -> Result<()> {
+        let Some(inputs) = self.inputs.as_mut() else {
+            return Ok(());
+        };
+        let previous = self.buttons;
+        self.buttons = spice_buttons(host_buttons);
         for (mask, button) in [(1u16, 1u8), (2, 2), (4, 3)] {
             let was = previous & mask != 0;
             let now = self.buttons & mask != 0;
@@ -369,9 +392,16 @@ impl SpiceClient {
             MSG_SET_ACK => self.main.handle_set_ack(body)?,
             MSG_PING => self.main.pong(body)?,
             MSG_MAIN_MOUSE_MODE => {
-                if let Some(mode) = parse_mouse_mode(body) {
-                    self.mouse_mode = mode;
+                if let Some((supported, current)) = parse_mouse_mode(body) {
+                    self.mouse_mode = current;
                     self.pending_motion = 0;
+                    self.motion = (0, 0);
+                    // The server never changes to absolute positions on its
+                    // own. It only says when the guest has started to use its
+                    // tablet, which is long after a console opened at startup.
+                    if supported & MOUSE_MODE_CLIENT != 0 && current != MOUSE_MODE_CLIENT {
+                        self.main.request_absolute_pointer()?;
+                    }
                 }
             }
             MSG_MAIN_AGENT_CONNECTED => self.start_agent(None)?,
@@ -460,12 +490,14 @@ impl SpiceClient {
         let Some(inputs) = self.inputs.as_mut() else {
             return Ok(());
         };
+        let mut acknowledged = false;
         while let Some((msg_type, body)) = inputs.read_message(POLL_WAIT)? {
             match msg_type {
                 MSG_SET_ACK => inputs.handle_set_ack(&body)?,
                 MSG_PING => inputs.pong(&body)?,
                 MSG_INPUTS_MOUSE_MOTION_ACK => {
                     self.pending_motion = self.pending_motion.saturating_sub(MOTION_ACK_BUNCH);
+                    acknowledged = true;
                 }
                 MSG_DISCONNECTING => {
                     self.closed = true;
@@ -475,6 +507,9 @@ impl SpiceClient {
                 }
                 _ => {}
             }
+        }
+        if acknowledged {
+            self.flush_motion()?;
         }
         Ok(())
     }
@@ -617,6 +652,14 @@ impl SpiceChannel {
                 other => other,
             }
         })
+    }
+
+    fn request_absolute_pointer(&mut self) -> Result<()> {
+        // `mouse_mode` is a 16-bit flags field in client messages.
+        self.write_message(
+            MSGC_MAIN_MOUSE_MODE_REQUEST,
+            &(MOUSE_MODE_CLIENT as u16).to_le_bytes(),
+        )
     }
 
     fn write_message(&mut self, msg_type: u16, body: &[u8]) -> Result<()> {
@@ -849,10 +892,13 @@ fn parse_channels(body: &[u8]) -> Vec<(u8, u8)> {
         .collect()
 }
 
-/// Current mode from `MOUSE_MODE`: two 16-bit fields, supported then current.
-fn parse_mouse_mode(body: &[u8]) -> Option<u32> {
-    let current = body.get(2..4)?;
-    Some(u32::from(u16::from_le_bytes([current[0], current[1]])))
+/// Modes from `MOUSE_MODE`: two 16-bit fields, supported then current.
+fn parse_mouse_mode(body: &[u8]) -> Option<(u32, u32)> {
+    let field = |at: usize| {
+        let bytes = body.get(at..at + 2)?;
+        Some(u32::from(u16::from_le_bytes([bytes[0], bytes[1]])))
+    };
+    Some((field(0)?, field(2)?))
 }
 
 fn parse_inval_pixmaps(body: &[u8]) -> Vec<u64> {
@@ -1158,18 +1204,10 @@ fn put_pixel(frame: &mut ConsoleFrame, x: u32, y: u32, r: u8, g: u8, b: u8) {
     frame.rgba[index + 3] = 255;
 }
 
+/// Left, middle, and right have the same bits in SPICE and in `ConsoleInput`.
+/// The wheel is sent as presses of its own.
 fn spice_buttons(mask: u8) -> u16 {
-    let mut buttons = 0;
-    if mask & 1 != 0 {
-        buttons |= 1;
-    }
-    if mask & 2 != 0 {
-        buttons |= 4;
-    }
-    if mask & 4 != 0 {
-        buttons |= 2;
-    }
-    buttons
+    u16::from(mask & 7)
 }
 
 fn u32_le(bytes: &[u8]) -> u32 {
@@ -1283,7 +1321,10 @@ mod tests {
         assert_eq!(mouse_motion_payload(-1, 2, 1).len(), 10);
         assert_eq!(mouse_button_payload(3, 4), [3, 4, 0]);
         assert_eq!(display_init_payload().len(), 14);
-        assert_eq!(parse_mouse_mode(&[3, 0, 2, 0]), Some(MOUSE_MODE_CLIENT));
+        assert_eq!(
+            parse_mouse_mode(&[3, 0, 2, 0]),
+            Some((3, MOUSE_MODE_CLIENT))
+        );
     }
 
     #[test]
@@ -1420,5 +1461,147 @@ mod tests {
             }
             assert_eq!(received, expected);
         }
+    }
+
+    /// A client whose main and inputs channels end in the returned streams.
+    fn linked_client() -> (SpiceClient, std::net::TcpStream, std::net::TcpStream) {
+        let channel = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (far, _) = listener.accept().unwrap();
+            far.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let stream = ConsoleStream::Tcp(near);
+            stream.set_nonblocking_poll();
+            let channel = SpiceChannel {
+                stream,
+                channel_caps: 0,
+                ack_window: 0,
+                ack_count: 0,
+            };
+            (channel, far)
+        };
+        let (main, main_far) = channel();
+        let (inputs, inputs_far) = channel();
+        let client = SpiceClient {
+            main,
+            display: None,
+            inputs: Some(inputs),
+            frame: ConsoleFrame::new(64, 64),
+            cache: HashMap::new(),
+            mouse_mode: 1,
+            buttons: 0,
+            motion: (0, 0),
+            pending_motion: 0,
+            primary_surface: 0,
+            agent: AgentLink::new(0),
+            clipboard: None,
+            dirty: false,
+            closed: false,
+        };
+        (client, main_far, inputs_far)
+    }
+
+    fn message(kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut bytes = kind.to_le_bytes().to_vec();
+        bytes.extend((body.len() as u32).to_le_bytes());
+        bytes.extend(body);
+        bytes
+    }
+
+    fn next_message(stream: &mut std::net::TcpStream) -> Option<(u16, Vec<u8>)> {
+        use std::io::Read;
+        let mut header = [0u8; 6];
+        stream.read_exact(&mut header).ok()?;
+        let mut body = vec![0; u32_le(&header[2..6]) as usize];
+        stream.read_exact(&mut body).unwrap();
+        Some((u16::from_le_bytes([header[0], header[1]]), body))
+    }
+
+    #[test]
+    fn absolute_positions_are_requested_when_the_guest_starts_its_tablet() {
+        use std::io::Write;
+        let (mut client, mut main, mut inputs) = linked_client();
+        // Only relative movement while the firmware runs.
+        main.write_all(&message(MSG_MAIN_MOUSE_MODE, &[1, 0, 1, 0]))
+            .unwrap();
+        client.poll().unwrap();
+        assert!(!client.absolute_pointer());
+        assert_eq!(next_message(&mut main), None);
+        let at = |x, y, buttons| ConsoleInput::Pointer { x, y, buttons };
+        client.send_input(&at(5, 6, 0)).unwrap();
+        assert_eq!(next_message(&mut inputs), None);
+
+        main.write_all(&message(MSG_MAIN_MOUSE_MODE, &[3, 0, 1, 0]))
+            .unwrap();
+        client.poll().unwrap();
+        assert_eq!(
+            next_message(&mut main),
+            Some((MSGC_MAIN_MOUSE_MODE_REQUEST, vec![2, 0]))
+        );
+        main.write_all(&message(MSG_MAIN_MOUSE_MODE, &[3, 0, 2, 0]))
+            .unwrap();
+        client.poll().unwrap();
+        assert!(client.absolute_pointer());
+        assert_eq!(next_message(&mut main), None);
+        client.send_input(&at(5, 6, 0)).unwrap();
+        assert_eq!(
+            next_message(&mut inputs),
+            Some((MSGC_INPUTS_MOUSE_POSITION, mouse_position_payload(5, 6, 0)))
+        );
+    }
+
+    #[test]
+    fn right_and_middle_buttons_are_not_confused() {
+        let (mut client, _main, mut inputs) = linked_client();
+        client.mouse_mode = MOUSE_MODE_CLIENT;
+        // SPICE: middle is button 2 with mask 2, right is button 3 with mask 4.
+        for (mask, button) in [(1, 1), (2, 2), (4, 3)] {
+            let at = |buttons| ConsoleInput::Pointer {
+                x: 0,
+                y: 0,
+                buttons,
+            };
+            client.send_input(&at(mask)).unwrap();
+            client.send_input(&at(0)).unwrap();
+            let mut received = Vec::new();
+            while let Some(message) = next_message(&mut inputs) {
+                received.push(message);
+            }
+            assert!(received.contains(&(MSGC_INPUTS_MOUSE_PRESS, vec![button, mask, 0])));
+            assert!(received.contains(&(MSGC_INPUTS_MOUSE_RELEASE, vec![button, 0, 0])));
+        }
+    }
+
+    #[test]
+    fn relative_movement_is_never_lost() {
+        use std::io::Write;
+        let (mut client, _main, mut inputs) = linked_client();
+        for _ in 0..100 {
+            let motion = ConsoleInput::Motion {
+                dx: 3,
+                dy: -1,
+                buttons: 0,
+            };
+            client.send_input(&motion).unwrap();
+        }
+        let mut total = (0, 0);
+        let mut receive = |inputs: &mut std::net::TcpStream| {
+            let mut count = 0;
+            while let Some((kind, body)) = next_message(inputs) {
+                assert_eq!(kind, MSGC_INPUTS_MOUSE_MOTION);
+                total.0 += read_i32(&body, 0).unwrap();
+                total.1 += read_i32(&body, 4).unwrap();
+                count += 1;
+            }
+            count
+        };
+        assert_eq!(receive(&mut inputs), MAX_PENDING_MOTION);
+        inputs
+            .write_all(&message(MSG_INPUTS_MOUSE_MOTION_ACK, &[]))
+            .unwrap();
+        client.poll().unwrap();
+        assert_eq!(receive(&mut inputs), 1);
+        assert_eq!(total, (300, -100));
     }
 }

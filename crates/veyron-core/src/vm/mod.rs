@@ -12,9 +12,10 @@ pub use config::*;
 pub use console::{ConsoleEndpoint, ConsoleProtocol};
 pub use create::{fresh_vm_id, DiskCreateSpec, VmCreateOutcome, VmCreateRequest};
 pub use display::{
-    host_key_matches, map_console_key, map_pointer_to_guest, reconnect_delay_ms, scale_framebuffer,
-    validate_display_settings, ConsoleConnectionState, ConsoleFrame, ConsoleHostKey, ConsoleInput,
-    DisplayScaleMode, ScaledView, VideoAdapterKind, VIDEO_ADAPTER_LABELS,
+    host_key_matches, keysym_for, map_console_key, map_pointer_to_guest, reconnect_delay_ms,
+    scale_framebuffer, scancode_from_evdev, scancode_name, validate_display_settings,
+    ConsoleConnectionState, ConsoleFrame, ConsoleHostKey, ConsoleInput, DisplayScaleMode,
+    ScaledView, VideoAdapterKind, VIDEO_ADAPTER_LABELS,
 };
 pub use lifecycle::{require_force_stop_confirmation, require_transition, LifecycleOp};
 pub use port::VmManager;

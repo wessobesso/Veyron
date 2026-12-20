@@ -24,6 +24,7 @@ mod nic_xml;
 mod nvme;
 mod portability;
 mod probe;
+mod report;
 mod settings_xml;
 mod snapshot;
 mod snapshot_xml;

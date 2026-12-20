@@ -39,6 +39,10 @@ pub struct Status {
 pub enum Event {
     State(ConsoleConnectionState, Status),
     Frame(SharedPixelBuffer<Rgba8Pixel>),
+    /// Whether the guest accepts absolute pointer positions.
+    Pointer {
+        absolute: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +217,8 @@ impl Worker {
     /// Pass input and frames on until the connection ends.
     fn relay(&self, mut session: ConsoleSession, password: &mut Option<String>) -> End {
         let mut dirty = false;
+        // What the window expects from a new connection.
+        let mut absolute = true;
         loop {
             let mut inputs = Vec::new();
             loop {
@@ -235,6 +241,10 @@ impl Worker {
             match session.poll() {
                 Ok(changed) => dirty |= changed,
                 Err(error) => return End::Lost(error),
+            }
+            if absolute != session.absolute_pointer() {
+                absolute = !absolute;
+                (self.emit)(Event::Pointer { absolute });
             }
             // A slow window gets the newest frame later instead of a queue.
             if dirty && !self.frame_pending.swap(true, Ordering::AcqRel) {
@@ -260,24 +270,44 @@ fn disconnected() -> (ConsoleConnectionState, Status) {
     )
 }
 
-/// Only the last of several moves with the same buttons matters.
+fn pointer_buttons(input: &ConsoleInput) -> Option<u8> {
+    match input {
+        ConsoleInput::Pointer { buttons, .. } | ConsoleInput::Motion { buttons, .. } => {
+            Some(*buttons)
+        }
+        _ => None,
+    }
+}
+
+/// Only the last of several positions with the same buttons matters. Relative
+/// movements are added up.
 fn without_stale_moves(inputs: Vec<ConsoleInput>) -> Vec<ConsoleInput> {
     let mut kept: Vec<ConsoleInput> = Vec::with_capacity(inputs.len());
     for input in inputs {
-        if let (
-            Some(ConsoleInput::Pointer {
-                buttons: before, ..
-            }),
-            ConsoleInput::Pointer { buttons, .. },
-        ) = (kept.last(), &input)
-        {
-            let same = before == buttons;
-            let older = kept.len().checked_sub(2).map(|index| &kept[index]);
-            // The first event with other buttons is the click itself.
-            if same
-                && matches!(older, Some(ConsoleInput::Pointer { buttons: older, .. }) if older == buttons)
-            {
-                kept.pop();
+        let buttons = pointer_buttons(&input);
+        // The first event with other buttons is the click itself.
+        let older = kept.len().checked_sub(2).map(|index| &kept[index]);
+        if buttons.is_some() && older.is_some_and(|older| pointer_buttons(older) == buttons) {
+            match (kept.last_mut(), &input) {
+                (
+                    Some(ConsoleInput::Motion { dx, dy, buttons }),
+                    ConsoleInput::Motion {
+                        dx: more_x,
+                        dy: more_y,
+                        buttons: now,
+                    },
+                ) if buttons == now => {
+                    *dx += more_x;
+                    *dy += more_y;
+                    continue;
+                }
+                (
+                    Some(ConsoleInput::Pointer { buttons, .. }),
+                    ConsoleInput::Pointer { buttons: now, .. },
+                ) if buttons == now => {
+                    kept.pop();
+                }
+                _ => {}
             }
         }
         kept.push(input);
@@ -303,6 +333,16 @@ fn can_wait(error: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_movements_are_added_up() {
+        let by = |dx, buttons| ConsoleInput::Motion { dx, dy: 1, buttons };
+        let sum = |dx, dy, buttons| ConsoleInput::Motion { dx, dy, buttons };
+        assert_eq!(
+            without_stale_moves(vec![by(1, 0), by(2, 0), by(3, 0), by(0, 1), by(4, 1)]),
+            vec![by(1, 0), sum(5, 2, 0), by(0, 1), by(4, 1)]
+        );
+    }
 
     #[test]
     fn moves_are_merged_but_clicks_keep_their_place() {

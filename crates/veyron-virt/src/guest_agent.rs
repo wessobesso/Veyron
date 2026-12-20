@@ -48,13 +48,19 @@ pub fn guest_information(
     if !matches!(state, VmPowerState::Running | VmPowerState::Paused) {
         return GuestInformation::powered_off(id.clone(), integration);
     }
-    let guest_agent = probe_guest_agent(domain, integration.guest_agent_channel);
+    let mut guest_agent = probe_guest_agent(domain, state, xml, integration.guest_agent_channel);
     let spice_agent = probe_spice_agent(domain, xml, &integration);
     let mut os = GuestOsInfo::default();
     let mut hostname = String::new();
-    let addresses = guest_addresses(domain).unwrap_or_default();
+    let agent_connected = guest_agent.health == AgentHealth::Connected;
+    let (addresses, failure) = guest_addresses(domain, agent_connected);
+    if let Some(error) = failure {
+        guest_agent.message = format!(
+            "QEMU Guest Agent is connected, but did not report the network addresses. {error}"
+        );
+    }
     let mut filesystems = Vec::new();
-    if guest_agent.health == AgentHealth::Connected {
+    if agent_connected {
         if let Ok(json) = agent_command(domain, "guest-get-osinfo", None) {
             os = parse_guest_osinfo(&json);
         }
@@ -78,11 +84,30 @@ pub fn guest_information(
     }
 }
 
-pub fn probe_guest_agent(domain: &Domain, configured: bool) -> GuestAgentStatus {
+/// Ask the agent, unless the definition already shows that nobody answers.
+/// libvirt would print an error for each such question.
+pub fn probe_guest_agent(
+    domain: &Domain,
+    state: VmPowerState,
+    live_xml: &str,
+    configured: bool,
+) -> GuestAgentStatus {
     if !configured {
         return GuestAgentStatus::unavailable(
             false,
             "the QEMU guest agent channel is not configured on this virtual machine",
+        );
+    }
+    if state == VmPowerState::Paused {
+        return GuestAgentStatus::unavailable(
+            true,
+            "the QEMU guest agent cannot answer while the virtual machine is paused",
+        );
+    }
+    if !channel_open(live_xml, "org.qemu.guest_agent.0") {
+        return GuestAgentStatus::unavailable(
+            true,
+            "QEMU Guest Agent is not running in the guest. Install and start qemu-guest-agent there.",
         );
     }
     match agent_command(domain, "guest-ping", None) {
@@ -143,7 +168,7 @@ pub fn probe_spice_agent(
     let connected = domain
         .xml_desc(0)
         .ok()
-        .map(|live| spice_agent_port_open(&live))
+        .map(|live| channel_open(&live, "com.redhat.spice.0"))
         .unwrap_or(false);
     SpiceAgentStatus {
         configured: true,
@@ -267,11 +292,20 @@ pub fn agent_command(domain: &Domain, execute: &str, arguments: Option<&str>) ->
         .map_err(|err| map_virt_error(err, execute))
 }
 
-fn guest_addresses(domain: &Domain) -> Result<Vec<GuestIpAddress>> {
-    let interfaces = domain
-        .interface_addresses(sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_AGENT, 0)
-        .or_else(|_| domain.interface_addresses(sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_LEASE, 0))
-        .map_err(|err| map_virt_error(err, "read guest interface addresses"))?;
+/// Addresses from the agent if it runs, or else from the DHCP leases of the
+/// virtual networks. Also returns why a connected agent did not answer.
+fn guest_addresses(domain: &Domain, agent_connected: bool) -> (Vec<GuestIpAddress>, Option<Error>) {
+    let read = |source| {
+        domain
+            .interface_addresses(source, 0)
+            .map_err(|err| map_virt_error(err, "read guest interface addresses"))
+    };
+    let mut failure = None;
+    let from_agent = agent_connected
+        .then(|| read(sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_AGENT))
+        .and_then(|result| result.map_err(|error| failure = Some(error)).ok());
+    let interfaces = from_agent
+        .unwrap_or_else(|| read(sys::VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_LEASE).unwrap_or_default());
     let mut addresses = Vec::new();
     for interface in interfaces {
         for addr in interface.addrs {
@@ -284,7 +318,7 @@ fn guest_addresses(domain: &Domain) -> Result<Vec<GuestIpAddress>> {
             });
         }
     }
-    Ok(addresses)
+    (addresses, failure)
 }
 
 fn guest_filesystems(domain: &Domain) -> Result<Vec<GuestFilesystemInfo>> {
@@ -313,14 +347,14 @@ fn parse_guest_filesystems(json: &str) -> Vec<GuestFilesystemInfo> {
         .collect()
 }
 
-/// True when the guest opened the SPICE agent port. A channel that is only
+/// True when something in the guest opened the channel. A channel that is only
 /// defined reports `state='disconnected'`.
-fn spice_agent_port_open(live_xml: &str) -> bool {
+fn channel_open(live_xml: &str, name: &str) -> bool {
     live_xml
         .split("<target ")
         .filter_map(|rest| rest.split('>').next())
         .any(|target| {
-            target.contains("name='com.redhat.spice.0'") && target.contains("state='connected'")
+            target.contains(&format!("name='{name}'")) && target.contains("state='connected'")
         })
 }
 
@@ -386,13 +420,17 @@ fn base64_encode(input: &[u8]) -> String {
 
 /// Brief wait used by tests that need the guest agent socket to appear.
 pub fn wait_for_agent(domain: &Domain, attempts: u32) -> GuestAgentStatus {
-    let mut status = probe_guest_agent(domain, true);
+    let probe = || {
+        let xml = domain.xml_desc(0).unwrap_or_default();
+        probe_guest_agent(domain, VmPowerState::Running, &xml, true)
+    };
+    let mut status = probe();
     for _ in 0..attempts {
         if status.health == AgentHealth::Connected {
             return status;
         }
         thread::sleep(Duration::from_millis(200));
-        status = probe_guest_agent(domain, true);
+        status = probe();
     }
     status
 }
@@ -444,8 +482,58 @@ mod tests {
                 "<channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0' state='connected'/></channel><channel type='spicevmc'><target type='virtio' name='com.redhat.spice.0'{state}/></channel>"
             )
         };
-        assert!(!spice_agent_port_open(&xml("")));
-        assert!(!spice_agent_port_open(&xml(" state='disconnected'")));
-        assert!(spice_agent_port_open(&xml(" state='connected'")));
+        assert!(!channel_open(&xml(""), "com.redhat.spice.0"));
+        assert!(!channel_open(
+            &xml(" state='disconnected'"),
+            "com.redhat.spice.0"
+        ));
+        assert!(channel_open(
+            &xml(" state='connected'"),
+            "com.redhat.spice.0"
+        ));
+    }
+
+    fn information(state: VmPowerState, channel: &str) -> GuestInformation {
+        let (_conn, domain) = crate::report::simulated();
+        let xml = format!("<domain><devices>{channel}</devices></domain>");
+        guest_information(&domain, &VmId::new("1"), state, &xml)
+    }
+
+    fn agent_channel(state: &str) -> String {
+        format!("<channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0' state='{state}'/></channel>")
+    }
+
+    #[test]
+    fn an_agent_that_is_not_there_is_not_asked() {
+        let check = |state, channel: &str, health| {
+            let count = crate::report::printed(|| {
+                let status = information(state, channel).guest_agent;
+                assert_eq!(status.health, health);
+                assert!(!status.message.is_empty());
+            });
+            assert_eq!(count, 0);
+        };
+        // Not configured, not started in the guest, and paused.
+        check(VmPowerState::Running, "", AgentHealth::NotConfigured);
+        let disconnected = agent_channel("disconnected");
+        check(
+            VmPowerState::Running,
+            &disconnected,
+            AgentHealth::Unavailable,
+        );
+        let connected = agent_channel("connected");
+        check(VmPowerState::Paused, &connected, AgentHealth::Unavailable);
+    }
+
+    #[test]
+    fn a_connected_agent_that_fails_is_reported() {
+        // The simulation has no agent behind the channel.
+        let count = crate::report::printed(|| {
+            let status =
+                information(VmPowerState::Running, &agent_channel("connected")).guest_agent;
+            assert_ne!(status.health, AgentHealth::Connected);
+            assert!(status.message.contains("guest-ping"), "{}", status.message);
+        });
+        assert!(count > 0);
     }
 }

@@ -29,14 +29,19 @@ export component ConsoleWindow inherits Window {
     in property <bool> password-needed: false;
     in-out property <string> password: "";
     in property <image> frame;
-    in property <string> release-hint: "";
+    // The keyboard belongs to the machine.
+    in property <bool> captured: false;
+    // Says who has the keyboard and the mouse, and how to change that.
+    in property <string> capture-text: "";
+    // The mouse belongs to the machine, and the pointer is hidden.
+    in property <bool> pointer-locked: false;
 
     pure callback view(length, length, int, int) -> ConsoleView;
-    callback key-event(string, KeyboardModifiers, bool) -> bool;
+    callback key-event(string, bool) -> bool;
     // Position, size of the area, and masks of the buttons pressed and released.
     callback pointer-event(length, length, length, length, int, int);
     callback wheel(length);
-    callback keys-released();
+    callback focus-lost();
     callback send-ctrl-alt-del();
     callback disconnect-requested();
     callback reconnect-requested(string);
@@ -51,8 +56,6 @@ export component ConsoleWindow inherits Window {
             : ColorScheme.unknown;
     }
 
-    // Lets Tab reach the buttons again.
-    public function release-keyboard() { connection-button.focus(); }
     public function focus-screen() { screen.focus(); }
 
     function reconnect() {
@@ -78,7 +81,7 @@ export component ConsoleWindow inherits Window {
                     }
                 }
                 Text {
-                    text: root.connected ? root.status-label + " · " + root.status-message + root.release-hint : root.status-label;
+                    text: root.connected ? root.status-label + " · " + root.status-message : root.status-label;
                     color: Palette.foreground;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
@@ -95,7 +98,7 @@ export component ConsoleWindow inherits Window {
                         screen.focus();
                     }
                 }
-                connection-button := Button {
+                Button {
                     text: root.connected || root.waiting ? "Disconnect" : "Reconnect";
                     clicked => {
                         if (root.connected || root.waiting) {
@@ -108,6 +111,24 @@ export component ConsoleWindow inherits Window {
             }
         }
 
+        // Always visible, so that it is clear where the keys go.
+        Rectangle {
+            height: 26px;
+            background: root.captured ? Palette.accent-background : Palette.control-background;
+
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                text: root.capture-text;
+                color: root.captured ? Palette.accent-foreground : Palette.foreground;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+        }
+
         Rectangle {
             vertical-stretch: 1;
             background: black;
@@ -115,15 +136,15 @@ export component ConsoleWindow inherits Window {
 
             screen := FocusScope {
                 key-pressed(event) => {
-                    root.connected && root.key-event(event.text, event.modifiers, true) ? accept : reject
+                    root.connected && root.key-event(event.text, true) ? accept : reject
                 }
                 key-released(event) => {
-                    root.connected && root.key-event(event.text, event.modifiers, false) ? accept : reject
+                    root.connected && root.key-event(event.text, false) ? accept : reject
                 }
                 // The machine would otherwise keep seeing the keys as held.
                 changed has-focus => {
                     if (!self.has-focus) {
-                        root.keys-released();
+                        root.focus-lost();
                     }
                 }
 
@@ -131,6 +152,7 @@ export component ConsoleWindow inherits Window {
                     property <ConsoleView> area: root.view(self.width, self.height, root.frame.width, root.frame.height);
                     property <int> mask;
                     enabled: root.connected;
+                    mouse-cursor: root.pointer-locked ? MouseCursor.none : MouseCursor.default;
                     pointer-event(event) => {
                         if (event.kind == PointerEventKind.down) {
                             screen.focus();

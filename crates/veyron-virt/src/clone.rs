@@ -21,6 +21,7 @@ use crate::domain_xml::escape;
 use crate::error::map_virt_error;
 use crate::firmware::existing_nvram_path;
 use crate::portability::run_cancellable;
+use crate::report::if_absent;
 use crate::state::map_domain_state;
 use crate::storage::{
     activate_storage_pool, inspect_path, pool_directory, refresh_storage_pool,
@@ -51,7 +52,7 @@ impl CloneRollback {
 
     fn rollback(&mut self, conn: &Connect) {
         if let Some(name) = self.defined.take() {
-            if let Ok(domain) = conn.lookup_domain_by_name(&name) {
+            if let Ok(domain) = if_absent(|| conn.lookup_domain_by_name(&name)) {
                 if domain.is_active().unwrap_or(false) {
                     let _ = domain.destroy();
                 }
@@ -63,8 +64,8 @@ impl CloneRollback {
             let _ = fs::remove_file(path);
         }
         for volume in self.volumes.drain(..) {
-            if let Ok(pool) = conn.lookup_storage_pool_by_name(&volume.pool) {
-                if let Ok(found) = pool.lookup_storage_vol_by_name(&volume.name) {
+            if let Ok(pool) = if_absent(|| conn.lookup_storage_pool_by_name(&volume.pool)) {
+                if let Ok(found) = if_absent(|| pool.lookup_storage_vol_by_name(&volume.name)) {
                     let _ = found.delete(0);
                     continue;
                 }
@@ -104,7 +105,7 @@ pub fn clone_vm(
     let source_xml = secure_xml(&source)?;
     let parsed = ParsedDomain::parse(&source_xml);
 
-    if conn.lookup_domain_by_name(request.name.trim()).is_ok() {
+    if if_absent(|| conn.lookup_domain_by_name(request.name.trim())).is_ok() {
         return Err(Error::AlreadyExists(format!(
             "virtual machine {} already exists",
             request.name.trim()
@@ -192,7 +193,7 @@ pub fn clone_vm(
             };
             let volume_name = volume_file_name_for(&target.target_name, format);
             validate_volume_name(&volume_name)?;
-            if pool.lookup_storage_vol_by_name(&volume_name).is_ok() {
+            if if_absent(|| pool.lookup_storage_vol_by_name(&volume_name)).is_ok() {
                 return Err(Error::AlreadyExists(format!(
                     "storage volume {volume_name} already exists"
                 )));
@@ -384,7 +385,7 @@ fn copy_volume_full(
         "<volume>\n  <name>{}</name>\n  <capacity unit='bytes'>{capacity}</capacity>\n  <target>\n    <format type='{format_name}'/>\n  </target>\n</volume>\n",
         escape(name)
     );
-    if let Ok(source) = conn.lookup_storage_vol_by_path(source_path) {
+    if let Ok(source) = if_absent(|| conn.lookup_storage_vol_by_path(source_path)) {
         match StorageVol::create_xml_from(pool, &xml, &source, 0) {
             Ok(volume) => {
                 return volume
@@ -666,7 +667,7 @@ fn fresh_mac(used: &HashSet<String>) -> Result<String> {
 fn unique_uuid(conn: &Connect) -> Result<String> {
     for _ in 0..16 {
         let id = fresh_vm_id();
-        if conn.lookup_domain_by_uuid_string(id.as_str()).is_err() {
+        if if_absent(|| conn.lookup_domain_by_uuid_string(id.as_str())).is_err() {
             return Ok(id.as_str().to_string());
         }
     }
@@ -692,7 +693,7 @@ fn nvram_path_for(disk_path: &str) -> String {
 }
 
 fn lookup_domain(conn: &Connect, id: &VmId) -> Result<Domain> {
-    conn.lookup_domain_by_uuid_string(id.as_str())
+    if_absent(|| conn.lookup_domain_by_uuid_string(id.as_str()))
         .or_else(|_| conn.lookup_domain_by_name(id.as_str()))
         .map_err(|err| map_virt_error(err, &format!("lookup {}", id.as_str())))
 }

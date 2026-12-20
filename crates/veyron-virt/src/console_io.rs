@@ -65,7 +65,8 @@ impl ConsoleStream {
     }
 
     pub fn set_nonblocking_poll(&self) {
-        let timeout = Some(Duration::from_millis(20));
+        // Every read without data delays input by this time.
+        let timeout = Some(Duration::from_millis(2));
         match self {
             Self::Tcp(stream) => {
                 stream.set_read_timeout(timeout).ok();

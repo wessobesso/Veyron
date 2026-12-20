@@ -50,6 +50,14 @@ impl ConsoleSession {
         }
     }
 
+    /// False while the guest only understands relative movement.
+    pub fn absolute_pointer(&self) -> bool {
+        match self {
+            Self::Spice(client) => client.absolute_pointer(),
+            Self::Vnc(client) => client.absolute_pointer(),
+        }
+    }
+
     pub fn take_clipboard(&mut self) -> Option<String> {
         match self {
             Self::Spice(client) => client.take_clipboard(),

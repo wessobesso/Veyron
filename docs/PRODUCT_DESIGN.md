@@ -134,8 +134,7 @@ Application preferences are separate from VM settings:
 | Category | Contents |
 |---|---|
 | General | Default libvirt connection |
-| Input | Host key later |
-| Display | Color theme, compact toolbar, larger inventory text, opening the console after a start |
+| Display | Color theme, compact toolbar, larger inventory text, opening the console after a start, the key that captures the keyboard |
 | Network | Awareness of host networks; no hidden network daemon in Veyron itself |
 | GPU | Pointer to the GPUs window; DynamicGPU availability |
 | Language | Later |
@@ -157,7 +156,10 @@ Console windows stay separate from the manager window so the manager remains res
 
 - The console opens after a successful start, unless that is turned off in Preferences, Display. **Open Console** is in the toolbar, the Machine menu, the details, and the menu of the list, and works either way.
 - The window waits up to 30 seconds for the console, shows its state, and can disconnect and connect again. A failure there is never reported as a failed start.
-- Right Ctrl gives the keyboard back to the window. Closing the window ends only the connection.
+- A click or Right Ctrl captures the keyboard, and Right Ctrl releases it. Another window, a lost connection, or closing releases it too, and then no key or button stays pressed in the guest. A console that opened by itself never captures without being asked.
+- A line above the screen always says who has the keyboard. It names the desktop shortcuts if the desktop keeps them.
+- The pointer of the host stays visible and the guest follows it. A guest without an absolute pointing device gets the movement of a locked, hidden pointer instead.
+- Closing the window ends only the connection.
 
 ## GPU and DynamicGPU in the UI
 

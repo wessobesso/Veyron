@@ -8,13 +8,14 @@ use slint::{ComponentHandle, Image};
 use veyron_core::error::{Error, Result};
 use veyron_core::ids::VmId;
 use veyron_core::vm::{
-    host_key_matches, map_console_key, map_pointer_to_guest, scale_framebuffer,
+    host_key_matches, map_console_key, map_pointer_to_guest, scale_framebuffer, scancode_name,
     ConsoleConnectionState, ConsoleEndpoint, ConsoleHostKey, ConsoleInput, DisplayScaleMode,
     LifecycleOp,
 };
 use veyron_core::AppRuntime;
 
 use crate::activity::{Activity, Operation};
+use crate::console_host::{Desktop, Host, HostEvent, HostKey, ShortcutGrab};
 use crate::console_worker::{Command, Event, Lookup, Status, Timing, Worker};
 use crate::session::error_message;
 use crate::state_lock::StateGuard;
@@ -56,6 +57,8 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// What Slint reports for one step of a mouse wheel.
 const WHEEL_STEP: f32 = 60.0;
+/// How often the answer of the desktop about its shortcuts is read.
+const GRAB_CHECK: std::time::Duration = std::time::Duration::from_millis(50);
 
 struct Entry {
     /// Tells events of a closed window from those of its successor.
@@ -72,8 +75,29 @@ struct Entry {
     frame_size: (u32, u32),
     keys: Vec<(u32, u32)>,
     pointer: (u16, u16, u8),
+    /// The guest has its pointer there. Not true for a new connection, size,
+    /// or kind of pointing device.
+    pointer_sent: bool,
     /// Scrolling that is not a whole step of a wheel yet.
     scrolled: f32,
+    /// The window reports physical keys, so typed characters are not needed.
+    physical_keys: bool,
+    /// Keys held on this computer, for the capture shortcut.
+    held: Vec<u32>,
+    /// The keyboard belongs to the machine.
+    captured: bool,
+    /// Capture as soon as the console is connected and has the focus.
+    capture_next: bool,
+    shortcuts: Option<Box<dyn ShortcutGrab>>,
+    /// Counts the grabs, so that only the newest one is watched.
+    grabs: u32,
+    shortcuts_active: Option<bool>,
+    /// The guest accepts absolute positions.
+    absolute: bool,
+    /// The pointer is held in place, and only its movement counts.
+    locked: bool,
+    /// Movement that is less than a whole step.
+    moved: (f64, f64),
 }
 
 impl Entry {
@@ -93,15 +117,7 @@ impl Entry {
     }
 
     /// Letters change with Shift, so a release repeats the key that was pressed.
-    fn key(&mut self, name: &str, text: &str, pressed: bool) {
-        // Slint reports other special keys as characters without a meaning.
-        let special = |ch: char| ch.is_control() || ('\u{e000}'..='\u{f8ff}').contains(&ch);
-        if name.is_empty() && text.chars().any(special) {
-            return;
-        }
-        let Some((keysym, scancode)) = map_console_key(name, text) else {
-            return;
-        };
+    fn key(&mut self, HostKey { scancode, keysym }: HostKey, pressed: bool) {
         let held = self.keys.iter().position(|(code, sym)| {
             if scancode == 0 {
                 *sym == keysym
@@ -139,7 +155,76 @@ impl Entry {
 
     fn point(&mut self, x: u16, y: u16, buttons: u8) {
         self.pointer = (x, y, buttons);
-        self.send(Command::Input(ConsoleInput::Pointer { x, y, buttons }));
+        self.pointer_sent = true;
+        self.send(Command::Input(if self.absolute {
+            ConsoleInput::Pointer { x, y, buttons }
+        } else {
+            ConsoleInput::Motion {
+                dx: 0,
+                dy: 0,
+                buttons,
+            }
+        }));
+    }
+
+    fn move_by(&mut self, dx: f64, dy: f64) {
+        self.moved.0 += dx;
+        self.moved.1 += dy;
+        let (dx, dy) = (self.moved.0.trunc(), self.moved.1.trunc());
+        if (dx, dy) != (0.0, 0.0) {
+            self.moved.0 -= dx;
+            self.moved.1 -= dy;
+            self.send(Command::Input(ConsoleInput::Motion {
+                dx: dx as i32,
+                dy: dy as i32,
+                buttons: self.pointer.2,
+            }));
+        }
+    }
+
+    /// Nothing may stay pressed in the guest.
+    fn release_all(&mut self) {
+        self.release_keys();
+        let (x, y, buttons) = self.pointer;
+        if buttons != 0 {
+            self.point(x, y, 0);
+        }
+    }
+
+    /// Whether this completes the shortcut that captures and releases.
+    fn is_host_key(&self, scancode: u32, host_key: ConsoleHostKey) -> bool {
+        let held = |codes: &[u32]| codes.iter().any(|code| self.held.contains(code));
+        host_key_matches(
+            host_key,
+            scancode_name(scancode),
+            held(&[0x1d, 0xe01d]),
+            held(&[0x38]),
+            held(&[0x2a, 0x36]),
+        )
+    }
+
+    fn capture_text(&self, host_key: &str) -> String {
+        if self.state != ConsoleConnectionState::Connected {
+            return "Keyboard not captured".into();
+        }
+        let mouse = if self.locked {
+            "Keyboard and mouse"
+        } else {
+            "Keyboard"
+        };
+        match (self.captured, self.shortcuts_active) {
+            (true, Some(true)) => format!("{mouse} captured · {host_key} releases"),
+            (true, None) => format!("Capturing the keyboard… · {host_key} releases"),
+            (true, Some(false)) => {
+                format!("{mouse} captured, except desktop shortcuts · {host_key} releases")
+            }
+            (false, _) if !self.absolute => {
+                format!("Click the screen to use mouse and keyboard, or press {host_key}")
+            }
+            (false, _) => {
+                format!("Keyboard not captured · click the screen or press {host_key}")
+            }
+        }
     }
 }
 
@@ -154,6 +239,7 @@ pub struct Consoles {
     /// Runs a job on the UI thread.
     post: Arc<dyn Fn(Job) + Send + Sync>,
     timing: Timing,
+    host: Arc<dyn Host>,
 }
 
 impl Consoles {
@@ -162,7 +248,7 @@ impl Consoles {
         activity: Activity,
         context: Arc<dyn Fn() -> Context + Send + Sync>,
     ) -> Self {
-        Self {
+        let consoles = Self {
             entries: Arc::default(),
             endpoint: Arc::new(move |machine| find_endpoint(&runtime, machine)),
             activity,
@@ -171,7 +257,13 @@ impl Consoles {
                 let _ = slint::invoke_from_event_loop(job);
             }),
             timing: Timing::default(),
-        }
+            host: Arc::new(Desktop),
+        };
+        crate::console_host::on_motion({
+            let consoles = consoles.clone();
+            move |dx, dy| consoles.mouse_moved(dx, dy)
+        });
+        consoles
     }
 
     #[track_caller]
@@ -219,9 +311,6 @@ impl Consoles {
         let context = (self.context)();
         window.set_theme_index(context.theme);
         window.set_machine_name(machine.name.as_str().into());
-        window.set_release_hint(
-            format!(" · {} releases the keyboard", context.host_key.label()).into(),
-        );
         let serial = self.add(&window, machine, automatic);
         self.bind(&window, serial);
         self.apply(
@@ -271,7 +360,19 @@ impl Consoles {
             frame_size: (0, 0),
             keys: Vec::new(),
             pointer: (0, 0, 0),
+            pointer_sent: false,
             scrolled: 0.0,
+            physical_keys: false,
+            held: Vec::new(),
+            captured: false,
+            // A console that opened by itself must not take the keyboard.
+            capture_next: !automatic,
+            shortcuts: None,
+            grabs: 0,
+            shortcuts_active: None,
+            absolute: true,
+            locked: false,
+            moved: (0.0, 0.0),
         });
         std::thread::spawn(move || worker.run());
         serial
@@ -287,45 +388,68 @@ impl Consoles {
                 height: view.height,
             }
         });
-        window.on_key_event({
+        crate::console_host::on_input(window, {
             let consoles = self.clone();
-            let window = window.as_weak();
-            move |text, modifiers, pressed| {
-                let name = key_name(&text);
-                let host_key = (consoles.context)().host_key;
-                let release = pressed
-                    && host_key_matches(
-                        host_key,
-                        name,
-                        modifiers.control,
-                        modifiers.alt,
-                        modifiers.shift,
-                    );
-                if release {
-                    consoles.with(serial, Entry::release_keys);
-                    if let Some(window) = window.upgrade() {
-                        window.invoke_release_keyboard();
-                    }
-                } else {
-                    consoles.with(serial, |entry| entry.key(name, &text, pressed));
+            move |event| match event {
+                HostEvent::Focus(focused) => {
+                    consoles.focus_changed(serial, focused);
+                    false
                 }
-                true
+                HostEvent::Key {
+                    key,
+                    pressed,
+                    repeated,
+                } => {
+                    consoles.with(serial, |entry| entry.physical_keys = true);
+                    consoles.key(serial, key, pressed, repeated)
+                }
             }
         });
-        window.on_keys_released({
+        // For window systems without physical keys.
+        window.on_key_event({
+            let consoles = self.clone();
+            move |text, pressed| {
+                let mut physical = false;
+                consoles.with(serial, |entry| physical = entry.physical_keys);
+                // Slint reports other special keys as characters without a meaning.
+                let name = key_name(&text);
+                let special = |ch: char| ch.is_control() || ('\u{e000}'..='\u{f8ff}').contains(&ch);
+                if physical || (name.is_empty() && text.chars().any(special)) {
+                    return false;
+                }
+                let Some((keysym, scancode)) = map_console_key(name, &text) else {
+                    return false;
+                };
+                consoles.key(serial, HostKey { scancode, keysym }, pressed, false)
+            }
+        });
+        window.on_focus_lost({
             let consoles = self.clone();
             move || consoles.with(serial, Entry::release_keys)
         });
         window.on_pointer_event({
             let consoles = self.clone();
             move |x, y, width, height, pressed, released| {
+                // The click that captures a relative mouse has no place in
+                // the guest yet.
+                if pressed != 0 && consoles.clicked(serial) {
+                    return;
+                }
                 consoles.with(serial, |entry| {
+                    if !entry.absolute {
+                        // Without the lock the two pointers would drift apart.
+                        if entry.locked && (pressed | released) != 0 {
+                            let buttons = (entry.pointer.2 | pressed as u8) & !(released as u8);
+                            entry.point(0, 0, buttons);
+                        }
+                        return;
+                    }
                     let (guest_width, guest_height) = entry.frame_size;
                     let view = view(width, height, guest_width, guest_height);
                     let (x, y) = map_pointer_to_guest(x, y, view, guest_width, guest_height);
                     let buttons = (entry.pointer.2 | pressed as u8) & !(released as u8);
                     // Slint also repeats the position after other events.
-                    if entry.pointer != (x, y, buttons) {
+                    if !entry.pointer_sent || entry.pointer != (x, y, buttons) {
                         entry.point(x, y, buttons);
                     }
                 });
@@ -333,7 +457,13 @@ impl Consoles {
         });
         window.on_wheel({
             let consoles = self.clone();
-            move |delta| consoles.with(serial, |entry| entry.scroll(delta))
+            move |delta| {
+                consoles.with(serial, |entry| {
+                    if entry.absolute || entry.locked {
+                        entry.scroll(delta);
+                    }
+                });
+            }
         });
         window.on_send_ctrl_alt_del({
             let consoles = self.clone();
@@ -341,7 +471,9 @@ impl Consoles {
                 consoles.with(serial, |entry| {
                     entry.release_keys();
                     for name in ["ControlLeft", "AltLeft", "Delete"] {
-                        entry.key(name, "", true);
+                        if let Some((keysym, scancode)) = map_console_key(name, "") {
+                            entry.key(HostKey { scancode, keysym }, true);
+                        }
                     }
                     entry.release_keys();
                 });
@@ -384,6 +516,7 @@ impl Consoles {
     fn connect(&self, serial: u64, password: Option<String>) {
         self.with(serial, |entry| {
             entry.automatic = false;
+            entry.capture_next = true;
             if entry.operation.is_none() {
                 entry.operation = Some(self.activity.begin("Console", &entry.machine.name));
             }
@@ -401,7 +534,10 @@ impl Consoles {
                 .map(|index| entries.remove(index))
         };
         if let Some(mut entry) = entry {
-            entry.release_keys();
+            if let Some(window) = entry.window.upgrade().filter(|_| entry.locked) {
+                self.host.unlock_pointer(&window);
+            }
+            entry.release_all();
             entry.send(Command::Close);
             if let Some(operation) = entry.operation.take() {
                 operation.warn(&format!(
@@ -412,13 +548,204 @@ impl Consoles {
         }
     }
 
+    /// A key of this computer. Returns whether it was used here.
+    fn key(&self, serial: u64, key: HostKey, pressed: bool, repeated: bool) -> bool {
+        let host_key = (self.context)().host_key;
+        let mut toggle = None;
+        let mut used = false;
+        self.with(serial, |entry| {
+            let held = entry.held.contains(&key.scancode);
+            if pressed && !held {
+                entry.held.push(key.scancode);
+            } else if !pressed {
+                entry.held.retain(|code| *code != key.scancode);
+            }
+            if pressed && entry.is_host_key(key.scancode, host_key) {
+                used = true;
+                // Holding the shortcut does not switch back and forth.
+                if !held && !repeated && entry.state == ConsoleConnectionState::Connected {
+                    toggle = Some(!entry.captured);
+                }
+                return;
+            }
+            used = entry.captured;
+            // Without its agreement the desktop acts on this key as well.
+            let desktop_key = matches!(key.scancode, 0xe05b | 0xe05c);
+            if entry.captured && !(desktop_key && entry.shortcuts_active != Some(true)) {
+                entry.key(key, pressed);
+            } else if !pressed {
+                entry.key(key, false);
+            }
+        });
+        match toggle {
+            Some(true) => self.capture(serial),
+            Some(false) => self.release(serial),
+            None => {}
+        }
+        used
+    }
+
+    /// Give the keyboard to the machine, with the shortcuts of the desktop if
+    /// the desktop agrees.
+    fn capture(&self, serial: u64) {
+        let mut window = None;
+        self.with(serial, |entry| {
+            if entry.state == ConsoleConnectionState::Connected && !entry.captured {
+                entry.captured = true;
+                entry.capture_next = false;
+                window = entry.window.upgrade();
+            }
+        });
+        let Some(window) = window else {
+            return;
+        };
+        let grab = self.host.grab_shortcuts(&window);
+        let mut number = 0;
+        self.with(serial, |entry| {
+            entry.shortcuts_active = grab.is_none().then_some(false);
+            entry.shortcuts = grab;
+            entry.grabs += 1;
+            number = entry.grabs;
+        });
+        self.check_grab(serial, number);
+    }
+
+    /// Read whether the desktop passes its shortcuts on, while it matters.
+    fn check_grab(&self, serial: u64, number: u32) {
+        let mut again = false;
+        self.with(serial, |entry| {
+            if let Some(grab) = entry.shortcuts.as_mut().filter(|_| entry.grabs == number) {
+                entry.shortcuts_active = grab.active();
+                again = true;
+            }
+        });
+        self.show_capture(serial);
+        if again {
+            let consoles = self.clone();
+            slint::Timer::single_shot(GRAB_CHECK, move || consoles.check_grab(serial, number));
+        }
+    }
+
+    /// Give keyboard and mouse back to this computer. Nothing stays pressed.
+    fn release(&self, serial: u64) {
+        let mut locked = None;
+        self.with(serial, |entry| {
+            entry.release_all();
+            entry.captured = false;
+            entry.shortcuts = None;
+            entry.shortcuts_active = None;
+            if std::mem::take(&mut entry.locked) {
+                locked = entry.window.upgrade();
+            }
+        });
+        if let Some(window) = locked {
+            self.host.unlock_pointer(&window);
+        }
+        self.show_capture(serial);
+    }
+
+    /// A click captures. Returns whether it was used up by locking the pointer.
+    fn clicked(&self, serial: u64) -> bool {
+        self.capture(serial);
+        let mut window = None;
+        self.with(serial, |entry| {
+            if entry.captured && !entry.absolute && !entry.locked {
+                window = entry.window.upgrade();
+            }
+        });
+        let Some(window) = window else {
+            return false;
+        };
+        let locked = self.host.lock_pointer(&window);
+        self.with(serial, |entry| {
+            entry.locked = locked;
+            entry.moved = (0.0, 0.0);
+        });
+        self.show_capture(serial);
+        true
+    }
+
+    fn mouse_moved(&self, dx: f64, dy: f64) {
+        for entry in self.entries().iter_mut().filter(|entry| entry.locked) {
+            entry.move_by(dx, dy);
+        }
+    }
+
+    fn focus_changed(&self, serial: u64, focused: bool) {
+        if focused {
+            let mut wanted = false;
+            self.with(serial, |entry| wanted = entry.capture_next);
+            if wanted {
+                self.capture(serial);
+            }
+        } else {
+            self.release(serial);
+            self.with(serial, |entry| entry.held.clear());
+        }
+    }
+
+    fn capture_if_focused(&self, serial: u64) {
+        let mut window = None;
+        self.with(serial, |entry| {
+            if entry.capture_next {
+                window = entry.window.upgrade();
+            }
+        });
+        if window.is_some_and(|window| self.host.has_focus(&window)) {
+            self.capture(serial);
+        }
+    }
+
+    fn show_capture(&self, serial: u64) {
+        let host_key = (self.context)().host_key;
+        let mut shown = None;
+        self.with(serial, |entry| {
+            shown = Some((
+                entry.window.upgrade(),
+                entry.capture_text(host_key.label()),
+                entry.captured,
+                entry.locked,
+            ));
+        });
+        if let Some((Some(window), text, captured, locked)) = shown {
+            window.set_capture_text(text.into());
+            window.set_captured(captured);
+            window.set_pointer_locked(locked);
+        }
+    }
+
+    /// The shortcut was changed in the preferences.
+    pub fn refresh_hints(&self) {
+        let serials: Vec<_> = self.entries().iter().map(|entry| entry.serial).collect();
+        for serial in serials {
+            self.show_capture(serial);
+        }
+    }
+
     fn receive(&self, serial: u64, event: Event) {
         match event {
+            Event::Pointer { absolute } => {
+                let mut unlock = None;
+                self.with(serial, |entry| {
+                    entry.release_all();
+                    entry.absolute = absolute;
+                    entry.pointer_sent = false;
+                    if absolute && std::mem::take(&mut entry.locked) {
+                        unlock = entry.window.upgrade();
+                    }
+                });
+                if let Some(window) = unlock {
+                    self.host.unlock_pointer(&window);
+                }
+                self.show_capture(serial);
+            }
             Event::Frame(pixels) => {
                 let mut window = None;
                 self.with(serial, |entry| {
                     entry.frame_pending.store(false, Ordering::Release);
-                    entry.frame_size = (pixels.width(), pixels.height());
+                    let size = (pixels.width(), pixels.height());
+                    entry.pointer_sent &= entry.frame_size == size;
+                    entry.frame_size = size;
                     window = entry.window.upgrade();
                 });
                 if let Some(window) = window {
@@ -460,11 +787,20 @@ impl Consoles {
     /// Show a state, and record when an attempt ended.
     fn apply(&self, serial: u64, state: ConsoleConnectionState, status: &Status) {
         let mut window = None;
+        let mut captured = false;
         self.with(serial, |entry| {
             if state != ConsoleConnectionState::Connected {
                 // Nothing can be released on a connection that is gone.
                 entry.keys.clear();
                 entry.pointer.2 = 0;
+                // Every connection starts like this, see `Worker::relay`.
+                entry.absolute = true;
+                entry.pointer_sent = false;
+                captured = entry.captured;
+                // Go on where the user was once the connection is back.
+                if state == ConsoleConnectionState::Reconnecting {
+                    entry.capture_next |= captured;
+                }
             }
             entry.state = state;
             window = entry.window.upgrade();
@@ -516,8 +852,13 @@ impl Consoles {
             state,
             ConsoleConnectionState::Connecting | ConsoleConnectionState::Reconnecting
         ));
+        if captured {
+            self.release(serial);
+        }
+        self.show_capture(serial);
         if connected && !was_connected {
             window.invoke_focus_screen();
+            self.capture_if_focused(serial);
         }
     }
 
@@ -670,12 +1011,13 @@ mod tests {
         Pointer(u16, u16, u8),
     }
 
-    /// A VNC server with a red 200x100 screen.
+    /// A VNC server with a red screen, 200x100 at first.
     struct Server {
         port: u16,
         /// Connections accepted so far.
         connections: Arc<AtomicUsize>,
         open: Arc<Mutex<Option<TcpStream>>>,
+        size: Arc<Mutex<(u8, u8)>>,
         received: Receiver<Received>,
     }
 
@@ -685,15 +1027,17 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let connections = Arc::new(AtomicUsize::new(0));
             let open = Arc::new(Mutex::new(None));
+            let size = Arc::new(Mutex::new((200, 100)));
             let (sender, received) = channel();
             std::thread::spawn({
                 let (connections, open) = (Arc::clone(&connections), Arc::clone(&open));
+                let size = Arc::clone(&size);
                 move || {
                     for stream in listener.incoming() {
                         let stream = stream.unwrap();
                         *open.lock().unwrap() = Some(stream.try_clone().unwrap());
                         connections.fetch_add(1, Ordering::SeqCst);
-                        let _ = Self::serve(stream, &sender);
+                        let _ = Self::serve(stream, &sender, &size);
                     }
                 }
             });
@@ -701,11 +1045,16 @@ mod tests {
                 port,
                 connections,
                 open,
+                size,
                 received,
             }
         }
 
-        fn serve(mut stream: TcpStream, sender: &Sender<Received>) -> std::io::Result<()> {
+        fn serve(
+            mut stream: TcpStream,
+            sender: &Sender<Received>,
+            size: &Mutex<(u8, u8)>,
+        ) -> std::io::Result<()> {
             let skip = |stream: &mut TcpStream, count: usize| {
                 let mut bytes = vec![0; count];
                 stream.read_exact(&mut bytes).map(|()| bytes)
@@ -717,7 +1066,7 @@ mod tests {
             stream.write_all(&[0; 4])?;
             skip(&mut stream, 1)?;
             let mut init = [0; 24];
-            (init[1], init[3]) = (200, 100);
+            (init[1], init[3]) = *size.lock().unwrap();
             stream.write_all(&init)?;
             loop {
                 match skip(&mut stream, 1)?[0] {
@@ -728,9 +1077,11 @@ mod tests {
                     }
                     3 => {
                         if skip(&mut stream, 9)?[0] == 0 {
-                            let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 200, 0, 100];
+                            let (width, height) = *size.lock().unwrap();
+                            let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, width, 0, height];
                             update.extend([0; 4]);
-                            update.extend([0, 0, 255, 0].repeat(200 * 100));
+                            let pixels = usize::from(width) * usize::from(height);
+                            update.extend([0, 0, 255, 0].repeat(pixels));
                             stream.write_all(&update)?;
                         }
                     }
@@ -749,6 +1100,36 @@ mod tests {
                     }
                     other => panic!("unexpected message {other}"),
                 }
+            }
+        }
+
+        /// Tell the client something with an otherwise empty picture.
+        fn announce(&self, x: u16, width: u8, height: u8, encoding: i32) {
+            let mut update = vec![0, 0, 0, 1];
+            update.extend(x.to_be_bytes());
+            update.extend([0, 0, 0, width, 0, height]);
+            update.extend(encoding.to_be_bytes());
+            let mut open = self.open.lock().unwrap();
+            open.as_mut().unwrap().write_all(&update).unwrap();
+        }
+
+        fn resize(&self, width: u8, height: u8) {
+            *self.size.lock().unwrap() = (width, height);
+            self.announce(0, width, height, -223);
+        }
+
+        fn set_absolute(&self, absolute: bool) {
+            self.announce(u16::from(absolute), 0, 0, -257);
+        }
+
+        fn assert_quiet(&self) {
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(self.received.try_recv().ok(), None);
+        }
+
+        fn expect_keys(&self, keys: &[(u32, bool)]) {
+            for (keysym, pressed) in keys {
+                assert_eq!(self.next(), Received::Key(*keysym, *pressed));
             }
         }
 
@@ -778,6 +1159,51 @@ mod tests {
         }
     }
 
+    /// A desktop that agrees to what is asked, or not.
+    #[derive(Default)]
+    struct FakeDesktop {
+        refuses_shortcuts: AtomicBool,
+        has_no_focus: AtomicBool,
+        /// Grabs that exist at this moment.
+        grabs: Arc<AtomicUsize>,
+        locked: AtomicBool,
+    }
+
+    struct FakeGrab(bool, Arc<AtomicUsize>);
+
+    impl ShortcutGrab for FakeGrab {
+        fn active(&mut self) -> Option<bool> {
+            Some(self.0)
+        }
+    }
+
+    impl Drop for FakeGrab {
+        fn drop(&mut self) {
+            self.1.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Host for FakeDesktop {
+        fn grab_shortcuts(&self, _window: &ConsoleWindow) -> Option<Box<dyn ShortcutGrab>> {
+            self.grabs.fetch_add(1, Ordering::SeqCst);
+            let agrees = !self.refuses_shortcuts.load(Ordering::SeqCst);
+            Some(Box::new(FakeGrab(agrees, Arc::clone(&self.grabs))))
+        }
+
+        fn lock_pointer(&self, _window: &ConsoleWindow) -> bool {
+            self.locked.store(true, Ordering::SeqCst);
+            true
+        }
+
+        fn unlock_pointer(&self, _window: &ConsoleWindow) {
+            self.locked.store(false, Ordering::SeqCst);
+        }
+
+        fn has_focus(&self, _window: &ConsoleWindow) -> bool {
+            !self.has_no_focus.load(Ordering::SeqCst)
+        }
+    }
+
     type Answer = Arc<Mutex<Box<dyn FnMut() -> Result<ConsoleEndpoint> + Send>>>;
 
     struct Test {
@@ -785,6 +1211,8 @@ mod tests {
         answer: Answer,
         jobs: Receiver<Job>,
         open_after_start: Arc<AtomicBool>,
+        host_key: Arc<Mutex<ConsoleHostKey>>,
+        desktop: Arc<FakeDesktop>,
         main: AppWindow,
         operations: OperationsWindow,
         _notice: NoticeWindow,
@@ -799,6 +1227,8 @@ mod tests {
             let notice = NoticeWindow::new().unwrap();
             let answer: Answer = Arc::new(Mutex::new(Box::new(answer)));
             let open_after_start = Arc::new(AtomicBool::new(true));
+            let host_key = Arc::new(Mutex::new(ConsoleHostKey::RightControl));
+            let desktop = Arc::new(FakeDesktop::default());
             let (post, jobs) = channel::<Job>();
             let consoles = Consoles {
                 entries: Arc::default(),
@@ -809,9 +1239,10 @@ mod tests {
                 activity: Activity::new(&main, &operations, &notice),
                 context: Arc::new({
                     let open_after_start = Arc::clone(&open_after_start);
+                    let host_key = Arc::clone(&host_key);
                     move || Context {
                         theme: 0,
-                        host_key: ConsoleHostKey::RightControl,
+                        host_key: *host_key.lock().unwrap(),
                         open_after_start: open_after_start.load(Ordering::SeqCst),
                     }
                 }),
@@ -823,12 +1254,15 @@ mod tests {
                     wait_again: Duration::from_secs(5),
                     stable: Duration::ZERO,
                 },
+                host: Arc::clone(&desktop) as Arc<dyn Host>,
             };
             Self {
                 consoles,
                 answer,
                 jobs,
                 open_after_start,
+                host_key,
+                desktop,
                 main,
                 operations,
                 _notice: notice,
@@ -869,6 +1303,34 @@ mod tests {
             window
         }
 
+        fn serial(&self) -> u64 {
+            self.consoles.entries()[0].serial
+        }
+
+        /// A key of the keyboard. Returns whether the console took it.
+        fn key(&self, scancode: u32, keysym: u32, pressed: bool) -> bool {
+            let key = HostKey { scancode, keysym };
+            self.consoles.key(self.serial(), key, pressed, false)
+        }
+
+        fn tap_right_control_as_ordinary_key(&self, window: &ConsoleWindow) {
+            assert!(!self.key(0xe01d, 0xffe4, true));
+            self.key(0xe01d, 0xffe4, false);
+            assert!(!window.get_captured());
+        }
+
+        fn tap_host_key(&self) {
+            assert!(self.key(0xe01d, 0xffe4, true));
+            self.key(0xe01d, 0xffe4, false);
+        }
+
+        /// Handle the events that already arrived.
+        fn settle(&self) {
+            while let Ok(job) = self.jobs.recv_timeout(Duration::from_millis(100)) {
+                job();
+            }
+        }
+
         /// The newest entry of the history: kind and text.
         fn last_operation(&self) -> (String, String) {
             self.consoles.activity.show_now();
@@ -876,6 +1338,9 @@ mod tests {
             (entry.kind.into(), entry.detail.into())
         }
     }
+
+    /// Height of the toolbar and the line about the keyboard.
+    const BARS: f32 = 70.0;
 
     fn guest() -> Machine {
         Machine {
@@ -1131,7 +1596,7 @@ mod tests {
         test.consoles.open(guest());
         let window = test.connected();
         let slint = window.window();
-        slint.set_size(LogicalSize::new(800.0, 644.0));
+        slint.set_size(LogicalSize::new(800.0, 600.0 + BARS));
         slint.dispatch_event(WindowEvent::WindowActiveChanged(true));
         let press = |text: SharedString| slint.dispatch_event(WindowEvent::KeyPressed { text });
         let release = |text: SharedString| slint.dispatch_event(WindowEvent::KeyReleased { text });
@@ -1151,7 +1616,7 @@ mod tests {
         assert_eq!(server.next(), Received::Key(0xff09, false));
 
         // 200x100 fills the width: four times larger, with bars above and below.
-        let position = LogicalPosition::new(400.0, 344.0);
+        let position = LogicalPosition::new(400.0, 300.0 + BARS);
         let button = PointerEventButton::Left;
         slint.dispatch_event(WindowEvent::PointerMoved { position });
         slint.dispatch_event(WindowEvent::PointerPressed { position, button });
@@ -1193,6 +1658,259 @@ mod tests {
         press("y".into());
         std::thread::sleep(Duration::from_millis(200));
         assert!(server.received.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_windows_key_reaches_only_one_of_the_two_systems() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.consoles.open(guest());
+        let window = test.connected();
+        assert!(window.get_captured());
+        assert_eq!(
+            window.get_capture_text(),
+            "Keyboard captured · Right Ctrl releases"
+        );
+        assert!(test.key(0xe05b, 0xffeb, true));
+        assert!(test.key(0x1f, 0x73, true));
+        assert!(test.key(0x1f, 0x73, false));
+        assert!(test.key(0xe05b, 0xffeb, false));
+        server.expect_keys(&[(0xffeb, true), (0x73, true), (0x73, false), (0xffeb, false)]);
+
+        // This desktop opens its own menu, so the guest must not.
+        test.tap_host_key();
+        test.desktop.refuses_shortcuts.store(true, Ordering::SeqCst);
+        test.tap_host_key();
+        assert!(window
+            .get_capture_text()
+            .contains("except desktop shortcuts"));
+        test.key(0xe05b, 0xffeb, true);
+        test.key(0xe05b, 0xffeb, false);
+        test.key(0x2a, 0xffe1, true);
+        test.key(0x2a, 0xffe1, false);
+        server.expect_keys(&[(0xffe1, true), (0xffe1, false)]);
+        server.assert_quiet();
+    }
+
+    #[test]
+    fn nothing_stays_pressed_when_the_window_loses_the_focus() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.consoles.open(guest());
+        let window = test.connected();
+        window
+            .window()
+            .set_size(LogicalSize::new(800.0, 600.0 + BARS));
+        let position = LogicalPosition::new(400.0, 300.0 + BARS);
+        let button = PointerEventButton::Left;
+        let dispatch = |event| window.window().dispatch_event(event);
+        dispatch(WindowEvent::PointerMoved { position });
+        dispatch(WindowEvent::PointerPressed { position, button });
+        while server.next() != Received::Pointer(100, 50, 1) {}
+        test.key(0x1d, 0xffe3, true);
+        test.key(0x38, 0xffe9, true);
+        test.key(0xe05b, 0xffeb, true);
+        server.expect_keys(&[(0xffe3, true), (0xffe9, true), (0xffeb, true)]);
+        assert_eq!(test.desktop.grabs.load(Ordering::SeqCst), 1);
+
+        test.consoles.focus_changed(test.serial(), false);
+        server.expect_keys(&[(0xffeb, false), (0xffe9, false), (0xffe3, false)]);
+        assert_eq!(server.next(), Received::Pointer(100, 50, 0));
+        assert!(!window.get_captured());
+        // The desktop has its shortcuts back.
+        assert_eq!(test.desktop.grabs.load(Ordering::SeqCst), 0);
+        // The releases come late, or not at all.
+        assert!(!test.key(0x1d, 0xffe3, false));
+        test.consoles.focus_changed(test.serial(), true);
+        assert!(!test.key(0x1e, 0x61, true));
+        server.assert_quiet();
+        assert!(window.get_capture_text().contains("not captured"));
+
+        dispatch(WindowEvent::PointerReleased { position, button });
+        dispatch(WindowEvent::PointerPressed { position, button });
+        assert!(window.get_captured());
+    }
+
+    #[test]
+    fn the_shortcut_captures_and_releases() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        // A console that opens by itself leaves the keyboard alone.
+        test.consoles.after_start(guest());
+        let window = test.connected();
+        assert!(!window.get_captured());
+        assert!(!test.key(0x1e, 0x61, true));
+        test.key(0x1e, 0x61, false);
+        server.assert_quiet();
+
+        test.tap_host_key();
+        assert!(window.get_captured());
+        // Holding it down is one press.
+        let key = HostKey {
+            scancode: 0xe01d,
+            keysym: 0xffe4,
+        };
+        assert!(test.consoles.key(test.serial(), key, true, false));
+        assert!(test.consoles.key(test.serial(), key, true, true));
+        assert!(!window.get_captured());
+        test.key(0xe01d, 0xffe4, false);
+        server.assert_quiet();
+
+        // Another shortcut from the preferences.
+        *test.host_key.lock().unwrap() = ConsoleHostKey::ControlAlt;
+        test.consoles.refresh_hints();
+        assert!(window.get_capture_text().contains("Ctrl+Alt"));
+        test.tap_right_control_as_ordinary_key(&window);
+        test.key(0x1d, 0xffe3, true);
+        test.key(0x38, 0xffe9, true);
+        assert!(window.get_captured());
+        test.key(0x38, 0xffe9, false);
+        test.key(0x1d, 0xffe3, false);
+        server.assert_quiet();
+        test.key(0x1d, 0xffe3, true);
+        test.key(0x38, 0xffe9, true);
+        assert!(!window.get_captured());
+        // The guest saw the beginning of the shortcut, and its end.
+        server.expect_keys(&[(0xffe3, true), (0xffe3, false)]);
+        server.assert_quiet();
+    }
+
+    #[test]
+    fn a_window_without_the_focus_captures_when_it_gets_it() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.desktop.has_no_focus.store(true, Ordering::SeqCst);
+        test.consoles.open(guest());
+        let window = test.connected();
+        assert!(!window.get_captured());
+        test.consoles.focus_changed(test.serial(), true);
+        assert!(window.get_captured());
+        test.desktop.has_no_focus.store(false, Ordering::SeqCst);
+
+        // A lost connection gives the keyboard back until it is restored.
+        server.drop_connection();
+        test.until("loss", || !window.get_connected());
+        assert!(!window.get_captured());
+        assert_eq!(test.desktop.grabs.load(Ordering::SeqCst), 0);
+        test.until("second connection", || window.get_connected());
+        assert!(window.get_captured());
+    }
+
+    #[test]
+    fn a_guest_without_absolute_pointer_gets_movement_from_a_locked_one() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.consoles.open(guest());
+        let window = test.connected();
+        window
+            .window()
+            .set_size(LogicalSize::new(800.0, 600.0 + BARS));
+        server.set_absolute(false);
+        test.until("relative mode", || !test.consoles.entries()[0].absolute);
+        while server.received.try_recv().is_ok() {}
+
+        // Two pointers with different positions would only drift apart.
+        let position = LogicalPosition::new(300.0, 250.0);
+        let button = PointerEventButton::Left;
+        let dispatch = |event| window.window().dispatch_event(event);
+        dispatch(WindowEvent::PointerMoved { position });
+        test.consoles.mouse_moved(5.0, 5.0);
+        server.assert_quiet();
+        assert!(!test.desktop.locked.load(Ordering::SeqCst));
+
+        // The click that locks the pointer is not a click in the guest.
+        dispatch(WindowEvent::PointerPressed { position, button });
+        dispatch(WindowEvent::PointerReleased { position, button });
+        assert!(test.desktop.locked.load(Ordering::SeqCst) && window.get_pointer_locked());
+        assert!(window.get_capture_text().contains("mouse captured"));
+        let origin = 0x7fff;
+        assert_eq!(server.next(), Received::Pointer(origin, origin, 0));
+
+        // Fractions add up, without any acceleration.
+        for _ in 0..4 {
+            test.consoles.mouse_moved(0.75, -0.5);
+        }
+        let (mut x, mut y) = (0, 0);
+        while (x, y) != (3, -2) {
+            let Received::Pointer(dx, dy, 0) = server.next() else {
+                panic!("not a movement");
+            };
+            x += i32::from(dx) - i32::from(origin);
+            y += i32::from(dy) - i32::from(origin);
+        }
+        dispatch(WindowEvent::PointerPressed { position, button });
+        assert_eq!(server.next(), Received::Pointer(origin, origin, 1));
+        test.consoles.mouse_moved(1.0, 0.0);
+        assert_eq!(server.next(), Received::Pointer(origin + 1, origin, 1));
+
+        // Released with the keyboard, including the button.
+        test.tap_host_key();
+        assert_eq!(server.next(), Received::Pointer(origin, origin, 0));
+        assert!(!test.desktop.locked.load(Ordering::SeqCst));
+        test.consoles.mouse_moved(9.0, 9.0);
+        server.assert_quiet();
+        dispatch(WindowEvent::PointerReleased { position, button });
+
+        // The guest has loaded the driver of its tablet.
+        dispatch(WindowEvent::PointerPressed { position, button });
+        assert!(test.desktop.locked.load(Ordering::SeqCst));
+        server.set_absolute(true);
+        test.until("absolute mode", || !window.get_pointer_locked());
+        assert!(!test.desktop.locked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_pointer_stays_aligned_when_sizes_change() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.consoles.open(guest());
+        let window = test.connected();
+        let mut guest_size = (200, 100);
+        for (scale_factor, width, height, new_guest) in [
+            (1.0, 800.0, 600.0, None),
+            // Bars at the sides.
+            (1.0, 900.0, 300.0, None),
+            (1.5, 1138.0, 641.0, None),
+            (1.5, 1138.0, 641.0, Some((150, 200))),
+            (2.0, 500.0, 700.0, Some((240, 135))),
+        ] {
+            let slint = window.window();
+            slint.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+            slint.set_size(LogicalSize::new(width, height + BARS));
+            if let Some((guest_width, guest_height)) = new_guest {
+                server.resize(guest_width, guest_height);
+                guest_size = (u32::from(guest_width), u32::from(guest_height));
+                test.until("new size", || {
+                    let size = window.get_frame().size();
+                    (size.width, size.height) == guest_size
+                });
+            }
+            let picture = ElementQuery::from_root(&window)
+                .match_accessible_role(AccessibleRole::Image)
+                .find_first()
+                .unwrap();
+            let (at, size) = (picture.absolute_position(), picture.size());
+            // Square pixels, in the middle of the window.
+            let pixel = size.width / guest_size.0 as f32;
+            assert!((size.height / guest_size.1 as f32 - pixel).abs() < 0.01);
+            assert!((at.x * 2.0 + size.width - width).abs() < 1.0);
+            assert!(((at.y - BARS) * 2.0 + size.height - height).abs() < 1.0);
+            // What is drawn under the pointer is what the guest gets.
+            for (x, y) in [
+                (0, 0),
+                (guest_size.0 / 3, guest_size.1 / 4),
+                (guest_size.0 - 1, guest_size.1 - 1),
+            ] {
+                let position = LogicalPosition::new(
+                    at.x + (x as f32 + 0.5) * pixel,
+                    at.y + (y as f32 + 0.5) * pixel,
+                );
+                slint.dispatch_event(WindowEvent::PointerMoved { position });
+                assert_eq!(server.next(), Received::Pointer(x as u16, y as u16, 0));
+            }
+        }
+        test.settle();
+        server.assert_quiet();
     }
 
     #[test]
