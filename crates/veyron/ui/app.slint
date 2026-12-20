@@ -483,9 +483,9 @@ export component AppWindow inherits Window {
 
             if root.notification-text != "": Rectangle {
                 height: 36px;
-                background: root.notification-kind == "failure" ? #3d1f1f
-                    : root.notification-kind == "warning" ? #3d3420
-                    : root.notification-kind == "success" ? #1d3324
+                background: root.notification-kind == "failure" ? #da3633.with-alpha(22%)
+                    : root.notification-kind == "warning" ? #d29922.with-alpha(25%)
+                    : root.notification-kind == "success" ? #2ea043.with-alpha(20%)
                     : Palette.alternate-background;
                 HorizontalLayout {
                     padding-left: 12px;

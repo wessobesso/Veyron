@@ -2029,6 +2029,7 @@ mod tests {
         }];
 
         let outcome = backend.create_vm(&request).expect("create session VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         assert_eq!(outcome.summary.name, name);
         assert_eq!(
             outcome.summary.state,
@@ -2073,6 +2074,7 @@ mod tests {
             let outcome = backend
                 .create_vm(&request)
                 .expect("create disposable session VM");
+            let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
             let nvram_path = (!delete_storage).then(|| nvram_path_for(&outcome.disk_path));
             if let Some(nvram_path) = nvram_path.as_deref() {
                 let files = resolve_firmware(veyron_core::vm::config::FirmwareKind::Uefi)
@@ -2149,6 +2151,7 @@ mod tests {
         let outcome = backend
             .create_vm(&request)
             .expect("create disposable saved-state VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         backend.start_vm(&id).expect("start disposable VM");
         let conn = Connect::open(Some("qemu:///session")).expect("open session connection");
         let domain = conn
@@ -3015,6 +3018,7 @@ mod tests {
         request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
         request.config.memory.size_mib = 512;
         let outcome = backend.create_vm(&request).expect("create source VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         let mut second_config = backend.get_config(&id).expect("read source config");
         second_config.id = shared_id.clone();
         second_config.name = shared_name.clone();
@@ -3071,6 +3075,7 @@ mod tests {
         }];
 
         let outcome = backend.create_vm(&request).expect("create lifecycle VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         let id = outcome.summary.id.clone();
 
         let pause_off = backend.pause_vm(&id).expect_err("pause powered-off VM");
@@ -3149,6 +3154,7 @@ mod tests {
             }];
 
             let outcome = backend.create_vm(&request).expect("create console VM");
+            let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
             let id = outcome.summary.id.clone();
             let shutoff = backend
                 .console_endpoint(&id)
@@ -3212,6 +3218,7 @@ mod tests {
             let outcome = backend
                 .create_vm(&request)
                 .expect("create embedded console VM");
+            let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
             let id = outcome.summary.id.clone();
             backend.start_vm(&id).expect("start embedded console VM");
             std::thread::sleep(std::time::Duration::from_millis(800));
@@ -3406,6 +3413,7 @@ mod tests {
         }];
 
         let outcome = backend.create_vm(&request).expect("create settings VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         let id = outcome.summary.id.clone();
         let original = backend.get_settings(&id).expect("load settings");
         assert_eq!(original.general.name, name);
@@ -3467,6 +3475,7 @@ mod tests {
         let outcome = backend
             .create_vm(&request)
             .expect("create disposable shared-folder VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         let vm_id = outcome.summary.id.clone();
         let original = backend.get_settings(&vm_id).expect("read VM settings");
         let mut edited = original.clone();
@@ -3566,6 +3575,7 @@ mod tests {
         request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
         request.config.memory.size_mib = 512;
         let outcome = backend.create_vm(&request).expect("create phase 11 VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         let id = outcome.summary.id.clone();
         let original = backend.get_settings(&id).expect("load hardware settings");
         assert!(original.system.ballooning);
@@ -3665,6 +3675,7 @@ mod tests {
         request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
         request.config.memory.size_mib = 512;
         let outcome = backend.create_vm(&request).expect("create storage VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         let id = outcome.summary.id.clone();
         let original_disk = outcome.disk_path.clone();
 
@@ -4126,6 +4137,7 @@ mod tests {
         request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
         request.config.memory.size_mib = 512;
         let outcome = backend.create_vm(&request).expect("create network VM");
+        let _cleanup = CleanupOnPanic::new(&vm_name, &outcome.disk_path);
         let id = outcome.summary.id.clone();
         let original_nics = backend.vm_nics(&id).expect("original NICs");
 
@@ -4387,6 +4399,7 @@ mod tests {
         request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
         request.config.memory.size_mib = 512;
         let outcome = backend.create_vm(&request).expect("create snapshot VM");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
         let id = outcome.summary.id.clone();
         let original_disk = outcome.disk_path.clone();
 
@@ -4710,15 +4723,58 @@ mod tests {
             if domain.is_active().unwrap_or(false) {
                 let _ = domain.destroy();
             }
-            let _ = domain.undefine();
+            // A plain undefine is refused for a guest with snapshots or NVRAM.
+            let _ = domain.undefine_flags(
+                sys::VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA
+                    | sys::VIR_DOMAIN_UNDEFINE_MANAGED_SAVE
+                    | sys::VIR_DOMAIN_UNDEFINE_NVRAM,
+            );
         }
+        let disk = std::path::Path::new(disk_path);
         if let Ok(pool) = conn.lookup_storage_pool_by_name("veyron") {
-            let volume_name = std::path::Path::new(disk_path)
+            let volume_name = disk
                 .file_name()
                 .and_then(|value| value.to_str())
                 .unwrap_or(name);
             if let Ok(volume) = pool.lookup_storage_vol_by_name(volume_name) {
                 let _ = volume.delete(0);
+            }
+        }
+        // External snapshots put `<disk>.<snapshot>` next to the disk.
+        if name.starts_with("veyron-phase") && disk_path.contains(name) {
+            for entry in disk
+                .parent()
+                .and_then(|dir| std::fs::read_dir(dir).ok())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if entry.path().file_stem() == disk.file_stem() {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    /// Removes a test VM when an assertion fails before the test's own cleanup.
+    struct CleanupOnPanic {
+        name: String,
+        disk_path: String,
+    }
+
+    impl CleanupOnPanic {
+        fn new(name: &str, disk_path: &str) -> Self {
+            Self {
+                name: name.into(),
+                disk_path: disk_path.into(),
+            }
+        }
+    }
+
+    impl Drop for CleanupOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                cleanup_created_vm("qemu:///session", &self.name, &self.disk_path);
             }
         }
     }

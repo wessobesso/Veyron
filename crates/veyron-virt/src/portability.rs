@@ -796,6 +796,11 @@ fn without_source(block: &str, open: std::ops::Range<usize>) -> String {
 }
 
 fn build_review(conn: &Connect, request: &ImportInspectRequest) -> Result<ImportReview> {
+    let request = &ImportInspectRequest {
+        source_path: package_of_definition(&request.source_path)
+            .unwrap_or_else(|| request.source_path.clone()),
+        ..request.clone()
+    };
     let kind = detect_source_kind(&request.source_path)?;
     let (xml, source_disks, warnings) = load_import_source(conn, request, kind)?;
     let (xml, source_disks) = resolve_disk_references(&xml, &request.source_path, &source_disks)?;
@@ -1565,6 +1570,18 @@ fn write_new_file(path: &Path, contents: &str, rollback: &mut Rollback) -> Resul
     Ok(())
 }
 
+/// The package a definition belongs to. A file dialog can pick only the
+/// `domain.xml` of a package, not its folder.
+fn package_of_definition(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let dir = path.parent()?;
+    (path.is_file()
+        && path.file_name()? == "domain.xml"
+        && dir.join("metadata.json").is_file()
+        && dir.join("disks").is_dir())
+    .then(|| dir.display().to_string())
+}
+
 fn find_package_xml(dir: &Path) -> Result<PathBuf> {
     let preferred = dir.join("domain.xml");
     if preferred.is_file() {
@@ -2238,7 +2255,12 @@ mod tests {
             let package = export_vm(&guest.conn, &guest.export(convert), &NoopControl)
                 .expect("export")
                 .package_path;
-            let imported = import_vm(&guest.conn, &guest.import(&package, dest), &NoopControl)
+            // Picking the definition inside the package means the package.
+            let source = match convert {
+                None => package.clone(),
+                Some(_) => format!("{package}/domain.xml"),
+            };
+            let imported = import_vm(&guest.conn, &guest.import(&source, dest), &NoopControl)
                 .expect("import the exported package");
             guest.names.push(imported.summary.name.clone());
             // The package must be enough on its own.
