@@ -21,3 +21,7 @@ zbus.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
+
+[dev-dependencies]
+# Runs the windows in memory, without a display.
+i-slint-backend-testing = { version = "=1.19.1", default-features = false }

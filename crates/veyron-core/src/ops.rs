@@ -32,6 +32,8 @@ impl OperationSeverity {
 pub struct OperationRecord {
     pub id: u64,
     pub title: String,
+    /// What the operation is about, for example the name of a machine.
+    pub subject: String,
     pub detail: String,
     pub hint: String,
     pub severity: OperationSeverity,
@@ -40,6 +42,31 @@ pub struct OperationRecord {
 }
 
 impl OperationRecord {
+    /// Everything that is known, for reading and copying.
+    pub fn report(&self) -> String {
+        let state = if self.finished {
+            self.severity.label()
+        } else {
+            "running"
+        };
+        let mut lines = vec![format!("Operation: {}", self.title)];
+        if !self.subject.is_empty() && self.subject != self.detail {
+            lines.push(format!("Subject: {}", self.subject));
+        }
+        lines.push(format!("Result: {state}"));
+        lines.push(format!(
+            "Time: {}",
+            crate::snapshot::format_unix_time(self.timestamp_secs as i64)
+        ));
+        for text in [&self.detail, &self.hint] {
+            if !text.is_empty() {
+                lines.push(String::new());
+                lines.push(text.clone());
+            }
+        }
+        lines.join("\n")
+    }
+
     pub fn summary_line(&self) -> String {
         let state = if self.finished {
             self.severity.label()
@@ -69,10 +96,12 @@ impl OperationLog {
     pub fn start(&mut self, title: impl Into<String>, detail: impl Into<String>) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
+        let detail = redact_text(&detail.into());
         self.records.push(OperationRecord {
             id,
             title: redact_text(&title.into()),
-            detail: redact_text(&detail.into()),
+            subject: detail.clone(),
+            detail,
             hint: String::new(),
             severity: OperationSeverity::Info,
             finished: false,
@@ -132,13 +161,33 @@ impl OperationLog {
         self.records.iter().rev().find(|record| record.finished)
     }
 
+    pub fn find(&self, id: u64) -> Option<&OperationRecord> {
+        self.records.iter().find(|record| record.id == id)
+    }
+
+    pub fn failures(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.finished && record.severity == OperationSeverity::Failure)
+            .count()
+    }
+
     pub fn records(&self) -> &[OperationRecord] {
         &self.records
     }
 
     fn trim(&mut self) {
         while self.records.len() > MAX_HISTORY {
-            let Some(oldest) = self.records.iter().position(|record| record.finished) else {
+            // Errors stay longer than routine results.
+            let routine = |record: &OperationRecord| {
+                record.finished && record.severity != OperationSeverity::Failure
+            };
+            let Some(oldest) = self
+                .records
+                .iter()
+                .position(routine)
+                .or_else(|| self.records.iter().position(|record| record.finished))
+            else {
                 break;
             };
             self.records.remove(oldest);
@@ -205,6 +254,23 @@ mod tests {
         log.clear_finished();
         assert_eq!(log.records().len(), 1);
         assert!(log.notice().is_none());
+    }
+
+    #[test]
+    fn an_error_outlives_its_notice_and_many_later_results() {
+        let mut log = OperationLog::default();
+        let failed = log.start("Start", "guest");
+        let message = "reason ".repeat(200);
+        log.finish(failed, OperationSeverity::Failure, message.trim(), "");
+        log.dismiss_notice();
+        for _ in 0..MAX_HISTORY * 2 {
+            let id = log.start("Refresh", "");
+            log.finish(id, OperationSeverity::Success, "done", "");
+        }
+        assert_eq!(log.failures(), 1);
+        let report = log.find(failed).unwrap().report();
+        assert!(report.contains("Subject: guest"));
+        assert!(report.contains(message.trim()));
     }
 
     #[test]

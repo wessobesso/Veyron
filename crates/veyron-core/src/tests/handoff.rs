@@ -604,10 +604,51 @@ fn a_definition_that_veyron_did_not_write_can_switch() {
     let test = setup_with(Fault::None, |vms| {
         vms.assignments = vec![foreign("mem-1"), foreign("other")];
     });
+    // The ordinary start refuses it and moves nothing.
+    assert_eq!(
+        test.runtime.start_mode(&test.id()).unwrap(),
+        StartMode::WithGpu
+    );
+    let refused = test.runtime.start_vm(&test.id()).unwrap_err();
+    assert!(refused.to_string().contains("Start with GPU"), "{refused}");
+    assert_eq!(test.transfers(), 0);
+
     test.start().unwrap();
     assert!(test.running());
     assert_eq!(drivers(&test.host), GUEST);
     assert_eq!(test.transfers(), 1);
+}
+
+#[test]
+fn each_machine_is_offered_the_start_that_fits() {
+    let mode = |machines: Vec<VmPciAssignment>| {
+        let test = setup_with(Fault::None, |vms| vms.assignments = machines);
+        test.runtime.start_mode(&test.id()).unwrap()
+    };
+    assert_eq!(
+        mode(vec![machine("mem-1", GpuRole::DynamicHandoff)]),
+        StartMode::WithGpu
+    );
+    assert_eq!(
+        mode(vec![machine("mem-1", GpuRole::PermanentPassthrough)]),
+        StartMode::Normal
+    );
+    // Another kind of device is not a GPU that DynamicGPU could move.
+    let mut card = machine("mem-1", GpuRole::PermanentPassthrough);
+    card.saved_by_veyron = false;
+    card.devices.truncate(1);
+    card.devices[0].address = PciAddress::new(0, 0x55, 0, 0);
+    assert_eq!(mode(vec![card]), StartMode::Normal);
+
+    // A machine without a host GPU starts normally, also without DynamicGPU.
+    let plain = setup_with(Fault::Absent, |vms| {
+        vms.assignments = vec![machine("other", GpuRole::DynamicHandoff)];
+    });
+    let id = plain.id();
+    assert_eq!(plain.runtime.start_mode(&id).unwrap(), StartMode::Normal);
+    plain.runtime.start_vm(&id).unwrap();
+    assert!(plain.running());
+    assert_eq!(plain.transfers(), 0);
 }
 
 #[test]

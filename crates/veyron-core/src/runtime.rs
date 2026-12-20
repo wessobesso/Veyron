@@ -6,6 +6,15 @@ use crate::status::AppStatus;
 use crate::vm::config::VmConfig;
 use crate::vm::VmManager;
 
+/// How the user starts a virtual machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartMode {
+    /// The ordinary start.
+    Normal,
+    /// Only after DynamicGPU moved the GPU. The ordinary start is refused.
+    WithGpu,
+}
+
 /// Composition of Veyron's application ports.
 ///
 /// The desktop crate constructs this with concrete adapters. Core never
@@ -457,6 +466,32 @@ impl AppRuntime {
         let state = self.vms.power_state(id)?;
         crate::vm::ConsoleEndpoint::require_suitable_state(state)?;
         self.vms.console_endpoint(id)
+    }
+
+    /// Which start fits a machine. This only selects what the user is offered;
+    /// `start_vm` decides for itself.
+    pub fn start_mode(&self, id: &crate::ids::VmId) -> Result<StartMode> {
+        let config = self.vms.get_config(id)?;
+        if config.gpu.requires_dynamicgpu() {
+            return Ok(StartMode::WithGpu);
+        }
+        if !config.gpu.uses_host_pci_devices() && config.host_pci_devices.is_empty() {
+            return Ok(StartMode::Normal);
+        }
+        let assignments = self.vms.pci_assignments()?;
+        let connection = self.vms.uri().unwrap_or_default();
+        let inventory = self.gpus.inventory()?;
+        let switches = assignments.machines.iter().any(|machine| {
+            machine.vm_id == *id
+                && machine.connection == connection
+                && machine.is_switchable()
+                && inventory.gpus.iter().any(|gpu| machine.uses(gpu))
+        });
+        Ok(if switches {
+            StartMode::WithGpu
+        } else {
+            StartMode::Normal
+        })
     }
 
     fn ensure_start_is_safe(&self, id: &crate::ids::VmId) -> Result<()> {

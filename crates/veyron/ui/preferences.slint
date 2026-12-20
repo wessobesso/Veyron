@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, Palette } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, Palette } from "std-widgets.slint";
 import { MutedText, NavItem, Panel, SectionTitle } from "widgets.slint";
 
 export component PreferencesWindow inherits Window {
@@ -21,6 +21,9 @@ export component PreferencesWindow inherits Window {
     in property <string> gpu-detail: "";
     in property <string> dynamicgpu-status: "";
     in property <string> dynamicgpu-detail: "";
+    in-out property <string> dynamicgpu-path: "";
+    // The folder that is in use. Empty means that Veyron searches.
+    in property <string> dynamicgpu-saved-path: "";
     in-out property <bool> automation-enabled: false;
     in property <string> automation-status: "";
     in property <string> automation-error: "";
@@ -28,6 +31,8 @@ export component PreferencesWindow inherits Window {
     callback connection-changed(int);
     callback theme-changed(int);
     callback appearance-changed();
+    callback dynamicgpu-location-changed(string);
+    callback dynamicgpu-browse();
     callback automation-enabled-changed(bool);
     callback run-startup-automation();
     callback close-requested();
@@ -206,7 +211,7 @@ export component PreferencesWindow inherits Window {
                         }
 
                         MutedText {
-                            text: "GPUs are listed and assigned in the GPUs window, which also looks for DynamicGPU. This page only shows the last known state.";
+                            text: "GPUs are listed and assigned in the GPUs window. Veyron looks for DynamicGPU when it starts. DynamicGPU runs only while it moves a GPU.";
                         }
 
                         Panel {
@@ -235,6 +240,29 @@ export component PreferencesWindow inherits Window {
                                 }
                                 MutedText {
                                     text: root.dynamicgpu-status + " — " + root.dynamicgpu-detail;
+                                }
+                                LineEdit {
+                                    placeholder-text: "Folder of DynamicGPU (empty: search automatically)";
+                                    text <=> root.dynamicgpu-path;
+                                    accessible-label: "Folder of DynamicGPU";
+                                    accepted(path) => { root.dynamicgpu-location-changed(path); }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Button {
+                                        text: "Choose folder…";
+                                        clicked => { root.dynamicgpu-browse(); }
+                                    }
+                                    Button {
+                                        text: root.dynamicgpu-path == root.dynamicgpu-saved-path ? "Check again" : "Use this folder";
+                                        clicked => { root.dynamicgpu-location-changed(root.dynamicgpu-path); }
+                                    }
+                                    Button {
+                                        text: "Search automatically";
+                                        enabled: root.dynamicgpu-path != "" || root.dynamicgpu-saved-path != "";
+                                        clicked => { root.dynamicgpu-location-changed(""); }
+                                    }
                                 }
                             }
                         }

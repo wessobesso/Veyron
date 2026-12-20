@@ -438,7 +438,8 @@ impl AppRuntime {
         let inventory = self.gpu_manager().inventory()?;
         passthrough::require_switchable(machine)?;
         passthrough::require_ready(&inventory, machine, &assignments)?;
-        self.vm_manager().start_vm(&review.vm_id)
+        self.vm_manager()
+            .start_vm_with_transferred_gpu(&review.vm_id)
     }
 
     /// The machine did not start, so the host gets its GPU back.

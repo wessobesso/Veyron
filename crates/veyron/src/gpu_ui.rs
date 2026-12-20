@@ -70,11 +70,14 @@ struct GpuState {
     review: Option<Pending>,
     watched: Option<Watched>,
     watch_busy: bool,
+    /// Review the start as soon as the window has read everything.
+    start_when_loaded: bool,
 }
 
 /// Opens and updates the GPU window. Cheap to clone; UI thread only.
 #[derive(Clone)]
 pub struct GpuManagerWindow {
+    main: slint::Weak<AppWindow>,
     window: Weak<GpuWindow>,
     dialog: Weak<GpuReviewWindow>,
     runtime: Arc<AppRuntime>,
@@ -97,6 +100,7 @@ pub fn bind(
     refresh_inventory: Arc<dyn Fn() + Send + Sync>,
 ) -> (GpuManagerWindow, Watch) {
     let manager = GpuManagerWindow {
+        main: main.as_weak(),
         window: window.as_weak(),
         dialog: dialog.as_weak(),
         runtime,
@@ -183,6 +187,17 @@ impl GpuManagerWindow {
         self.load("");
     }
 
+    /// Review the start of a machine that needs a transferred GPU first.
+    pub fn start(&self, machine: String) {
+        {
+            let mut state = self.state();
+            if !state.busy {
+                state.start_when_loaded = true;
+            }
+        }
+        self.open(Some(machine));
+    }
+
     pub fn set_theme(&self, theme: i32) {
         if let Some(window) = self.window.upgrade() {
             window.set_theme_index(theme);
@@ -263,6 +278,7 @@ impl GpuManagerWindow {
             },
             move |manager, result| {
                 let mut state = manager.state();
+                let start = std::mem::take(&mut state.start_when_loaded) && result.is_ok();
                 match result {
                     Ok(loaded) => {
                         state.error = state.last_failure.take().unwrap_or_default();
@@ -289,6 +305,10 @@ impl GpuManagerWindow {
                         state.error = error;
                         state.loaded = None;
                     }
+                }
+                drop(state);
+                if start {
+                    manager.review_start();
                 }
             },
         );
@@ -678,6 +698,10 @@ impl GpuManagerWindow {
     }
 
     fn refresh(&self) {
+        if let Some(main) = self.main.upgrade() {
+            let found = self.runtime.dynamic_gpu().availability();
+            main.set_dynamicgpu_status(found.label().into());
+        }
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -756,14 +780,21 @@ impl GpuManagerWindow {
             loaded.open,
             OpenTransfer::WithGuest(_) | OpenTransfer::Attention(_)
         );
-        window.set_runtime_visible(usable || away);
+        window.set_runtime_visible(usable || switching || away);
         window.set_runtime_assign_enabled(
             usable && offline && assignment.is_none() && selected.is_some(),
         );
         window.set_runtime_start_enabled(offline && switching && usable && !away);
         window.set_runtime_return_enabled(away);
         window.set_machine_hint(
-            machine_hint(machine, assignment, &loaded.uri, loaded.machines.len()).into(),
+            machine_hint(
+                machine,
+                assignment,
+                &loaded.uri,
+                loaded.machines.len(),
+                &loaded.dynamicgpu,
+            )
+            .into(),
         );
     }
 }
@@ -1149,6 +1180,7 @@ fn machine_hint(
     assignment: Option<&VmPciAssignment>,
     uri: &str,
     count: usize,
+    dynamicgpu: &DynamicGpuAvailability,
 ) -> String {
     let Some(machine) = machine else {
         return if count == 0 {
@@ -1159,6 +1191,16 @@ fn machine_hint(
     };
     let name = &machine.name;
     match assignment {
+        Some(item)
+            if item.is_switchable()
+                && machine.state == VmPowerState::ShutOff
+                && !dynamicgpu.is_usable() =>
+        {
+            format!(
+                "{name} starts with a GPU, which needs DynamicGPU. {}.",
+                dynamicgpu.describe().trim_end_matches('.')
+            )
+        }
         Some(item) if item.saved_by_veyron && machine.state != VmPowerState::ShutOff => {
             format!("Power off {name} to remove its GPU.")
         }

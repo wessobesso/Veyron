@@ -845,7 +845,7 @@ pub(crate) fn require_ready(
 /// A definition that Veyron did not write is allowed here, also if libvirt
 /// manages the device: the GPU is on the passthrough driver before the start,
 /// so libvirt finds nothing to take from the host.
-pub(crate) fn require_switchable(machine: &VmPciAssignment) -> Result<()> {
+pub fn require_switchable(machine: &VmPciAssignment) -> Result<()> {
     if machine.is_switchable() {
         return Ok(());
     }

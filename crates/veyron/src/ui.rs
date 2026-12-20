@@ -6,7 +6,7 @@ use veyron_core::ids::VmId;
 use veyron_core::inventory::{visible_vm_indices, InventoryQuery, VmSortKey, VmStateFilter};
 use veyron_core::prefs::{load_preferences, save_preferences, AppPreferences};
 use veyron_core::vm::{LifecycleOp, VmPowerState, VmSummary};
-use veyron_core::AppRuntime;
+use veyron_core::{AppRuntime, StartMode};
 
 use crate::activity::{failure_texts, Activity};
 use crate::clone_form::{
@@ -42,7 +42,7 @@ use crate::wizard::{step_title, CreateDraft};
 use crate::{
     AboutWindow, AppWindow, CloneWindow, ConfirmWindow, CreateWindow, DetailEntry,
     DiagnosticsWindow, ExportWindow, GpuReviewWindow, GpuWindow, HelpWindow, ImportWindow,
-    NetworkWindow, OperationsWindow, PreferencesWindow, SettingsWindow, SnapshotItem,
+    NetworkWindow, NoticeWindow, OperationsWindow, PreferencesWindow, SettingsWindow, SnapshotItem,
     StorageWindow, TemplatesWindow, VmListItem,
 };
 
@@ -70,6 +70,8 @@ struct UiState {
     selected_index: i32,
     selected_id: Option<String>,
     details: Vec<(String, String)>,
+    /// The machine that can only start with a GPU from DynamicGPU.
+    starts_with_gpu: Option<String>,
     connection: ConnectionChoice,
     theme: ThemeChoice,
     preview: bool,
@@ -190,12 +192,12 @@ enum WorkerResult {
     Inventory {
         generation: u64,
         summaries: Result<Vec<VmSummary>, String>,
-        details: Option<(String, Vec<(String, String)>)>,
+        details: Option<(String, LoadedDetails)>,
     },
     Details {
         generation: u64,
         id: String,
-        details: Result<Vec<(String, String)>, String>,
+        details: Result<LoadedDetails, String>,
     },
     Created {
         result: Result<(String, String), String>,
@@ -242,6 +244,14 @@ impl UiState {
     /// Select a machine that the next inventory refresh will list.
     fn select_id(&mut self, id: String) {
         self.change_selected_id(Some(id));
+    }
+
+    fn show_details(&mut self, loaded: LoadedDetails) {
+        self.details = loaded.entries;
+        self.starts_with_gpu = match loaded.start {
+            StartMode::WithGpu => self.selected_id.clone(),
+            StartMode::Normal => None,
+        };
     }
 
     fn change_selected_id(&mut self, id: Option<String>) {
@@ -334,7 +344,8 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
     let help = HelpWindow::new()?;
     let gpus = GpuWindow::new()?;
     let gpu_review = GpuReviewWindow::new()?;
-    let activity = Activity::new(&window, &operations);
+    let notice = NoticeWindow::new()?;
+    let activity = Activity::new(&window, &operations, &notice);
     let portability = Arc::new(Mutex::new(PortabilityState::default()));
 
     let preview = std::env::var("VEYRON_UI_PREVIEW").ok().as_deref() == Some("1");
@@ -378,6 +389,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         runtime: Arc::new(runtime),
         selected_index,
         selected_id: None,
+        starts_with_gpu: None,
         details: if preview {
             placeholder_details()
         } else {
@@ -670,6 +682,16 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         Arc::clone(&state),
     );
 
+    notice.on_close_requested({
+        let notice = notice.as_weak();
+        move || {
+            if let Some(notice) = notice.upgrade() {
+                let _ = notice.hide();
+            }
+        }
+    });
+    look_for_dynamicgpu(&state, &window.as_weak(), &preferences.as_weak());
+
     window.window().on_close_requested({
         let state = Arc::clone(&state);
         move || {
@@ -811,6 +833,34 @@ fn bind_main_window(
     window.on_dismiss_notification({
         let activity = lock_state(&state).activity.clone();
         move || activity.dismiss()
+    });
+    window.on_open_notification({
+        let activity = lock_state(&state).activity.clone();
+        move || activity.open_notice()
+    });
+    window.on_start_with_gpu_requested({
+        let state = Arc::clone(&state);
+        move || {
+            let (gpus, machine) = {
+                let ui = lock_state(&state);
+                (ui.gpu_window.clone(), ui.selected_id.clone())
+            };
+            if let (Some(gpus), Some(machine)) = (gpus, machine) {
+                gpus.start(machine);
+            }
+        }
+    });
+    window.on_open_dynamicgpu_settings({
+        let window_weak = window_weak.clone();
+        let preferences_weak = preferences_weak.clone();
+        move || {
+            if let (Some(window), Some(preferences)) =
+                (window_weak.upgrade(), preferences_weak.upgrade())
+            {
+                preferences.set_category_index(GPU_PREFERENCES);
+                window.invoke_open_preferences();
+            }
+        }
     });
 
     window.on_connection_changed({
@@ -1315,7 +1365,10 @@ fn bind_main_window(
         let preferences_weak = preferences_weak.clone();
         move || {
             if let Some(preferences) = preferences_weak.upgrade() {
-                refresh_preferences(&preferences, &lock_state(&state));
+                let ui = lock_state(&state);
+                refresh_preferences(&preferences, &ui);
+                preferences.set_dynamicgpu_path(ui.preferences.dynamicgpu_path.as_str().into());
+                drop(ui);
                 let _ = preferences.show();
             }
         }
@@ -1440,6 +1493,33 @@ fn bind_preferences_window(
             if let Some(window) = window_weak.upgrade() {
                 refresh_main(&window, &lock_state(&state));
             }
+        }
+    });
+
+    preferences.on_dynamicgpu_location_changed({
+        let state = Arc::clone(&state);
+        let window_weak = window_weak.clone();
+        let preferences_weak = preferences_weak.clone();
+        move |path| set_dynamicgpu_location(&path, &state, &window_weak, &preferences_weak)
+    });
+    preferences.on_dynamicgpu_browse({
+        let state = Arc::clone(&state);
+        let window_weak = window_weak.clone();
+        let preferences_weak = preferences_weak.clone();
+        move || {
+            let state = Arc::clone(&state);
+            let window_weak = window_weak.clone();
+            let preferences_weak = preferences_weak.clone();
+            crate::file_dialog::browse(
+                crate::file_dialog::Pick::Folder,
+                move |picked| match picked {
+                    Ok(Some(path)) => {
+                        set_dynamicgpu_location(&path, &state, &window_weak, &preferences_weak);
+                    }
+                    Ok(None) => {}
+                    Err(error) => lock_state(&state).activity.fail("Choose folder", &error),
+                },
+            );
         }
     });
 
@@ -2009,6 +2089,10 @@ fn bind_information_windows(
             }
         }
     });
+    operations.on_details_requested({
+        let activity = activity.clone();
+        move |id| activity.open_record(id)
+    });
     operations.on_clear_requested(move || activity.clear());
     operations.on_close_requested({
         let operations = operations.as_weak();
@@ -2118,6 +2202,59 @@ fn run_diagnostics(window: &DiagnosticsWindow, state: &Arc<Mutex<UiState>>) {
                 window.set_error_text(
                     format!("Missing required components: {}.", missing.join(", ")).into(),
                 );
+            }
+        });
+    });
+}
+
+/// Page of the preferences window.
+const GPU_PREFERENCES: i32 = 2;
+
+/// Remember where DynamicGPU is and look there. Empty means to search.
+fn set_dynamicgpu_location(
+    path: &str,
+    state: &Arc<Mutex<UiState>>,
+    window: &slint::Weak<AppWindow>,
+    preferences: &slint::Weak<PreferencesWindow>,
+) {
+    let path = path.trim().to_string();
+    store_preferences(state, |stored| stored.dynamicgpu_path = path.clone());
+    if let Some(preferences) = preferences.upgrade() {
+        preferences.set_dynamicgpu_path(path.as_str().into());
+    }
+    lock_state(state)
+        .runtime
+        .dynamic_gpu()
+        .set_location((!path.is_empty()).then(|| path.into()));
+    look_for_dynamicgpu(state, window, preferences);
+}
+
+/// Look for DynamicGPU in the background. Only files are read, and nothing of
+/// DynamicGPU keeps running.
+fn look_for_dynamicgpu(
+    state: &Arc<Mutex<UiState>>,
+    window: &slint::Weak<AppWindow>,
+    preferences: &slint::Weak<PreferencesWindow>,
+) {
+    let runtime = {
+        let ui = lock_state(state);
+        if ui.preview {
+            return;
+        }
+        Arc::clone(&ui.runtime)
+    };
+    let state = Arc::clone(state);
+    let window = window.clone();
+    let preferences = preferences.clone();
+    std::thread::spawn(move || {
+        runtime.dynamic_gpu().probe();
+        let _ = slint::invoke_from_event_loop(move || {
+            let ui = lock_state(&state);
+            if let Some(window) = window.upgrade() {
+                refresh_main(&window, &ui);
+            }
+            if let Some(preferences) = preferences.upgrade() {
+                refresh_preferences(&preferences, &ui);
             }
         });
     });
@@ -2409,7 +2546,13 @@ fn connect_and_list(runtime: &AppRuntime, uri: &str) -> Result<Vec<VmSummary>, S
         .map_err(|error| error_message(&error))
 }
 
-fn load_details(runtime: &AppRuntime, id: &str) -> Result<Vec<(String, String)>, String> {
+/// What the main window shows about the selected machine.
+struct LoadedDetails {
+    entries: Vec<(String, String)>,
+    start: StartMode,
+}
+
+fn load_details(runtime: &AppRuntime, id: &str) -> Result<LoadedDetails, String> {
     let id = VmId::new(id);
     let details = runtime
         .vm_details(&id)
@@ -2421,7 +2564,18 @@ fn load_details(runtime: &AppRuntime, id: &str) -> Result<Vec<(String, String)>,
             entries.extend(guest_entries(&guest));
         }
     }
-    Ok(entries)
+    // If this cannot be read, the start itself still checks the machine.
+    let start = runtime.start_mode(&id).unwrap_or(StartMode::Normal);
+    if start == StartMode::WithGpu {
+        entries.insert(
+            0,
+            (
+                "Start".into(),
+                "With GPU. DynamicGPU moves the GPU from the host to this machine first.".into(),
+            ),
+        );
+    }
+    Ok(LoadedDetails { entries, start })
 }
 
 fn apply_worker_result(
@@ -2463,9 +2617,9 @@ fn apply_worker_result(
                                 }
                             }
                         }
-                        if let Some((id, entries)) = details {
+                        if let Some((id, details)) = details {
                             if state.selected_id.as_deref() == Some(id.as_str()) {
-                                state.details = entries;
+                                state.show_details(details);
                             }
                         } else if state.selected_id.is_none() {
                             state.details.clear();
@@ -2503,7 +2657,7 @@ fn apply_worker_result(
                     return;
                 }
                 match details {
-                    Ok(entries) => state.details = entries,
+                    Ok(details) => state.show_details(details),
                     Err(error) => {
                         state.details = vec![("Details".into(), error)];
                     }
@@ -2695,7 +2849,7 @@ fn refresh_main(window: &AppWindow, state: &UiState) {
     window.set_operation_status(state.operation_status.as_str().into());
     window.set_hypervisor_status(status.virtualization.label().into());
     window.set_hypervisor_detail(hypervisor_detail(state).into());
-    window.set_dynamicgpu_status(status.dynamic_gpu.label().into());
+    window.set_dynamicgpu_status(state.runtime.dynamic_gpu().availability().label().into());
     window.set_logs_placeholder(state.inventory_message.as_str().into());
     let detail = if state.operation_status.is_empty() {
         state.inventory_message.as_str()
@@ -2718,7 +2872,10 @@ fn refresh_main(window: &AppWindow, state: &UiState) {
 
     let selected_state = selected.map(|machine| machine.state);
     let actions = lifecycle_actions(selected_state, hypervisor_ready, actions_blocked);
-    window.set_start_enabled(actions.start);
+    let with_gpu = state.selected_id.is_some() && state.starts_with_gpu == state.selected_id;
+    window.set_start_enabled(actions.start && !with_gpu);
+    window.set_starts_with_gpu(with_gpu);
+    window.set_start_with_gpu_enabled(actions.start && with_gpu);
     window.set_pause_enabled(actions.pause);
     window.set_resume_enabled(actions.resume);
     window.set_shutdown_enabled(actions.shutdown);
@@ -2805,8 +2962,10 @@ fn refresh_preferences(window: &PreferencesWindow, state: &UiState) {
         .into(),
     );
     window.set_gpu_detail("open GPUs in the main window for compatibility and assignment".into());
-    window.set_dynamicgpu_status(status.dynamic_gpu.label().into());
-    window.set_dynamicgpu_detail(status.dynamic_gpu.detail().into());
+    let dynamicgpu = state.runtime.dynamic_gpu().availability();
+    window.set_dynamicgpu_status(dynamicgpu.label().into());
+    window.set_dynamicgpu_detail(dynamicgpu.describe().into());
+    window.set_dynamicgpu_saved_path(state.preferences.dynamicgpu_path.as_str().into());
     refresh_preferences_automation(
         window,
         &crate::portability_ui::lock_portability(&state.portability),

@@ -211,7 +211,7 @@ Clone, export, and import copy disks with a `qemu-img` process that Veyron can s
 
 ### Feedback
 
-Every change is recorded in an in-memory operation log (`activity.rs`). Its newest entry is the notification in the main window, and View, Recent operations lists all of them. Confirmation dialogs remember what they asked about and refuse to act when the selection changed in the meantime. Storage, network, and settings windows act on the machine they display.
+Every change is recorded in an in-memory operation log (`activity.rs`). Its newest entry is the notification in the main window, and View, Recent operations lists all of them. Both open the complete message, which can be copied. The status bar counts the errors, and the log drops routine results before errors. Confirmation dialogs remember what they asked about and refuse to act when the selection changed in the meantime. Storage, network, and settings windows act on the machine they display.
 
 ### File dialogs
 
@@ -309,6 +309,7 @@ Runtime switching is never implied by permanent passthrough, and never enabled g
 Integration rules:
 
 - Veyron must function fully without DynamicGPU.
+- Veyron looks for DynamicGPU at startup by reading files only.
 - DynamicGPU is run only by the GPUs window, to show its state, and for VMs with runtime switching.
 - `veyron-ipc` is the only crate that speaks DynamicGPU’s interface.
 - Unknown scripts and incomplete results are refused.

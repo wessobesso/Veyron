@@ -30,7 +30,7 @@ pub mod validate;
 pub mod vm;
 
 pub use error::{Error, Result};
-pub use runtime::AppRuntime;
+pub use runtime::{AppRuntime, StartMode};
 pub use status::{AppStatus, BackendKind, BackendReadiness};
 
 #[cfg(test)]
@@ -398,6 +398,16 @@ mod tests {
         }
     }
 
+    impl MemoryVms {
+        fn started(&self) -> Result<()> {
+            if self.start_fails {
+                return Err(Error::Hypervisor("no memory".into()));
+            }
+            *self.state.lock().unwrap() = vm::VmPowerState::Running;
+            Ok(())
+        }
+    }
+
     impl vm::VmManager for MemoryVms {
         fn readiness(&self) -> BackendReadiness {
             BackendReadiness::Ready
@@ -484,12 +494,19 @@ mod tests {
             Ok(self.current())
         }
 
-        fn start_vm(&self, _id: &VmId) -> Result<()> {
-            if self.start_fails {
-                return Err(Error::Hypervisor("no memory".into()));
+        // The same definition checks as the libvirt backend.
+        fn start_vm(&self, id: &VmId) -> Result<()> {
+            if let Some(machine) = self.assignments.iter().find(|item| item.vm_id == *id) {
+                gpu::passthrough::require_startable_definition(machine)?;
             }
-            *self.state.lock().unwrap() = vm::VmPowerState::Running;
-            Ok(())
+            self.started()
+        }
+
+        fn start_vm_with_transferred_gpu(&self, id: &VmId) -> Result<()> {
+            if let Some(machine) = self.assignments.iter().find(|item| item.vm_id == *id) {
+                gpu::passthrough::require_switchable(machine)?;
+            }
+            self.started()
         }
 
         fn pci_assignments(&self) -> Result<gpu::passthrough::PciAssignments> {

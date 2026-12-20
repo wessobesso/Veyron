@@ -5,6 +5,7 @@
 //! Veyron runs them unchanged and as root, and reads the milestones that they
 //! print. The `dynamicgpu` program itself only inspects the hardware.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -25,7 +26,10 @@ use veyron_core::integration::{
 };
 
 const PROGRAM: &str = "dynamicgpu";
-const LOCATION_VARIABLE: &str = "VEYRON_DYNAMICGPU";
+/// The name of its source folder.
+const FOLDER: &str = "DynamicGPU";
+/// Ends every message about a DynamicGPU that cannot be used.
+const FIX: &str = "To fix this, open Preferences > GPU and choose the DynamicGPU folder, or let Veyron search for it";
 /// Marks the test scripts. They run without root and never touch hardware.
 const SIMULATED: &str = "SIMULATED";
 /// The virtual machine of DynamicGPU talks to this service when it starts.
@@ -228,8 +232,8 @@ struct State {
 /// Runs DynamicGPU as a separate program.
 #[derive(Debug)]
 pub struct DynamicGpuProgram {
-    /// Overrides the search.
-    location: Option<PathBuf>,
+    /// Chosen by the user. Without it Veyron searches.
+    location: Mutex<Option<PathBuf>>,
     environment: Vec<(String, String)>,
     read_timeout: Duration,
     transfer_timeout: Duration,
@@ -245,7 +249,7 @@ impl Default for DynamicGpuProgram {
 impl DynamicGpuProgram {
     pub fn new() -> Self {
         Self {
-            location: None,
+            location: Mutex::default(),
             environment: Vec::new(),
             read_timeout: Duration::from_secs(20),
             transfer_timeout: Duration::from_secs(240),
@@ -259,6 +263,10 @@ impl DynamicGpuProgram {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn location(&self) -> MutexGuard<'_, Option<PathBuf>> {
+        self.location.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn command(&self, program: &Path) -> Command {
@@ -363,112 +371,158 @@ impl DynamicGpuProgram {
     }
 
     fn look(&self) -> State {
-        let chosen = self.location.clone().or_else(|| {
-            std::env::var_os(LOCATION_VARIABLE)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        });
-        let places = match chosen {
-            Some(place) if !place.is_absolute() => {
-                return State {
-                    availability: DynamicGpuAvailability::PresentUnconnected {
-                        reason: format!("{LOCATION_VARIABLE} needs an absolute path"),
-                    },
-                    scripts: None,
-                    inspector: None,
+        let configured = self.location().clone();
+        let places = match &configured {
+            Some(place) => match place.canonicalize() {
+                _ if !place.is_absolute() => {
+                    return unusable(format!(
+                        "The configured DynamicGPU folder \"{}\" is not an absolute path. {FIX}",
+                        place.display()
+                    ))
                 }
-            }
-            Some(place) => vec![place],
-            None => usual_places(),
-        };
-        let places: Vec<PathBuf> = places
+                Ok(place) => vec![place],
+                Err(error) => {
+                    return unusable(format!(
+                        "The configured DynamicGPU folder {} cannot be opened: {error}. {FIX}",
+                        place.display()
+                    ))
+                }
+            },
+            None => usual_places(
+                std::env::var_os("PATH"),
+                std::env::var_os("HOME").map(PathBuf::from),
+                std::env::current_exe().ok(),
+            )
             .into_iter()
             .filter_map(|place| place.canonicalize().ok())
-            .collect();
-        let to_guest = contract(TransferDirection::ToGuest).file;
-        let root = places
-            .iter()
-            .flat_map(|place| place.ancestors())
-            .find(|folder| folder.join(to_guest).is_file())
-            .map(Path::to_path_buf);
-        let inspector = places
-            .iter()
-            .cloned()
-            .chain(
-                root.iter()
-                    .map(|root| root.join("target/release").join(PROGRAM)),
-            )
-            .find(|path| path.is_file() && require_trusted(path).is_ok());
-        let Some(root) = root else {
-            let availability = match &inspector {
-                Some(program) => DynamicGpuAvailability::PresentUnconnected {
-                    reason: format!(
-                        "{} can inspect GPUs, but its transfer scripts were not found. Set {LOCATION_VARIABLE} to the folder of DynamicGPU.",
-                        program.display()
-                    ),
-                },
-                None => DynamicGpuAvailability::Absent {
-                    reason: format!(
-                        "DynamicGPU is optional and was not found. Set {LOCATION_VARIABLE} to its folder."
-                    ),
-                },
-            };
-            return State {
-                availability,
-                scripts: None,
-                inspector,
-            };
+            .collect(),
         };
-        let simulated = root.join(SIMULATED).is_file();
-        let scripts = Script::read(&root, TransferDirection::ToGuest).and_then(|to_guest| {
-            let to_host = Script::read(&root, TransferDirection::ToHost)?;
-            if to_host.devices != to_guest.devices {
-                return Err("The two transfer scripts of DynamicGPU are for different GPUs".into());
+        let mut problem = None;
+        let script = contract(TransferDirection::ToGuest).file;
+        // The place may be the folder, or the program somewhere below it.
+        for root in places.iter().filter_map(|place| {
+            place
+                .ancestors()
+                .find(|folder| folder.join(script).is_file())
+        }) {
+            match read_scripts(root) {
+                Ok(scripts) => {
+                    return State {
+                        availability: DynamicGpuAvailability::Connected(DynamicGpuInfo {
+                            version: version(root),
+                            program: root.display().to_string(),
+                            devices: scripts.to_guest.devices.clone(),
+                            simulated: scripts.simulated,
+                        }),
+                        scripts: Some(scripts),
+                        inspector: inspector(&places, Some(root)),
+                    }
+                }
+                // Another copy may be complete.
+                Err(reason) => problem = problem.or(Some(format!("{reason}. {FIX}"))),
             }
-            if !simulated && !Path::new("/usr/bin/pkexec").exists() {
-                return Err("The transfer scripts need root, and pkexec is not installed".into());
-            }
-            Ok(Scripts {
-                to_guest,
-                to_host,
-                simulated,
-            })
-        });
-        match scripts {
-            Ok(scripts) => State {
-                availability: DynamicGpuAvailability::Connected(DynamicGpuInfo {
-                    version: version(&root),
-                    program: root.display().to_string(),
-                    devices: scripts.to_guest.devices.clone(),
-                    simulated,
-                }),
-                scripts: Some(scripts),
-                inspector,
+        }
+        let inspector = inspector(&places, None);
+        let availability = match (problem, &configured, &inspector) {
+            (Some(reason), _, _) => DynamicGpuAvailability::PresentUnconnected { reason },
+            (None, Some(place), _) => DynamicGpuAvailability::PresentUnconnected {
+                reason: format!(
+                    "{} does not contain DynamicGPU: {script} is missing. {FIX}",
+                    place.display()
+                ),
             },
-            Err(reason) => State {
-                availability: DynamicGpuAvailability::PresentUnconnected { reason },
-                scripts: None,
-                inspector,
+            (None, None, Some(program)) => DynamicGpuAvailability::PresentUnconnected {
+                reason: format!(
+                    "{} can inspect GPUs, but its transfer scripts ({script}) were not found. {FIX}",
+                    program.display()
+                ),
             },
+            (None, None, None) => DynamicGpuAvailability::Absent {
+                reason: format!(
+                    "DynamicGPU was not found, so no GPU can be moved while the computer runs. Virtual machines without a switched GPU work as usual. {FIX}"
+                ),
+            },
+        };
+        State {
+            availability,
+            scripts: None,
+            inspector,
         }
     }
 }
 
-/// `PATH`, and the folders where a checkout of DynamicGPU usually is.
-fn usual_places() -> Vec<PathBuf> {
-    let mut places: Vec<PathBuf> = std::env::var_os("PATH")
+fn unusable(reason: String) -> State {
+    State {
+        availability: DynamicGpuAvailability::PresentUnconnected { reason },
+        scripts: None,
+        inspector: None,
+    }
+}
+
+fn read_scripts(root: &Path) -> std::result::Result<Scripts, String> {
+    let simulated = root.join(SIMULATED).is_file();
+    let to_guest = Script::read(root, TransferDirection::ToGuest)?;
+    let to_host = Script::read(root, TransferDirection::ToHost)?;
+    if to_host.devices != to_guest.devices {
+        return Err("The two transfer scripts of DynamicGPU are for different GPUs".into());
+    }
+    if !simulated && !Path::new("/usr/bin/pkexec").exists() {
+        return Err("The transfer scripts need root, and pkexec is not installed".into());
+    }
+    Ok(Scripts {
+        to_guest,
+        to_host,
+        simulated,
+    })
+}
+
+/// The program that shows the owner of the GPU. Transfers work without it.
+fn inspector(places: &[PathBuf], root: Option<&Path>) -> Option<PathBuf> {
+    root.map(|root| root.join("target/release").join(PROGRAM))
+        .into_iter()
+        .chain(places.iter().cloned())
+        .find(|path| path.is_file() && require_trusted(path).is_ok())
+}
+
+/// Where DynamicGPU usually is: its program in `PATH`, a checkout next to a
+/// folder that contains Veyron, the home folder, or a system folder.
+fn usual_places(
+    path: Option<OsString>,
+    home: Option<PathBuf>,
+    veyron: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> = path
         .iter()
         .flat_map(std::env::split_paths)
         .filter(|folder| folder.is_absolute())
         .map(|folder| folder.join(PROGRAM))
         .filter(|path| path.is_file())
         .collect();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        places.extend(
-            ["DynamicGPU", "Documents/DynamicGPU", "Projects/DynamicGPU"]
-                .map(|folder| home.join(folder)),
-        );
-    }
+    places.extend(
+        veyron
+            .iter()
+            .flat_map(|program| program.ancestors().skip(1))
+            .map(|folder| folder.join(FOLDER)),
+    );
+    places.extend(home.iter().flat_map(|home| {
+        [
+            "DynamicGPU",
+            "Documents/DynamicGPU",
+            "Projects/DynamicGPU",
+            ".local/share/dynamicgpu",
+        ]
+        .map(|folder| home.join(folder))
+    }));
+    places.extend(
+        [
+            "/opt/dynamicgpu",
+            "/opt/DynamicGPU",
+            "/usr/local/share/dynamicgpu",
+            "/usr/share/dynamicgpu",
+            "/usr/lib/dynamicgpu",
+        ]
+        .map(PathBuf::from),
+    );
     places
 }
 
@@ -501,6 +555,10 @@ fn version(root: &Path) -> String {
 }
 
 impl DynamicGpuIntegration for DynamicGpuProgram {
+    fn set_location(&self, location: Option<PathBuf>) {
+        *self.location() = location;
+    }
+
     fn availability(&self) -> DynamicGpuAvailability {
         self.state().availability.clone()
     }

@@ -1,4 +1,4 @@
-import { Palette } from "std-widgets.slint";
+import { Button, Palette } from "std-widgets.slint";
 import { VmListItem } from "types.slint";
 
 export component StatusDot inherits Rectangle {
@@ -149,6 +149,80 @@ export component NavItem inherits Rectangle {
             text: root.text;
             color: selected ? Palette.selection-foreground : Palette.foreground;
             vertical-alignment: center;
+        }
+    }
+}
+
+// Status bar text that opens something.
+export component StatusLink inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    horizontal-stretch: 0;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        Text {
+            text: root.text;
+            color: Palette.foreground;
+            opacity: touch.has-hover ? 1 : 0.75;
+            vertical-alignment: center;
+            font-size: 12px;
+        }
+    }
+}
+
+// One line about the last result. The whole text opens on request.
+export component NotificationBanner inherits Rectangle {
+    in property <string> text;
+    in property <string> kind;
+    callback opened;
+    callback dismissed;
+
+    height: 36px;
+    background: root.kind == "failure" ? #da3633.with-alpha(22%)
+        : root.kind == "warning" ? #d29922.with-alpha(25%)
+        : root.kind == "success" ? #2ea043.with-alpha(20%)
+        : Palette.alternate-background;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-description: "Opens the full message";
+    accessible-action-default => { root.opened(); }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.opened(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            color: Palette.foreground;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            // Gives way to the buttons in a narrow window.
+            min-width: 0px;
+            overflow: elide;
+        }
+        Button {
+            text: "Show full message";
+            clicked => { root.opened(); }
+        }
+        Button {
+            text: "Dismiss";
+            clicked => { root.dismissed(); }
         }
     }
 }

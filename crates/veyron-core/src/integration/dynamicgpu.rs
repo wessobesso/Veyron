@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::error::Result;
 use crate::gpu::journal::TransferLock;
 use crate::ids::PciAddress;
@@ -29,6 +31,17 @@ pub struct DynamicGpuInfo {
 impl DynamicGpuAvailability {
     pub fn is_usable(&self) -> bool {
         matches!(self, Self::Connected(_))
+    }
+
+    /// One or two words for a status line.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Unchecked => "checking…",
+            Self::Absent { .. } => "not found",
+            Self::PresentUnconnected { .. } => "cannot be used",
+            Self::Connected(info) if info.simulated => "ready (simulated)",
+            Self::Connected(_) => "ready",
+        }
     }
 
     pub fn describe(&self) -> String {
@@ -149,6 +162,9 @@ pub enum TransferEnd {
 /// Veyron remains a complete VM manager when this port reports absence.
 /// Permanent GPU passthrough does not go through this trait.
 pub trait DynamicGpuIntegration: Send + Sync {
+    /// Where DynamicGPU is. `None` searches for it. Takes effect with `probe`.
+    fn set_location(&self, _location: Option<PathBuf>) {}
+
     /// The last known availability. Never runs DynamicGPU.
     fn availability(&self) -> DynamicGpuAvailability;
 

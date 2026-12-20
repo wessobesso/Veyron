@@ -1,5 +1,5 @@
 import { Button, Palette, ScrollView } from "std-widgets.slint";
-import { DetailEntry } from "types.slint";
+import { OperationItem } from "types.slint";
 import { EmptyState, MutedText, Panel, SectionTitle } from "widgets.slint";
 
 export component OperationsWindow inherits Window {
@@ -11,10 +11,11 @@ export component OperationsWindow inherits Window {
     background: Palette.background;
 
     in-out property <int> theme-index: 0;
-    in property <[DetailEntry]> entries: [];
+    in property <[OperationItem]> entries: [];
     in property <string> current-status: "";
     callback close-requested();
     callback clear-requested();
+    callback details-requested(int);
 
     changed theme-index => { root.apply-theme(); }
     init => { root.apply-theme(); }
@@ -52,15 +53,26 @@ export component OperationsWindow inherits Window {
                     alignment: start;
                     padding: 10px;
                     spacing: 8px;
-                    for entry in root.entries: VerticalLayout {
-                        spacing: 2px;
-                        Text {
-                            text: entry.label;
-                            color: Palette.foreground;
-                            font-weight: 600;
-                            wrap: word-wrap;
+                    for entry in root.entries: HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: entry.title;
+                                color: entry.kind == "failure" ? #da3633 : Palette.foreground;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            MutedText { text: entry.detail; }
                         }
-                        MutedText { text: entry.value; }
+                        VerticalLayout {
+                            alignment: start;
+                            Button {
+                                text: "Details";
+                                clicked => { root.details-requested(entry.id); }
+                            }
+                        }
                     }
                 }
             }

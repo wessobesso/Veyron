@@ -42,7 +42,14 @@ pub trait VmManager: Send + Sync {
 
     fn power_state(&self, id: &VmId) -> Result<VmPowerState>;
 
+    /// The ordinary start. Refuses a definition that takes a device from the host.
     fn start_vm(&self, id: &VmId) -> Result<()>;
+
+    /// Start a machine whose GPU was just moved to the passthrough driver. The
+    /// caller has verified that.
+    fn start_vm_with_transferred_gpu(&self, id: &VmId) -> Result<()> {
+        self.start_vm(id)
+    }
 
     fn shutdown_vm(&self, id: &VmId) -> Result<()>;
 

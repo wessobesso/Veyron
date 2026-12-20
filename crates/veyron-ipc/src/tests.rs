@@ -28,7 +28,7 @@ impl Simulation {
         }
         let simulation = Self {
             program: DynamicGpuProgram {
-                location: Some(folder.clone()),
+                location: Mutex::new(Some(folder.clone())),
                 environment: vec![
                     ("SIMULATION".into(), scenario.into()),
                     // Never follow the environment of the tests.
@@ -92,17 +92,78 @@ fn request(direction: TransferDirection) -> TransferRequest {
 use TransferDirection::{ToGuest, ToHost};
 
 #[test]
-fn a_missing_dynamicgpu_is_absent() {
-    let program = DynamicGpuProgram {
-        location: Some("/nonexistent/DynamicGPU".into()),
-        ..DynamicGpuProgram::new()
-    };
+fn a_wrong_folder_is_explained() {
+    let program = DynamicGpuProgram::new();
     assert_eq!(program.availability(), DynamicGpuAvailability::Unchecked);
-    assert!(matches!(
-        program.probe(),
-        DynamicGpuAvailability::Absent { .. }
-    ));
-    assert!(program.preflight(&request(ToGuest)).is_err());
+    let empty = Simulation::new("");
+    fs::remove_dir_all(empty.folder.join("reports")).unwrap();
+    for (place, expected) in [
+        (PathBuf::from("/nonexistent/DynamicGPU"), "cannot be opened"),
+        (PathBuf::from("DynamicGPU"), "not an absolute path"),
+        (empty.folder.clone(), "is missing"),
+    ] {
+        program.set_location(Some(place));
+        let found = program.probe();
+        let reason = found.describe();
+        assert_eq!(found.label(), "cannot be used");
+        assert!(reason.contains(expected), "{reason}");
+        assert!(reason.contains("Preferences > GPU"), "{reason}");
+        assert!(program.preflight(&request(ToGuest)).is_err());
+    }
+}
+
+/// Neither the program nor the GPUs window is needed for a transfer.
+#[test]
+fn the_folder_or_a_program_in_it_can_be_chosen() {
+    let simulation = Simulation::new("");
+    let tool = simulation.folder.join("target/release").join(PROGRAM);
+    assert_eq!(simulation.program.probe().label(), "ready (simulated)");
+    assert_eq!(simulation.program.state().inspector, None);
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::copy(simulation.folder.join(contract(ToGuest).file), &tool).unwrap();
+    simulation.program.set_location(Some(tool.clone()));
+    assert!(simulation.program.probe().is_usable());
+    assert_eq!(simulation.program.state().inspector, Some(tool));
+}
+
+/// Finds the DynamicGPU of this computer, if it has one. Only reads files.
+#[test]
+fn an_installed_dynamicgpu_is_found_without_configuration() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let script = contract(ToGuest).file;
+    let installed = ["DynamicGPU", "Documents/DynamicGPU", "Projects/DynamicGPU"]
+        .iter()
+        .any(|folder| home.join(folder).join(script).is_file());
+    if !installed {
+        eprintln!("skipped: DynamicGPU is not installed");
+        return;
+    }
+    let found = DynamicGpuProgram::new().probe();
+    assert!(found.is_usable(), "{}", found.describe());
+}
+
+#[test]
+fn the_search_covers_the_usual_places() {
+    let folder = Simulation::new("").folder.clone();
+    let tools = folder.join("bin");
+    fs::create_dir_all(&tools).unwrap();
+    fs::write(tools.join(PROGRAM), "").unwrap();
+    let places = usual_places(
+        Some(std::env::join_paths([tools.as_path(), Path::new("relative")]).unwrap()),
+        Some("/home/someone".into()),
+        Some("/src/Veyron/target/release/veyron".into()),
+    );
+    assert_eq!(places[0], tools.join(PROGRAM));
+    for expected in [
+        "/src/DynamicGPU",
+        "/home/someone/Documents/DynamicGPU",
+        "/opt/dynamicgpu",
+    ] {
+        assert!(places.contains(&expected.into()), "{expected}");
+    }
+    fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]

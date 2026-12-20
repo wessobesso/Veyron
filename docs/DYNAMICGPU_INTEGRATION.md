@@ -60,7 +60,7 @@ GPUs window ── AppRuntime (veyron-core::gpu::handoff)
 
 ## Interface
 
-**Finding it.** Veyron uses the folder in `VEYRON_DYNAMICGPU`. Without that it searches the folders above a `dynamicgpu` program in `PATH`, then `DynamicGPU`, `Documents/DynamicGPU`, and `Projects/DynamicGPU` in the home folder.
+**Finding it.** Veyron looks when it starts, when the GPUs window reads the hardware, and before each review. It only reads files. A folder chosen in Preferences, GPU (`dynamicgpu_path` in `preferences.json`) is used alone; if it is wrong, Veyron says so instead of using another copy. Otherwise it searches the folders above a `dynamicgpu` program in `PATH`, a `DynamicGPU` folder next to a folder that contains Veyron, the usual places in the home folder, and `/opt`, `/usr/local/share`, `/usr/share`, and `/usr/lib`. The first complete copy wins. `VEYRON_DYNAMICGPU` overrides all of this for development and is never needed.
 
 **Recognizing it.** The scripts must belong to root or the user and must not be writable for everyone. They must contain fixed values for `GPU`, `AUD`, `RUN_ID`, and `LOG_DIR`, and the milestones that Veyron relies on. Otherwise runtime switching stays off and the window says why. Veyron refuses every GPU that the scripts do not name.
 

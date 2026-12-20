@@ -116,11 +116,11 @@ Requirements:
 
 DynamicGPU has moved the GPU of its target laptop to Windows 11 and back several times without a restart. Veyron runs the same scripts with `pkexec`, which asks for an administrator password in each direction. **No physical GPU has been transferred from within Veyron yet.** See [docs/DYNAMICGPU_INTEGRATION.md](docs/DYNAMICGPU_INTEGRATION.md) for the evidence and the open points.
 
-Veyron finds DynamicGPU in `~/DynamicGPU`, `~/Documents/DynamicGPU`, or `~/Projects/DynamicGPU`. For another place, set `VEYRON_DYNAMICGPU` to its folder. Use `qemu:///system`.
+Veyron looks for DynamicGPU each time it starts; no environment variable is needed, and nothing of DynamicGPU has to run. The status bar shows the result. Click it, or open **Preferences > GPU**, to see the reason, to search again, or to choose another folder, which is then remembered. Use `qemu:///system`.
 
 1. Open **GPUs** and select the GPU. **Runtime switching** shows whether DynamicGPU can transfer it, and why not.
 2. Select a powered-off VM and choose **Assign for runtime switching…**. This saves the definition and transfers nothing. Skip this step for a VM that already contains the GPU, such as `dynamicgpu-win11`.
-3. Choose **Start with GPU…**, read the checks, and confirm. No other VM may run. Veyron starts the VM only after DynamicGPU verified the transfer and Veyron itself sees the expected drivers.
+3. Choose **Start with GPU…** in the main window or in **GPUs**, read the checks, and confirm. No other VM may run. Veyron starts the VM only after DynamicGPU verified the transfer and Veyron itself sees the expected drivers. The ordinary **Start** is disabled for such a VM, and Veyron also refuses it internally. All other VMs start with **Start** as usual.
 4. Shut the VM down. While Veyron is open, the GPU returns to the host after you enter the password. Otherwise, choose **Return GPU to host…** later.
 
 If a transfer fails, **GPUs** shows what is known. While the state is not verified, Veyron refuses every other use of that GPU. Choose **Return GPU to host…**. If DynamicGPU refuses that too, restart the computer; Veyron forgets the transfer when the host drivers are back. Veyron never restarts the desktop, ends programs, or ends a running transfer.

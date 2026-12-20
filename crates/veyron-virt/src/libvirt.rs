@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use veyron_core::error::{Error, Result};
-use veyron_core::gpu::device::GpuRole;
+use veyron_core::gpu::{self, device::GpuRole};
 use veyron_core::ids::VmId;
 use veyron_core::network::{
     ApplyNicChangesRequest, AttachNicRequest, CreateNetworkRequest, DeleteNetworkRequest,
@@ -853,23 +853,13 @@ impl VmManager for LibvirtHypervisor {
     }
 
     fn start_vm(&self, id: &VmId) -> Result<()> {
-        self.with_conn(|conn| {
-            let domain = Self::lookup(conn, id)?;
-            let state = Self::domain_state(&domain)?;
-            require_transition(state, LifecycleOp::Start)?;
-            Self::refuse_gpu_start(conn, &domain)?;
-            domain
-                .create()
-                .map_err(|err| map_virt_error(err, "start virtual machine"))?;
-            let started = Self::domain_state(&domain)?;
-            if matches!(started, VmPowerState::Running | VmPowerState::Paused) {
-                Ok(())
-            } else {
-                Err(Error::Hypervisor(format!(
-                    "virtual machine did not become active after start (state: {started:?})"
-                )))
-            }
-        })
+        // Never start a machine that would make libvirt take a device from the
+        // host. The runtime also checks the devices themselves.
+        self.start_checked(id, gpu::passthrough::require_startable_definition)
+    }
+
+    fn start_vm_with_transferred_gpu(&self, id: &VmId) -> Result<()> {
+        self.start_checked(id, gpu::passthrough::require_switchable)
     }
 
     fn shutdown_vm(&self, id: &VmId) -> Result<()> {
@@ -1704,11 +1694,32 @@ impl LibvirtHypervisor {
         })
     }
 
-    /// Never start a machine that would make libvirt take a device from the
-    /// host. The runtime also checks the devices themselves.
-    fn refuse_gpu_start(conn: &Connect, domain: &Domain) -> Result<()> {
-        let machine = Self::pci_assignment(domain, &conn.uri().unwrap_or_default())?;
-        veyron_core::gpu::passthrough::require_startable_definition(&machine)
+    /// Start a powered off machine if `permitted` accepts its PCI devices.
+    fn start_checked(
+        &self,
+        id: &VmId,
+        permitted: fn(&gpu::passthrough::VmPciAssignment) -> Result<()>,
+    ) -> Result<()> {
+        self.with_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            let state = Self::domain_state(&domain)?;
+            require_transition(state, LifecycleOp::Start)?;
+            permitted(&Self::pci_assignment(
+                &domain,
+                &conn.uri().unwrap_or_default(),
+            )?)?;
+            domain
+                .create()
+                .map_err(|err| map_virt_error(err, "start virtual machine"))?;
+            let started = Self::domain_state(&domain)?;
+            if matches!(started, VmPowerState::Running | VmPowerState::Paused) {
+                Ok(())
+            } else {
+                Err(Error::Hypervisor(format!(
+                    "virtual machine did not become active after start (state: {started:?})"
+                )))
+            }
+        })
     }
 
     fn pci_assignment(
@@ -3464,9 +3475,13 @@ mod tests {
         for domain in &domains {
             let machine = LibvirtHypervisor::pci_assignment(domain, "qemu:///system").unwrap();
             if machine.devices.iter().any(|device| device.managed) {
-                let refused = LibvirtHypervisor::refuse_gpu_start(&conn, domain)
+                let uri = conn.uri().unwrap_or_default();
+                let refused = LibvirtHypervisor::pci_assignment(domain, &uri)
+                    .and_then(|machine| gpu::passthrough::require_startable_definition(&machine))
                     .expect_err("libvirt would detach a host device");
                 assert!(matches!(refused, Error::GpuRefused(_)), "{refused}");
+                // Start with GPU must not fail here after it moved the GPU.
+                gpu::passthrough::require_switchable(&machine).unwrap();
             }
         }
     }

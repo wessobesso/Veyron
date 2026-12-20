@@ -18,6 +18,9 @@ pub struct AppPreferences {
     pub console_host_key: String,
     #[serde(default = "default_console_scale")]
     pub console_scale: String,
+    /// Folder of DynamicGPU. Empty means that Veyron searches for it.
+    #[serde(default)]
+    pub dynamicgpu_path: String,
 }
 
 fn default_console_host_key() -> String {
@@ -37,6 +40,7 @@ impl Default for AppPreferences {
             large_text: false,
             console_host_key: "right-ctrl".into(),
             console_scale: "fit".into(),
+            dynamicgpu_path: String::new(),
         }
     }
 }
@@ -147,10 +151,21 @@ pub(crate) mod tests {
                 large_text: true,
                 console_host_key: "right-ctrl".into(),
                 console_scale: "fit".into(),
+                dynamicgpu_path: "/opt/DynamicGPU".into(),
             };
             save_preferences(&prefs).unwrap();
             assert_eq!(load_preferences(), prefs);
         });
+    }
+
+    #[test]
+    fn preferences_of_older_versions_are_kept() {
+        let prefs: AppPreferences = serde_json::from_str(
+            r#"{"theme":"dark","connection":"system","compact_ui":true,"large_text":false}"#,
+        )
+        .unwrap();
+        assert_eq!(prefs.theme, "dark");
+        assert_eq!(prefs.dynamicgpu_path, "");
     }
 
     #[test]
@@ -162,6 +177,7 @@ pub(crate) mod tests {
             large_text: false,
             console_host_key: "unknown".into(),
             console_scale: "stretch".into(),
+            dynamicgpu_path: String::new(),
         }
         .normalized();
         assert_eq!(prefs.theme, "system");

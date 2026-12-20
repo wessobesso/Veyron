@@ -18,6 +18,8 @@ import {
     SectionTitle,
     StatusDot,
     VmRow,
+    NotificationBanner,
+    StatusLink,
 } from "widgets.slint";
 
 export component AppWindow inherits Window {
@@ -60,6 +62,9 @@ export component AppWindow inherits Window {
     in property <bool> create-enabled: false;
     in property <bool> settings-enabled: false;
     in property <bool> start-enabled: false;
+    // The selected machine needs its GPU from DynamicGPU first.
+    in property <bool> starts-with-gpu: false;
+    in property <bool> start-with-gpu-enabled: false;
     in property <bool> pause-enabled: false;
     in property <bool> resume-enabled: false;
     in property <bool> shutdown-enabled: false;
@@ -84,6 +89,7 @@ export component AppWindow inherits Window {
     in-out property <int> filter-index: 0;
     in property <string> notification-text: "";
     in property <string> notification-kind: "";
+    in property <int> error-count: 0;
     in property <string> privilege-hint: "";
     in property <bool> reconnect-enabled: true;
     in property <bool> compact-ui: false;
@@ -101,6 +107,8 @@ export component AppWindow inherits Window {
     callback open-network();
     callback open-gpus();
     callback start-requested();
+    callback start-with-gpu-requested();
+    callback open-dynamicgpu-settings();
     callback pause-requested();
     callback resume-requested();
     callback shutdown-requested();
@@ -129,6 +137,7 @@ export component AppWindow inherits Window {
     callback filter-changed(int);
     callback move-selection(int);
     callback dismiss-notification();
+    callback open-notification();
     callback quit-app();
 
     changed theme-index => {
@@ -214,6 +223,11 @@ export component AppWindow inherits Window {
                 title: "Start";
                 enabled: root.start-enabled;
                 activated => { root.start-requested(); }
+            }
+            MenuItem {
+                title: "Start with GPU…";
+                enabled: root.start-with-gpu-enabled;
+                activated => { root.start-with-gpu-requested(); }
             }
             MenuItem {
                 title: "Pause";
@@ -433,6 +447,12 @@ export component AppWindow inherits Window {
                     enabled: root.start-enabled;
                     clicked => { root.start-requested(); }
                 }
+                if root.starts-with-gpu: Button {
+                    text: "Start with GPU…";
+                    enabled: root.start-with-gpu-enabled;
+                    accessible-label: "Review the GPU transfer and start the virtual machine";
+                    clicked => { root.start-with-gpu-requested(); }
+                }
                 Button {
                     text: "Pause";
                     enabled: root.pause-enabled;
@@ -489,29 +509,12 @@ export component AppWindow inherits Window {
             }
         }
 
-            if root.notification-text != "": Rectangle {
-                height: 36px;
-                background: root.notification-kind == "failure" ? #da3633.with-alpha(22%)
-                    : root.notification-kind == "warning" ? #d29922.with-alpha(25%)
-                    : root.notification-kind == "success" ? #2ea043.with-alpha(20%)
-                    : Palette.alternate-background;
-                HorizontalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    spacing: 8px;
-                    Text {
-                        text: root.notification-text;
-                        color: Palette.foreground;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                    }
-                    Button {
-                        text: "Dismiss";
-                        clicked => { root.dismiss-notification(); }
-                    }
-                }
-            }
+        if root.notification-text != "": NotificationBanner {
+            text: root.notification-text;
+            kind: root.notification-kind;
+            opened => { root.open-notification(); }
+            dismissed => { root.dismiss-notification(); }
+        }
 
         Rectangle {
             height: 1px;
@@ -897,12 +900,13 @@ export component AppWindow inherits Window {
                     overflow: elide;
                 }
 
-                Text {
+                if root.error-count > 0: StatusLink {
+                    text: root.error-count == 1 ? "1 error" : root.error-count + " errors";
+                    clicked => { root.open-operations(); }
+                }
+                StatusLink {
                     text: "DynamicGPU: " + root.dynamicgpu-status;
-                    color: Palette.foreground;
-                    opacity: 0.75;
-                    vertical-alignment: center;
-                    font-size: 12px;
+                    clicked => { root.open-dynamicgpu-settings(); }
                 }
             }
         }
