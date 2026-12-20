@@ -535,13 +535,13 @@ impl AppRuntime {
             chipset: config.chipset,
             firmware: config.firmware,
         };
-        let mut checks = passthrough::check_target(device, &target, &assignments);
+        let mut checks = passthrough::check_target(device, &target, &assignments, mode);
         match mode {
             AssignmentMode::Permanent => {
                 checks.extend(passthrough::check_gpu(&inventory, device, &assignments));
             }
             AssignmentMode::Runtime => {
-                checks.push(self.check_dynamicgpu(&inventory));
+                checks.push(self.check_dynamicgpu(&inventory, &device.passthrough_addresses()));
                 checks.extend(passthrough::check_runtime_gpu(&inventory, device));
             }
         }

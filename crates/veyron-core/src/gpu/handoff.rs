@@ -4,7 +4,7 @@
 //! result itself, and never reports a transfer that it could not verify.
 
 use crate::error::{Error, Result};
-use crate::gpu::device::{GpuDevice, GpuInventory, GpuRole};
+use crate::gpu::device::{GpuDevice, GpuInventory};
 use crate::gpu::journal::{
     RecordedFunction, TransferJournal, TransferLock, TransferRecord, TransferStage,
 };
@@ -156,13 +156,7 @@ impl AppRuntime {
         let connection = self.hypervisor_uri().unwrap_or_default();
         let assignments = self.vm_manager().pci_assignments()?;
         let machine = own_assignment(&assignments, id, &connection)?;
-        if machine.role != GpuRole::DynamicHandoff {
-            return Err(Error::GpuRefused(format!(
-                "{} is not set up for runtime switching",
-                config.name
-            )));
-        }
-        passthrough::require_startable_definition(machine)?;
+        passthrough::require_switchable(machine)?;
         let inventory = self.gpu_manager().inventory()?;
         let gpu = assigned_gpu(&inventory, machine)?;
         let target = GpuTarget {
@@ -173,7 +167,14 @@ impl AppRuntime {
             chipset: config.chipset,
             firmware: config.firmware,
         };
-        let mut checks = vec![self.check_dynamicgpu(&inventory)];
+        let mut checks = vec![self.check_dynamicgpu(&inventory, &gpu.passthrough_addresses())];
+        if machine.devices.iter().any(|device| device.managed) {
+            checks.push(Check::new(
+                "Definition",
+                Support::Supported,
+                "It was not made by Veyron and lets libvirt manage the GPU. That changes nothing, because the GPU is transferred before the start.",
+            ));
+        }
         match open {
             OpenTransfer::None => {}
             OpenTransfer::Running => checks.push(Check::blocking(
@@ -242,7 +243,7 @@ impl AppRuntime {
         }
         let devices = record.devices()?;
         let inventory = self.gpu_manager().inventory()?;
-        let mut checks = vec![self.check_dynamicgpu(&inventory)];
+        let mut checks = vec![self.check_dynamicgpu(&inventory, &devices)];
         // The definition may be gone, but a running machine always shows up.
         let assignments = self.vm_manager().pci_assignments()?;
         let running: Vec<&str> = assignments
@@ -293,7 +294,11 @@ impl AppRuntime {
         Ok(self.with_preflight(review))
     }
 
-    pub(crate) fn check_dynamicgpu(&self, inventory: &GpuInventory) -> Check {
+    pub(crate) fn check_dynamicgpu(
+        &self,
+        inventory: &GpuInventory,
+        devices: &[PciAddress],
+    ) -> Check {
         const TITLE: &str = "DynamicGPU";
         match self.dynamic_gpu().availability() {
             DynamicGpuAvailability::Connected(info) if info.simulated != inventory.simulated => {
@@ -303,10 +308,19 @@ impl AppRuntime {
                     "Simulated and real hardware must not be combined.",
                 )
             }
+            DynamicGpuAvailability::Connected(info)
+                if devices.iter().any(|device| !info.devices.contains(device)) =>
+            {
+                Check::blocking(
+                    TITLE,
+                    Support::Unsupported,
+                    "Its transfer scripts are made for another GPU.",
+                )
+            }
             DynamicGpuAvailability::Connected(info) => Check::new(
                 TITLE,
                 Support::Supported,
-                format!("Version {} can transfer GPUs.", info.version),
+                format!("Version {} can transfer this GPU.", info.version),
             ),
             other => Check::blocking(TITLE, Support::NeedsConfiguration, other.describe()),
         }
@@ -419,7 +433,8 @@ impl AppRuntime {
         let assignments = self.vm_manager().pci_assignments()?;
         let machine = own_assignment(&assignments, &review.vm_id, &review.connection)?;
         let inventory = self.gpu_manager().inventory()?;
-        passthrough::require_ready_to_start(&inventory, machine, &assignments)?;
+        passthrough::require_switchable(machine)?;
+        passthrough::require_ready(&inventory, machine, &assignments)?;
         self.vm_manager().start_vm(&review.vm_id)
     }
 
@@ -542,6 +557,17 @@ impl AppRuntime {
                 return Err(Error::GpuTransfer(format!(
                     "the transfer failed: {detail}. The GPU is with the host again, and {} was not started",
                     review.vm_name
+                )));
+            }
+            (TransferEnd::NotStarted { detail }, Ok(after))
+                if review.direction == TransferDirection::ToHost
+                    && has_passthrough_drivers(after, &review.devices) =>
+            {
+                // For example a cancelled password dialog. Nothing is unclear.
+                record.stage = TransferStage::WithGuest;
+                self.journal()?.store(record)?;
+                return Err(Error::GpuTransfer(format!(
+                    "the GPU was not returned: {detail}. It is ready for another attempt with Return GPU to host"
                 )));
             }
             (TransferEnd::RolledBack { detail }, Ok(after)) => format!(

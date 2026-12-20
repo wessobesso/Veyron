@@ -1,4 +1,9 @@
-//! Client for the `dynamicgpu integration` commands.
+//! Client for DynamicGPU.
+//!
+//! The scripts in `reports/r0` of DynamicGPU move the GPU between the host and
+//! `vfio-pci`. They contain every check, the recovery, and the verification.
+//! Veyron runs them unchanged and as root, and reads the milestones that they
+//! print. The `dynamicgpu` program itself only inspects the hardware.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -19,32 +24,167 @@ use veyron_core::integration::{
     TransferPreflight, TransferRequest,
 };
 
-const PROTOCOL: &str = "dynamicgpu-integration";
-const VERSION: u32 = 1;
 const PROGRAM: &str = "dynamicgpu";
-const PROGRAM_VARIABLE: &str = "VEYRON_DYNAMICGPU";
+const LOCATION_VARIABLE: &str = "VEYRON_DYNAMICGPU";
+/// Marks the test scripts. They run without root and never touch hardware.
+const SIMULATED: &str = "SIMULATED";
+/// The virtual machine of DynamicGPU talks to this service when it starts.
+const PROXY_UNIT: &str = "nvpcf-proxy.service";
 /// More than any valid answer. Protects against a program that never stops.
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 
+/// Runs as root, with the lock as standard input.
+///
+/// It runs exactly the reviewed script. The scripts refuse to run twice until
+/// somebody moved the files of the last run away, so this archives them.
+///
+/// The script has to stay a child of this shell. `pkexec` lets the kernel end
+/// this shell when the calling thread of Veyron ends, but not its children.
+const LAUNCHER: &str = r#"
+set -u
+script=$1 script_sum=$2 status=$3 status_sum=$4 unit=$5
+refuse() { echo "VEYRON_REFUSED $*"; exit 98; }
+code=$(cat -- "$script" && printf x) || refuse "the transfer script could not be read"
+code=${code%x}
+[ "$(printf %s "$code" | sha256sum | cut -d' ' -f1)" = "$script_sum" ] \
+    || refuse "the transfer script changed since the review"
+sum=none
+[ -e "$status" ] && sum=$(sha256sum <"$status" | cut -d' ' -f1)
+[ "$sum" = "$status_sum" ] || refuse "DynamicGPU ran again since the review"
+if [ "$sum" != none ]; then
+    archive=$(mktemp -d "${status%/*}/archive-veyron-$(date +%Y%m%dT%H%M%S)-XXXX") \
+        && chmod 755 "$archive" && mv -- "$status" "$archive/" \
+        || refuse "the files of the last run could not be archived"
+    [ ! -e "${status%.status}.log" ] || mv -- "${status%.status}.log" "$archive/"
+fi
+HOST_USER=$(id -nu "${PKEXEC_UID:-$(id -u)}") || refuse "the desktop user is not known"
+export HOST_USER
+bash -c "$code" "$script"
+rc=$?
+if [ "$rc" -eq 0 ] && [ -n "$unit" ] && systemctl cat "$unit" >/dev/null 2>&1; then
+    systemctl start "$unit" || echo "VEYRON_PROXY_FAILED"
+fi
+exit "$rc"
+"#;
+
+/// What is known about one direction of the transfer.
+struct Contract {
+    file: &'static str,
+    /// Nothing was changed before this milestone.
+    first_change: &'static str,
+    /// Printed only after the script verified its result.
+    passed: &'static str,
+}
+
+const fn contract(direction: TransferDirection) -> Contract {
+    match direction {
+        TransferDirection::ToGuest => Contract {
+            file: "reports/r0/_run_nvidia_to_vfio_once.sh",
+            first_change: "PHASE=OVERRIDES_VFIO",
+            passed: "TO_VFIO_PASS",
+        },
+        TransferDirection::ToHost => Contract {
+            file: "reports/r0/_run_vfio_to_nvidia_once.sh",
+            first_change: "PHASE=RESTORE_PRE_OK",
+            passed: "RESTORE_PASS",
+        },
+    }
+}
+
+/// A transfer script and the values that it contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Interface {
-    None,
-    /// Only `diagnostics`. This DynamicGPU cannot transfer anything.
-    Diagnostics(PathBuf),
-    Contract(PathBuf),
+struct Script {
+    path: PathBuf,
+    devices: Vec<PciAddress>,
+    /// Written by the script. Its presence stops the next run.
+    status: PathBuf,
+}
+
+impl Script {
+    fn read(root: &Path, direction: TransferDirection) -> std::result::Result<Self, String> {
+        let contract = contract(direction);
+        let path = root.join(contract.file);
+        let shown = path.display();
+        require_trusted(&path)?;
+        let text = fs::read_to_string(&path).map_err(|error| format!("{shown}: {error}"))?;
+        let value = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                .map(|value| value.trim().trim_matches(['\'', '"']))
+                .filter(|value| !value.is_empty() && !value.contains(['$', '`', ' ']))
+                .ok_or_else(|| format!("{shown} has no fixed {name}. This Veyron does not know it"))
+        };
+        for mark in [contract.first_change, contract.passed] {
+            if !text.contains(mark) {
+                return Err(format!(
+                    "{shown} has no {mark}. This Veyron does not know it"
+                ));
+            }
+        }
+        let devices = ["GPU", "AUD"]
+            .into_iter()
+            .map(|name| PciAddress::parse(value(name)?).map_err(|error| error.to_string()))
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        let folder = Path::new(value("LOG_DIR")?);
+        let run = value("RUN_ID")?;
+        if !folder.is_absolute() || run.contains('/') {
+            return Err(format!("{shown} has an unexpected log folder"));
+        }
+        let status = folder.join(format!("{run}.status"));
+        Ok(Self {
+            devices,
+            status,
+            path,
+        })
+    }
+
+    /// Whether the files of the last run may be archived, and what it was.
+    fn last_run(&self, direction: TransferDirection) -> std::result::Result<String, String> {
+        let text = match fs::read_to_string(&self.status) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok("The script has no earlier run.".into())
+            }
+            Err(error) => return Err(format!("{}: {error}", self.status.display())),
+        };
+        let exit = text.lines().find_map(|line| line.strip_prefix("EXIT="));
+        let changed = text
+            .lines()
+            .any(|line| line.trim() == contract(direction).first_change);
+        match exit {
+            Some("0") => Ok("The last run succeeded. Its files will be archived.".into()),
+            Some(_) if !changed => {
+                Ok("The last run stopped before any change. Its files will be archived.".into())
+            }
+            _ => Err(format!(
+                "The last run did not finish correctly ({}). Review it, then move {} and its log away as root.",
+                exit.map_or("no exit code".into(), |code| format!("exit code {}", clean(code))),
+                self.status.display()
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Scripts {
+    to_guest: Script,
+    to_host: Script,
+    simulated: bool,
 }
 
 #[derive(Debug)]
 struct State {
     availability: DynamicGpuAvailability,
-    interface: Interface,
+    scripts: Option<Scripts>,
+    /// The program that inspects the hardware.
+    inspector: Option<PathBuf>,
 }
 
-/// Runs DynamicGPU as a separate program, never as root.
+/// Runs DynamicGPU as a separate program.
 #[derive(Debug)]
 pub struct DynamicGpuProgram {
-    /// Overrides the search in the environment.
-    program: Option<PathBuf>,
+    /// Overrides the search.
+    location: Option<PathBuf>,
     environment: Vec<(String, String)>,
     read_timeout: Duration,
     transfer_timeout: Duration,
@@ -60,13 +200,14 @@ impl Default for DynamicGpuProgram {
 impl DynamicGpuProgram {
     pub fn new() -> Self {
         Self {
-            program: None,
+            location: None,
             environment: Vec::new(),
             read_timeout: Duration::from_secs(20),
-            transfer_timeout: Duration::from_secs(180),
+            transfer_timeout: Duration::from_secs(240),
             state: Mutex::new(State {
                 availability: DynamicGpuAvailability::Unchecked,
-                interface: Interface::None,
+                scripts: None,
+                inspector: None,
             }),
         }
     }
@@ -130,7 +271,7 @@ impl DynamicGpuProgram {
         }
     }
 
-    /// Run a contract command that answers with one JSON object.
+    /// Run a command that answers with one JSON object.
     fn ask<T: for<'a> Deserialize<'a>>(&self, program: &Path, arguments: &[String]) -> Result<T> {
         let (status, text) = self.read(program, arguments)?;
         if !status.success() {
@@ -144,121 +285,180 @@ impl DynamicGpuProgram {
         })
     }
 
-    fn contract_program(&self) -> Result<PathBuf> {
+    fn script(&self, direction: TransferDirection) -> Result<(Script, bool)> {
         let state = self.state();
-        match &state.interface {
-            Interface::Contract(program) if state.availability.is_usable() => Ok(program.clone()),
-            _ => Err(Error::DynamicGpuUnavailable(state.availability.describe())),
+        match &state.scripts {
+            Some(scripts) => Ok((
+                match direction {
+                    TransferDirection::ToGuest => scripts.to_guest.clone(),
+                    TransferDirection::ToHost => scripts.to_host.clone(),
+                },
+                scripts.simulated,
+            )),
+            None => Err(Error::DynamicGpuUnavailable(state.availability.describe())),
         }
+    }
+
+    fn hash(&self, path: &Path) -> Result<String> {
+        let (status, text) = self.read(
+            Path::new("/usr/bin/sha256sum"),
+            &["--".into(), path.display().to_string()],
+        )?;
+        text.split_whitespace()
+            .next()
+            .filter(|sum| status.success() && sum.len() == 64)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::DynamicGpuUnavailable(format!("{} could not be read", path.display()))
+            })
+    }
+
+    /// Identifies the reviewed script and the state of its last run.
+    fn token(&self, script: &Script) -> Result<String> {
+        let last = if script.status.exists() {
+            self.hash(&script.status)?
+        } else {
+            "none".into()
+        };
+        Ok(format!("{}-{last}", self.hash(&script.path)?))
     }
 
     fn look(&self) -> State {
-        let unavailable = |interface, reason: String| State {
-            availability: DynamicGpuAvailability::PresentUnconnected { reason },
-            interface,
-        };
-        let program = match self.find_program() {
-            Ok(Some(program)) => program,
-            Ok(None) => {
-                return State {
-                    availability: DynamicGpuAvailability::Absent {
-                        reason: format!(
-                            "DynamicGPU is optional and was not found in PATH or {PROGRAM_VARIABLE}"
-                        ),
-                    },
-                    interface: Interface::None,
-                }
-            }
-            Err(reason) => return unavailable(Interface::None, reason),
-        };
-        let name = program.display().to_string();
-        match self.ask::<Description>(&program, &["integration".into(), "describe".into()]) {
-            Ok(found) if found.protocol != PROTOCOL => unavailable(
-                Interface::None,
-                format!("{name} speaks an unknown protocol"),
-            ),
-            Ok(found) if found.version != VERSION => unavailable(
-                Interface::None,
-                format!(
-                    "DynamicGPU {} uses version {} of the interface, but this Veyron needs version {VERSION}. Update the older one.",
-                    clean(&found.dynamicgpu_version),
-                    found.version
-                ),
-            ),
-            Ok(found) if !found.live_transfer => unavailable(
-                Interface::Diagnostics(program),
-                format!(
-                    "DynamicGPU {} cannot transfer a GPU on this computer: {}",
-                    clean(&found.dynamicgpu_version),
-                    clean(&found.reason)
-                ),
-            ),
-            Ok(found) => State {
-                availability: DynamicGpuAvailability::Connected(DynamicGpuInfo {
-                    version: clean(&found.dynamicgpu_version),
-                    program: name,
-                    simulated: found.simulated,
-                }),
-                interface: Interface::Contract(program),
-            },
-            Err(error) => match self.diagnostics(&program) {
-                Ok(_) => unavailable(
-                    Interface::Diagnostics(program),
-                    format!(
-                        "The DynamicGPU at {name} can inspect GPUs but has no transfer interface, so runtime switching is not available."
-                    ),
-                ),
-                Err(_) => unavailable(
-                    Interface::None,
-                    format!("{name} is not a usable DynamicGPU: {error}"),
-                ),
-            },
-        }
-    }
-
-    fn find_program(&self) -> std::result::Result<Option<PathBuf>, String> {
-        let chosen = self.program.clone().or_else(|| {
-            std::env::var_os(PROGRAM_VARIABLE)
+        let chosen = self.location.clone().or_else(|| {
+            std::env::var_os(LOCATION_VARIABLE)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         });
-        let candidate = match chosen {
-            Some(path) if !path.is_absolute() => {
-                return Err(format!("{PROGRAM_VARIABLE} needs an absolute path"))
+        let places = match chosen {
+            Some(place) if !place.is_absolute() => {
+                return State {
+                    availability: DynamicGpuAvailability::PresentUnconnected {
+                        reason: format!("{LOCATION_VARIABLE} needs an absolute path"),
+                    },
+                    scripts: None,
+                    inspector: None,
+                }
             }
-            Some(path) if !path.exists() => return Ok(None),
-            Some(path) => Some(path),
-            None => std::env::var_os("PATH").and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .filter(|folder| folder.is_absolute())
-                    .map(|folder| folder.join(PROGRAM))
-                    .find(|path| path.is_file())
-            }),
+            Some(place) => vec![place],
+            None => usual_places(),
         };
-        let Some(path) = candidate.and_then(|path| path.canonicalize().ok()) else {
-            return Ok(None);
+        let places: Vec<PathBuf> = places
+            .into_iter()
+            .filter_map(|place| place.canonicalize().ok())
+            .collect();
+        let to_guest = contract(TransferDirection::ToGuest).file;
+        let root = places
+            .iter()
+            .flat_map(|place| place.ancestors())
+            .find(|folder| folder.join(to_guest).is_file())
+            .map(Path::to_path_buf);
+        let inspector = places
+            .iter()
+            .cloned()
+            .chain(
+                root.iter()
+                    .map(|root| root.join("target/release").join(PROGRAM)),
+            )
+            .find(|path| path.is_file() && require_trusted(path).is_ok());
+        let Some(root) = root else {
+            let availability = match &inspector {
+                Some(program) => DynamicGpuAvailability::PresentUnconnected {
+                    reason: format!(
+                        "{} can inspect GPUs, but its transfer scripts were not found. Set {LOCATION_VARIABLE} to the folder of DynamicGPU.",
+                        program.display()
+                    ),
+                },
+                None => DynamicGpuAvailability::Absent {
+                    reason: format!(
+                        "DynamicGPU is optional and was not found. Set {LOCATION_VARIABLE} to its folder."
+                    ),
+                },
+            };
+            return State {
+                availability,
+                scripts: None,
+                inspector,
+            };
         };
-        let shown = path.display();
-        let facts = fs::metadata(&path).map_err(|error| format!("{shown}: {error}"))?;
-        let own = fs::metadata("/proc/self").map(|own| own.uid()).ok();
-        if !facts.is_file() || facts.mode() & 0o111 == 0 {
-            return Err(format!("{shown} is not a program"));
+        let simulated = root.join(SIMULATED).is_file();
+        let scripts = Script::read(&root, TransferDirection::ToGuest).and_then(|to_guest| {
+            let to_host = Script::read(&root, TransferDirection::ToHost)?;
+            if to_host.devices != to_guest.devices {
+                return Err("The two transfer scripts of DynamicGPU are for different GPUs".into());
+            }
+            if !simulated && !Path::new("/usr/bin/pkexec").exists() {
+                return Err("The transfer scripts need root, and pkexec is not installed".into());
+            }
+            Ok(Scripts {
+                to_guest,
+                to_host,
+                simulated,
+            })
+        });
+        match scripts {
+            Ok(scripts) => State {
+                availability: DynamicGpuAvailability::Connected(DynamicGpuInfo {
+                    version: version(&root),
+                    program: root.display().to_string(),
+                    devices: scripts.to_guest.devices.clone(),
+                    simulated,
+                }),
+                scripts: Some(scripts),
+                inspector,
+            },
+            Err(reason) => State {
+                availability: DynamicGpuAvailability::PresentUnconnected { reason },
+                scripts: None,
+                inspector,
+            },
         }
-        // Somebody else could replace what is about to control the GPU.
-        if facts.mode() & 0o002 != 0 || (facts.uid() != 0 && Some(facts.uid()) != own) {
-            return Err(format!(
-                "{shown} can be changed by other users, so Veyron does not run it"
-            ));
-        }
-        Ok(Some(path))
     }
+}
 
-    fn diagnostics(&self, program: &Path) -> Result<Diagnostics> {
-        self.ask(
-            program,
-            &["diagnostics".into(), "--format".into(), "json".into()],
-        )
+/// `PATH`, and the folders where a checkout of DynamicGPU usually is.
+fn usual_places() -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> = std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(PROGRAM))
+        .filter(|path| path.is_file())
+        .collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        places.extend(
+            ["DynamicGPU", "Documents/DynamicGPU", "Projects/DynamicGPU"]
+                .map(|folder| home.join(folder)),
+        );
     }
+    places
+}
+
+/// Nobody else may replace what is about to control the GPU.
+fn require_trusted(path: &Path) -> std::result::Result<(), String> {
+    let shown = path.display();
+    let facts = fs::metadata(path).map_err(|error| format!("{shown}: {error}"))?;
+    let own = fs::metadata("/proc/self").map(|own| own.uid()).ok();
+    if !facts.is_file() || facts.mode() & 0o111 == 0 {
+        return Err(format!("{shown} is not a program"));
+    }
+    if facts.mode() & 0o002 != 0 || (facts.uid() != 0 && Some(facts.uid()) != own) {
+        return Err(format!(
+            "{shown} can be changed by other users, so Veyron does not run it"
+        ));
+    }
+    Ok(())
+}
+
+fn version(root: &Path) -> String {
+    let read = |name: &str| fs::read_to_string(root.join(name)).ok();
+    read(SIMULATED)
+        .or_else(|| {
+            read("Cargo.toml")?
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("version = "))
+                .map(|value| value.trim_matches('"').to_string())
+        })
+        .map_or_else(|| "unknown".into(), |text| clean(&text))
 }
 
 impl DynamicGpuIntegration for DynamicGpuProgram {
@@ -274,71 +474,79 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
     }
 
     fn ownership(&self, devices: &[PciAddress]) -> Result<OwnershipReport> {
-        let interface = self.state().interface.clone();
-        match interface {
-            Interface::None => Err(Error::DynamicGpuUnavailable(self.availability().describe())),
-            Interface::Contract(program) => {
-                let status: Status = self.ask(&program, &arguments("status", None, devices))?;
-                Ok(OwnershipReport {
-                    owner: owner(&status.owner),
-                    detail: clean(&status.detail),
-                })
-            }
-            Interface::Diagnostics(program) => {
-                let report = self.diagnostics(&program)?;
-                let target = report
-                    .gpu_targets
-                    .into_iter()
-                    .find(|target| {
-                        PciAddress::parse(&target.address)
-                            .is_ok_and(|address| devices.contains(&address))
-                    })
-                    .ok_or_else(|| Error::NotFound("DynamicGPU does not list this GPU".into()))?;
-                Ok(OwnershipReport {
-                    owner: match target.owner.as_str() {
-                        "host_nvidia" | "host_nouveau" => ObservedGpuOwner::Host,
-                        "vfio" => ObservedGpuOwner::Guest,
-                        _ => ObservedGpuOwner::Unknown,
-                    },
-                    detail: format!(
-                        "driver {}",
-                        clean(target.driver.as_deref().unwrap_or("none"))
-                    ),
-                })
-            }
-        }
+        let program = self.state().inspector.clone().ok_or_else(|| {
+            Error::DynamicGpuUnavailable("the dynamicgpu program was not built".into())
+        })?;
+        let report: Diagnostics = self.ask(
+            &program,
+            &["diagnostics".into(), "--format".into(), "json".into()],
+        )?;
+        let target = report
+            .gpu_targets
+            .into_iter()
+            .find(|target| {
+                PciAddress::parse(&target.address).is_ok_and(|address| devices.contains(&address))
+            })
+            .ok_or_else(|| Error::NotFound("DynamicGPU does not list this GPU".into()))?;
+        Ok(OwnershipReport {
+            owner: match target.owner.as_str() {
+                "host_nvidia" | "host_nouveau" => ObservedGpuOwner::Host,
+                "vfio" => ObservedGpuOwner::Guest,
+                _ => ObservedGpuOwner::Unknown,
+            },
+            detail: format!(
+                "driver {}",
+                clean(target.driver.as_deref().unwrap_or("none"))
+            ),
+        })
     }
 
+    /// Most checks of DynamicGPU need root and run at the start of the
+    /// transfer. This reports what can be known before that.
     fn preflight(&self, request: &TransferRequest) -> Result<TransferPreflight> {
-        let program = self.contract_program()?;
-        let answer: Preflight = self.ask(
-            &program,
-            &arguments("preflight", Some(request.direction), &request.devices),
-        )?;
-        let checks: Vec<PreflightCheck> = answer
-            .checks
-            .into_iter()
-            .map(|check| PreflightCheck {
-                title: clean(&check.title),
-                result: match check.result.as_str() {
-                    "passed" => PreflightResult::Passed,
-                    "warning" => PreflightResult::Warning,
-                    // An unknown result is no permission.
-                    _ => PreflightResult::Failed,
+        let (script, _) = self.script(request.direction)?;
+        let check = |title: &str, result, detail: String| PreflightCheck {
+            title: title.into(),
+            result,
+            detail,
+        };
+        let same = same_devices(&script.devices, &request.devices);
+        let last = script.last_run(request.direction);
+        let allowed = same && last.is_ok();
+        let checks = vec![
+            check(
+                "Script",
+                PreflightResult::Passed,
+                format!(
+                    "{} runs unchanged and as root, after you authorize it.",
+                    script.path.display()
+                ),
+            ),
+            check(
+                "Devices",
+                if same {
+                    PreflightResult::Passed
+                } else {
+                    PreflightResult::Failed
                 },
-                detail: clean(&check.detail),
-            })
-            .collect();
-        let allowed = answer.passed
-            && checks
-                .iter()
-                .all(|check| check.result != PreflightResult::Failed);
-        Ok(TransferPreflight {
-            checks,
-            token: answer
-                .token
-                .filter(|token| allowed && !token.is_empty() && !token.contains('\0')),
-        })
+                format!("The script is made for {}.", list(&script.devices)),
+            ),
+            match last {
+                Ok(detail) => check("Last run", PreflightResult::Passed, detail),
+                Err(detail) => check("Last run", PreflightResult::Failed, detail),
+            },
+            check(
+                "Desktop, sound, and programs",
+                PreflightResult::Warning,
+                "DynamicGPU checks them after you authorize it. If one check fails, it stops before it changes anything. It also stops while any virtual machine runs.".into(),
+            ),
+        ];
+        let token = if allowed {
+            Some(self.token(&script)?)
+        } else {
+            None
+        };
+        Ok(TransferPreflight { checks, token })
     }
 
     fn transfer(
@@ -349,47 +557,68 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
         progress: &mut dyn FnMut(String),
     ) -> TransferEnd {
         let not_started = |detail: String| TransferEnd::NotStarted { detail };
-        let program = match self.contract_program() {
-            Ok(program) => program,
+        let (script, simulated) = match self.script(request.direction) {
+            Ok(script) => script,
             Err(error) => return not_started(error.to_string()),
+        };
+        if !same_devices(&script.devices, &request.devices) {
+            return not_started("the script is made for another GPU".into());
+        }
+        let Some((script_sum, status_sum)) = token.split_once('-') else {
+            return not_started("the review is not valid".into());
         };
         // Files, not pipes: DynamicGPU must be able to finish without Veyron.
         // Standard input carries the lock, so it stays taken until then.
-        let files = || -> std::io::Result<(File, File, File)> {
+        let files = || -> std::io::Result<(File, File, File, File)> {
             let output = File::create(lock.output_path())?;
-            Ok((lock.share()?, output, File::open(lock.output_path())?))
+            let errors = output.try_clone()?;
+            let reader = File::open(lock.output_path())?;
+            Ok((lock.share()?, output, errors, reader))
         };
-        let (held, output, mut reader) = match files() {
+        let (held, output, errors, mut reader) = match files() {
             Ok(files) => files,
             Err(error) => return not_started(format!("the output file failed: {error}")),
         };
-        let mut arguments = arguments("transfer", Some(request.direction), &request.devices);
-        arguments.extend([
-            "--token".into(),
-            token.into(),
-            "--operation".into(),
-            request.operation.clone(),
-        ]);
-        let mut child = match self
-            .command(&program)
-            .args(&arguments)
+        let mut command = if simulated {
+            self.command(Path::new("/usr/bin/bash"))
+        } else {
+            let mut command = self.command(Path::new("/usr/bin/pkexec"));
+            command.args(["--disable-internal-agent", "/usr/bin/bash"]);
+            command
+        };
+        let unit = match request.direction {
+            TransferDirection::ToGuest if !simulated => PROXY_UNIT,
+            _ => "",
+        };
+        command
+            .args(["-c", LAUNCHER, "veyron-transfer"])
+            .arg(&script.path)
+            .arg(script_sum)
+            .arg(&script.status)
+            .args([status_sum, unit])
             .stdin(Stdio::from(held))
             .stdout(Stdio::from(output))
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::from(errors));
+        if !simulated {
+            progress("Waiting for your authorization".into());
+        }
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return not_started(format!("DynamicGPU could not be run: {error}")),
         };
-        let deadline = Instant::now() + self.transfer_timeout;
-        let mut lines = Lines::default();
+        let mut report = Report::default();
+        // The time for the password does not count.
+        let mut deadline = None;
         let status = loop {
             // Ask first, so that output written before the end is not missed.
             let status = child.try_wait();
-            lines.read(&mut reader, progress);
+            report.read(&mut reader, progress);
+            if deadline.is_none() && !report.milestones.is_empty() {
+                deadline = Some(Instant::now() + self.transfer_timeout);
+            }
             match status {
                 Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
+                Ok(None) if deadline.is_none_or(|deadline| Instant::now() < deadline) => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 _ => {
@@ -407,53 +636,25 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
                 }
             }
         };
-        judge(lines.result, status, request.direction)
+        report.judge(status, request.direction)
     }
 }
 
-/// Only a complete and consistent report counts as a success.
-fn judge(
-    result: Option<TransferResult>,
-    status: ExitStatus,
-    direction: TransferDirection,
-) -> TransferEnd {
-    let Some(result) = result else {
-        return TransferEnd::Unknown {
-            detail: format!("DynamicGPU ended without a result ({status})"),
-        };
-    };
-    let detail = clean(&result.detail);
-    match result.outcome.as_str() {
-        "completed" if !status.success() => TransferEnd::Unknown {
-            detail: format!("DynamicGPU reported success but ended with {status}"),
-        },
-        "completed" if owner(&result.owner) != direction.owner() => TransferEnd::Unknown {
-            detail: format!(
-                "DynamicGPU reported success, but for the owner {}",
-                clean(&result.owner)
-            ),
-        },
-        "completed" if !result.usable => TransferEnd::Unknown {
-            detail: format!("the GPU moved but could not be verified as usable: {detail}"),
-        },
-        "completed" => TransferEnd::Completed { detail },
-        "rolled_back" if result.usable => TransferEnd::RolledBack { detail },
-        "rolled_back" => TransferEnd::Unknown {
-            detail: format!("the transfer was undone, but the GPU is not usable: {detail}"),
-        },
-        _ => TransferEnd::Unknown { detail },
-    }
-}
-
-/// Collects the JSON lines of a running transfer.
-#[derive(Default)]
-struct Lines {
+/// What a transfer script printed so far.
+#[derive(Debug, Default)]
+struct Report {
     position: u64,
     pending: Vec<u8>,
-    result: Option<TransferResult>,
+    milestones: Vec<String>,
+    /// The reason that DynamicGPU or the launcher gives for stopping.
+    stopped: Option<String>,
+    refused: bool,
+    passed: Vec<String>,
+    audio_returned: bool,
+    proxy_failed: bool,
 }
 
-impl Lines {
+impl Report {
     fn read(&mut self, file: &mut File, progress: &mut dyn FnMut(String)) {
         let left = OUTPUT_LIMIT.saturating_sub(self.position);
         if left == 0 || file.seek(SeekFrom::Start(self.position)).is_err() {
@@ -467,45 +668,116 @@ impl Lines {
         self.pending.extend(new);
         while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
-            match serde_json::from_slice::<Event>(&line) {
-                Ok(Event::Progress { step }) => progress(clean(&step)),
-                Ok(Event::Result(result)) => self.result = Some(result),
-                Ok(Event::Other) | Err(_) => {}
-            }
+            self.line(String::from_utf8_lossy(&line).trim_end(), progress);
         }
     }
-}
 
-fn arguments(
-    command: &str,
-    direction: Option<TransferDirection>,
-    devices: &[PciAddress],
-) -> Vec<String> {
-    let mut arguments = vec!["integration".to_string(), command.into()];
-    if let Some(direction) = direction {
-        arguments.push("--to".into());
-        arguments.push(
-            match direction {
-                TransferDirection::ToGuest => "guest",
-                TransferDirection::ToHost => "host",
+    fn line(&mut self, line: &str, progress: &mut dyn FnMut(String)) {
+        if let Some(rest) = line.strip_prefix("MILESTONE ") {
+            // "MILESTONE <time> PHASE=NAME details"
+            if let Some(phase) = rest.split_whitespace().nth(1) {
+                self.milestones.push(phase.to_string());
+                if let Some(step) = step(phase) {
+                    progress(step.into());
+                }
             }
-            .into(),
-        );
+        } else if let Some(rest) = line.strip_prefix("FATAL rc=") {
+            let reason = rest.split_once(": ").map_or(rest, |(_, reason)| reason);
+            self.stopped = Some(clean(reason));
+        } else if let Some(reason) = line
+            .strip_prefix("VEYRON_REFUSED ")
+            .or_else(|| line.strip_prefix("REFUSE: "))
+        {
+            self.refused = true;
+            self.stopped = Some(clean(reason));
+        } else if line == "VEYRON_PROXY_FAILED" {
+            self.proxy_failed = true;
+        } else if line == "RECOVERY: audio restore attempted; driver=snd_hda_intel" {
+            self.audio_returned = true;
+        } else if let Some(word) = line
+            .split([' ', ':'])
+            .next()
+            .filter(|word| word.ends_with("_PASS"))
+        {
+            self.passed.push(word.to_string());
+        }
     }
-    for device in devices {
-        arguments.push("--device".into());
-        arguments.push(device.to_string());
+
+    /// Only a verified and complete run counts as a success.
+    fn judge(&self, status: ExitStatus, direction: TransferDirection) -> TransferEnd {
+        let contract = contract(direction);
+        let reached = |phase: &str| self.milestones.iter().any(|item| item == phase);
+        let reason = self
+            .stopped
+            .clone()
+            .unwrap_or_else(|| format!("DynamicGPU ended without a result ({status})"));
+        if status.success() {
+            return if self.passed.iter().any(|word| word == contract.passed) {
+                TransferEnd::Completed {
+                    detail: if self.proxy_failed {
+                        format!("DynamicGPU verified the GPU and the desktop, but {PROXY_UNIT} did not start")
+                    } else {
+                        "DynamicGPU verified the GPU and the desktop".into()
+                    },
+                }
+            } else {
+                TransferEnd::Unknown { detail: reason }
+            };
+        }
+        if self.milestones.is_empty() {
+            let detail = match status.code() {
+                _ if self.refused => reason,
+                Some(126) => "the authorization was cancelled".into(),
+                Some(127) => "the authorization was not given".into(),
+                Some(_) => reason,
+                None => return TransferEnd::Unknown { detail: reason },
+            };
+            return TransferEnd::NotStarted { detail };
+        }
+        if self.stopped.is_some() && !reached(contract.first_change) {
+            return TransferEnd::NotStarted { detail: reason };
+        }
+        if direction == TransferDirection::ToGuest
+            && self.audio_returned
+            && !reached("PHASE=GPU_TO_VFIO")
+        {
+            return TransferEnd::RolledBack { detail: reason };
+        }
+        // The scripts use this code only for a driver change that hangs.
+        if status.code() == Some(2) {
+            return TransferEnd::Unknown {
+                detail: format!("{reason}. Save your work and restart the computer; another attempt cannot help"),
+            };
+        }
+        TransferEnd::Unknown { detail: reason }
     }
-    arguments
 }
 
-fn owner(text: &str) -> ObservedGpuOwner {
-    match text {
-        "host" => ObservedGpuOwner::Host,
-        "guest" => ObservedGpuOwner::Guest,
-        "transitioning" => ObservedGpuOwner::Transitioning,
-        _ => ObservedGpuOwner::Unknown,
-    }
+fn step(phase: &str) -> Option<&'static str> {
+    Some(match phase {
+        "PHASE=PRECHECKS" | "PHASE=RESTORE_START" => {
+            "DynamicGPU checks the desktop, sound, and programs"
+        }
+        "PHASE=VFIO_MODULES" => "Loading the passthrough driver",
+        "PHASE=AUD_TO_VFIO" => "Moving the audio function of the GPU",
+        "PHASE=GPU_TO_VFIO" => "Moving the GPU",
+        "PHASE=MID_VFIO_VERIFY" | "PHASE=AUD_HOST_OK" => "DynamicGPU verifies the result",
+        "PHASE=RESTORE_PRE_OK" => "Returning the GPU to its host driver",
+        "PHASE=GPU_HOST_OK" => "Returning the audio function of the GPU",
+        _ => return None,
+    })
+}
+
+fn same_devices(one: &[PciAddress], other: &[PciAddress]) -> bool {
+    one.len() == other.len() && one.iter().all(|device| other.contains(device))
+}
+
+fn list(devices: &[PciAddress]) -> String {
+    devices
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// Text from another program, safe to show in one line.
@@ -516,59 +788,6 @@ fn clean(text: &str) -> String {
         .take(400)
         .collect();
     text.trim().trim_end_matches('.').to_string()
-}
-
-#[derive(Deserialize)]
-struct Description {
-    protocol: String,
-    version: u32,
-    dynamicgpu_version: String,
-    live_transfer: bool,
-    #[serde(default)]
-    reason: String,
-    simulated: bool,
-}
-
-#[derive(Deserialize)]
-struct Status {
-    owner: String,
-    #[serde(default)]
-    detail: String,
-}
-
-#[derive(Deserialize)]
-struct Preflight {
-    passed: bool,
-    token: Option<String>,
-    checks: Vec<Check>,
-}
-
-#[derive(Deserialize)]
-struct Check {
-    title: String,
-    result: String,
-    #[serde(default)]
-    detail: String,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-enum Event {
-    Progress {
-        step: String,
-    },
-    Result(TransferResult),
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct TransferResult {
-    outcome: String,
-    owner: String,
-    usable: bool,
-    #[serde(default)]
-    detail: String,
 }
 
 /// The part of `diagnostics --format json` that shows the owner.
@@ -585,209 +804,5 @@ struct DiagnosticTarget {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use veyron_core::gpu::journal::TransferJournal;
-
-    fn simulated(scenario: &str) -> DynamicGpuProgram {
-        DynamicGpuProgram {
-            program: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("simulation/dynamicgpu")),
-            environment: vec![
-                ("SIMULATION".into(), scenario.into()),
-                // Never follow a folder from the environment of the tests.
-                ("VEYRON_GPU_TEST_ROOT".into(), String::new()),
-            ],
-            read_timeout: Duration::from_secs(5),
-            ..DynamicGpuProgram::new()
-        }
-    }
-
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            Self(std::env::temp_dir().join(format!(
-                "veyron-ipc-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            )))
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn request(direction: TransferDirection) -> TransferRequest {
-        TransferRequest {
-            operation: "test".into(),
-            direction,
-            devices: vec![
-                PciAddress::new(0, 0xe2, 0, 0),
-                PciAddress::new(0, 0xe2, 0, 1),
-            ],
-        }
-    }
-
-    fn transfer(scenario: &str) -> (TransferEnd, Vec<String>) {
-        let program = simulated(scenario);
-        assert!(program.probe().is_usable());
-        let folder = Folder::new();
-        let lock = TransferJournal::new(&folder.0).lock().unwrap();
-        let mut steps = Vec::new();
-        let end = program.transfer(
-            &request(TransferDirection::ToGuest),
-            "simulated-guest",
-            &lock,
-            &mut |step| steps.push(step),
-        );
-        (end, steps)
-    }
-
-    #[test]
-    fn a_missing_program_is_absent() {
-        let program = DynamicGpuProgram {
-            program: Some("/nonexistent/dynamicgpu".into()),
-            ..DynamicGpuProgram::new()
-        };
-        assert_eq!(program.availability(), DynamicGpuAvailability::Unchecked);
-        assert!(matches!(
-            program.probe(),
-            DynamicGpuAvailability::Absent { .. }
-        ));
-        assert!(program
-            .preflight(&request(TransferDirection::ToGuest))
-            .is_err());
-    }
-
-    #[test]
-    fn todays_dynamicgpu_is_read_only() {
-        let program = simulated("legacy");
-        let found = program.probe();
-        assert!(!found.is_usable());
-        assert!(found.describe().contains("no transfer interface"));
-        let report = program
-            .ownership(&request(TransferDirection::ToGuest).devices)
-            .unwrap();
-        assert_eq!(report.owner, ObservedGpuOwner::Host);
-        assert!(program
-            .preflight(&request(TransferDirection::ToGuest))
-            .is_err());
-        // Even a caller that ignores the preflight starts nothing.
-        let folder = Folder::new();
-        let lock = TransferJournal::new(&folder.0).lock().unwrap();
-        let end = program.transfer(
-            &request(TransferDirection::ToGuest),
-            "t",
-            &lock,
-            &mut |_| {},
-        );
-        assert!(matches!(end, TransferEnd::NotStarted { .. }));
-        assert!(!lock.output_path().exists());
-    }
-
-    #[test]
-    fn unusable_versions_and_programs_are_explained() {
-        for (scenario, expected) in [
-            ("newer", "version 2"),
-            ("unsupported", "cannot release this GPU"),
-            ("garbage", "not a usable DynamicGPU"),
-        ] {
-            let found = simulated(scenario).probe();
-            assert!(!found.is_usable());
-            assert!(found.describe().contains(expected), "{}", found.describe());
-        }
-        let slow = DynamicGpuProgram {
-            read_timeout: Duration::from_millis(200),
-            ..simulated("hang-reads")
-        };
-        assert!(slow.probe().describe().contains("did not answer"));
-    }
-
-    #[test]
-    fn a_program_that_others_can_change_is_not_run() {
-        let folder = Folder::new();
-        fs::create_dir_all(&folder.0).unwrap();
-        let path = folder.0.join("dynamicgpu");
-        fs::write(&path, "#!/bin/sh\ntouch ran\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
-        let program = DynamicGpuProgram {
-            program: Some(path),
-            ..DynamicGpuProgram::new()
-        };
-        assert!(program.probe().describe().contains("other users"));
-    }
-
-    #[test]
-    fn preflight_needs_a_consistent_permission() {
-        let token = |scenario: &str| {
-            let program = simulated(scenario);
-            program.probe();
-            program.preflight(&request(TransferDirection::ToGuest))
-        };
-        assert_eq!(token("").unwrap().token.as_deref(), Some("simulated-guest"));
-        assert_eq!(token("preflight-fails").unwrap().token, None);
-        assert_eq!(token("preflight-contradicts").unwrap().token, None);
-        assert!(token("preflight-crashes").is_err());
-    }
-
-    #[test]
-    fn a_transfer_reports_progress_and_its_end() {
-        let (end, steps) = transfer("");
-        assert!(matches!(end, TransferEnd::Completed { .. }));
-        assert_eq!(steps, ["Releasing the GPU", "Binding the new driver"]);
-        assert!(matches!(
-            transfer("rolls-back").0,
-            TransferEnd::RolledBack { .. }
-        ));
-        for scenario in [
-            "rollback-fails",
-            "crashes",
-            "silent",
-            "unusable",
-            "wrong-exit",
-        ] {
-            let (end, _) = transfer(scenario);
-            assert!(
-                matches!(end, TransferEnd::Unknown { .. }),
-                "{scenario}: {end:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_slow_transfer_is_never_ended_and_keeps_the_lock() {
-        let mut program = simulated("");
-        program.transfer_timeout = Duration::from_millis(150);
-        program
-            .environment
-            .push(("SIMULATION_DELAY".into(), "1.5".into()));
-        program.probe();
-        let folder = Folder::new();
-        let journal = TransferJournal::new(&folder.0);
-        let lock = journal.lock().unwrap();
-        let output = lock.output_path().to_path_buf();
-        let end = program.transfer(
-            &request(TransferDirection::ToGuest),
-            "simulated-guest",
-            &lock,
-            &mut |_| {},
-        );
-        assert!(matches!(end, TransferEnd::StillRunning { .. }));
-        // As if Veyron had ended: only the process holds the lock now.
-        drop(lock);
-        assert!(journal.is_locked().unwrap());
-        assert!(journal.lock().is_err());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while journal.is_locked().unwrap() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(fs::read_to_string(output).unwrap().contains("completed"));
-    }
-}
+#[path = "tests.rs"]
+mod tests;

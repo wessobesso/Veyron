@@ -12,7 +12,7 @@ pub enum DynamicGpuAvailability {
     Absent { reason: String },
     /// DynamicGPU is installed but cannot transfer a GPU for Veyron.
     PresentUnconnected { reason: String },
-    /// DynamicGPU speaks the contract and can transfer GPUs on this computer.
+    /// DynamicGPU has its transfer scripts, and Veyron knows them.
     Connected(DynamicGpuInfo),
 }
 
@@ -20,6 +20,8 @@ pub enum DynamicGpuAvailability {
 pub struct DynamicGpuInfo {
     pub version: String,
     pub program: String,
+    /// The functions of the one GPU that it can transfer.
+    pub devices: Vec<PciAddress>,
     /// A test program that never touches hardware.
     pub simulated: bool,
 }

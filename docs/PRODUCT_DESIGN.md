@@ -161,7 +161,7 @@ The UI treats DynamicGPU as an optional capability:
 
 - If DynamicGPU is absent, the manager still lists VMs, creates VMs, and can configure permanent passthrough.
 - The GPUs window shows whether runtime switching is available, why not, who owns the GPU according to DynamicGPU, and whether a transfer is open.
-- The row with **Assign for runtime switching**, **Start with GPU**, and **Return GPU to host** appears only if DynamicGPU can transfer, a VM is set up for it, or a GPU is still away.
+- The row with **Assign for runtime switching**, **Start with GPU**, and **Return GPU to host** appears only if DynamicGPU can transfer or a GPU is still away.
 - The main **Start** refuses such a VM and names the GPUs window. A transfer always needs its own confirmation.
 - The user sees each step while it runs. A result is called successful only after Veyron checked the drivers. Nothing claims that the guest can use the GPU.
 - Permanent passthrough never routes through DynamicGPU controls.

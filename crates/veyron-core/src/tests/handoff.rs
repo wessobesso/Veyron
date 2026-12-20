@@ -137,6 +137,8 @@ enum Fault {
     Hangs,
     BlanksDisplay,
     ReturnFails,
+    /// The password dialog for the return was cancelled.
+    ReturnCancelled,
 }
 
 struct Transfers {
@@ -154,6 +156,7 @@ impl DynamicGpuIntegration for Transfers {
             _ => DynamicGpuAvailability::Connected(DynamicGpuInfo {
                 version: "1".into(),
                 program: "test".into(),
+                devices: addresses(),
                 simulated: false,
             }),
         }
@@ -212,6 +215,7 @@ impl DynamicGpuIntegration for Transfers {
             Fault::BlanksDisplay => {
                 self.host.lock().unwrap().gpus[0].outputs[0].enabled = false;
             }
+            Fault::ReturnCancelled if !to_guest => return TransferEnd::NotStarted { detail },
             Fault::ReturnFails if !to_guest => return TransferEnd::Unknown { detail },
             _ => {}
         }
@@ -368,10 +372,11 @@ fn reviews_refuse_before_anything_moves() {
     refuse(&setup(Fault::PreflightFails), "driver in use");
 
     let other = setup_with(Fault::None, |vms| {
-        vms.assignments
-            .push(machine("other", GpuRole::PermanentPassthrough));
+        let mut other = machine("other", GpuRole::PermanentPassthrough);
+        other.state = vm::VmPowerState::Running;
+        vms.assignments.push(other);
     });
-    refuse(&other, "Already assigned to other");
+    refuse(&other, "other uses this GPU");
 
     let busy = setup(Fault::None);
     busy.host.lock().unwrap().gpus[1].processes = vec![GpuProcess {
@@ -568,4 +573,40 @@ fn permanent_and_runtime_modes_do_not_mix() {
         .checks
         .iter()
         .any(|check| check.blocks && check.title == "DynamicGPU"));
+}
+
+#[test]
+fn a_definition_that_veyron_did_not_write_can_switch() {
+    let foreign = |id: &str| {
+        let mut machine = machine(id, GpuRole::PermanentPassthrough);
+        machine.saved_by_veyron = false;
+        machine
+            .devices
+            .iter_mut()
+            .for_each(|item| item.managed = true);
+        machine
+    };
+    // Several powered off machines may have the same GPU.
+    let test = setup_with(Fault::None, |vms| {
+        vms.assignments = vec![foreign("mem-1"), foreign("other")];
+    });
+    test.start().unwrap();
+    assert!(test.running());
+    assert_eq!(drivers(&test.host), GUEST);
+    assert_eq!(test.transfers(), 1);
+}
+
+#[test]
+fn a_cancelled_return_can_be_repeated() {
+    let test = setup_with(Fault::ReturnCancelled, |vms| vms.start_fails = true);
+    let error = test.start().unwrap_err().to_string();
+    assert!(error.contains("ready for another attempt"), "{error}");
+    assert!(matches!(
+        test.runtime.open_transfer(),
+        OpenTransfer::WithGuest(_)
+    ));
+    assert_eq!(drivers(&test.host), GUEST);
+    *test.fault.lock().unwrap() = Fault::None;
+    test.runtime.return_gpu(&mut |_| {}).unwrap();
+    assert_eq!(drivers(&test.host), HOST);
 }

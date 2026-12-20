@@ -751,16 +751,16 @@ impl GpuManagerWindow {
         window.set_assign_enabled(machine.is_some() && selected.is_some());
         window.set_remove_enabled(offline && removable);
         let usable = loaded.dynamicgpu.is_usable();
-        let switching = assignment.is_some_and(|item| item.role == GpuRole::DynamicHandoff);
+        let switching = assignment.is_some_and(VmPciAssignment::is_switchable);
         let away = matches!(
             loaded.open,
             OpenTransfer::WithGuest(_) | OpenTransfer::Attention(_)
         );
-        window.set_runtime_visible(usable || switching || away);
+        window.set_runtime_visible(usable || away);
         window.set_runtime_assign_enabled(
             usable && offline && assignment.is_none() && selected.is_some(),
         );
-        window.set_runtime_start_enabled(offline && switching && removable && !away);
+        window.set_runtime_start_enabled(offline && switching && usable && !away);
         window.set_runtime_return_enabled(away);
         window.set_machine_hint(
             machine_hint(machine, assignment, &loaded.uri, loaded.machines.len()).into(),
@@ -858,7 +858,7 @@ fn transfer_texts(review: &HandoffReview) -> ReviewTexts {
         ReviewTexts {
             heading: format!("Transfer GPU {gpu} and start {name}?"),
             summary: format!(
-                "DynamicGPU takes the GPU from the host, and Veyron checks the result before it starts {name}. When {name} stops while Veyron is open, the GPU returns to the host. Save your work first: a driver problem during the transfer can require a restart of the computer."
+                "DynamicGPU takes the GPU from the host as root, after you authorize it. Veyron checks the result before it starts {name}. When {name} stops while Veyron is open, the GPU returns to the host, which needs your authorization again. Save your work first: a driver problem during the transfer can require a restart of the computer."
             ),
             acknowledgement: "The host may lose this GPU until it is returned".into(),
             confirm: "Transfer and Start".into(),
@@ -867,7 +867,7 @@ fn transfer_texts(review: &HandoffReview) -> ReviewTexts {
         ReviewTexts {
             heading: format!("Return GPU {gpu} to the host?"),
             summary:
-                "DynamicGPU gives the GPU back to its host drivers, and Veyron checks the result."
+                "DynamicGPU gives the GPU back to its host drivers as root, after you authorize it. Veyron checks the result."
                     .into(),
             acknowledgement: format!("{name} does not need this GPU any more"),
             confirm: "Return GPU".into(),
@@ -1042,7 +1042,7 @@ fn assignment_state(gpu: &GpuDevice, machine: &VmPciAssignment) -> &'static str 
     } else if running {
         "In the definition of this running machine. Veyron does not know whether the guest can use it."
     } else if machine.devices.iter().any(|device| device.managed) {
-        "Set up outside Veyron. libvirt would take the GPU from the host at start, so Veyron does not start this machine."
+        "Set up outside Veyron. The ordinary start is refused, because libvirt would take the GPU from the host. With DynamicGPU, Start with GPU transfers it first."
     } else if gpu.is_ready_for_passthrough() {
         "Saved. vfio-pci has the GPU, but passthrough is not tested."
     } else {
@@ -1169,7 +1169,7 @@ fn machine_hint(
             format!("{name} already has a GPU assignment, which can be removed.")
         }
         Some(_) => format!(
-            "{name} has host devices that were not assigned by Veyron. Veyron does not change them."
+            "{name} has host devices that were not assigned by Veyron. Veyron does not change its definition. With DynamicGPU, Start with GPU can start it."
         ),
         None => {
             format!("The review shows every check and the exact change before {name} is changed.")

@@ -97,6 +97,14 @@ pub struct VmPciAssignment {
 }
 
 impl VmPciAssignment {
+    /// Whether the machine can start with a GPU that DynamicGPU transfers.
+    /// Permanent passthrough of Veyron never uses DynamicGPU.
+    pub fn is_switchable(&self) -> bool {
+        (self.role == GpuRole::DynamicHandoff || !self.saved_by_veyron)
+            && !self.devices.is_empty()
+            && self.devices.iter().all(|device| device.in_definition)
+    }
+
     pub fn uses(&self, gpu: &GpuDevice) -> bool {
         let functions = gpu.passthrough_addresses();
         self.devices
@@ -226,7 +234,7 @@ pub(crate) fn check_transfer_target(
     assignments: &PciAssignments,
 ) -> Vec<Check> {
     let mut checks = vec![
-        check_conflict(gpu, target, assignments),
+        check_running_conflict(gpu, target, assignments),
         check_power(target),
     ];
     // A machine that cannot be seen could be running with this GPU.
@@ -291,11 +299,15 @@ pub fn check_target(
     gpu: &GpuDevice,
     target: &GpuTarget,
     assignments: &PciAssignments,
+    mode: AssignmentMode,
 ) -> Vec<Check> {
     let own = |machine: &&VmPciAssignment| {
         machine.vm_id == target.vm_id && machine.connection == target.connection
     };
-    let mut checks = vec![check_conflict(gpu, target, assignments)];
+    let mut checks = vec![match mode {
+        AssignmentMode::Permanent => check_conflict(gpu, target, assignments),
+        AssignmentMode::Runtime => check_running_conflict(gpu, target, assignments),
+    }];
     let occupied = assignments.machines.iter().find(own).filter(|machine| {
         machine.role == GpuRole::DynamicHandoff
             || machine.devices.iter().any(|device| device.in_definition)
@@ -359,6 +371,49 @@ fn check_conflict(gpu: &GpuDevice, target: &GpuTarget, assignments: &PciAssignme
                 "Already assigned to {}. A GPU can belong to one virtual machine.",
                 others.join(", ")
             ),
+        )
+    }
+}
+
+/// With runtime switching several definitions may contain the GPU, but only one
+/// machine may use it at a time.
+fn check_running_conflict(
+    gpu: &GpuDevice,
+    target: &GpuTarget,
+    assignments: &PciAssignments,
+) -> Check {
+    let (off, on): (Vec<_>, Vec<_>) = assignments
+        .machines
+        .iter()
+        .filter(|machine| {
+            (&machine.vm_id, &machine.connection) != (&target.vm_id, &target.connection)
+                && machine.uses(gpu)
+        })
+        .partition(|machine| machine.state == VmPowerState::ShutOff);
+    let names = |machines: &[&VmPciAssignment]| {
+        machines
+            .iter()
+            .map(|machine| machine.vm_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !on.is_empty() {
+        Check::blocking(
+            "Assignment",
+            Support::Unsupported,
+            format!("{} uses this GPU and is not powered off.", names(&on)),
+        )
+    } else if !off.is_empty() {
+        Check::new(
+            "Assignment",
+            Support::Supported,
+            format!("{} also has this GPU, but is powered off.", names(&off)),
+        )
+    } else {
+        Check::new(
+            "Assignment",
+            Support::Supported,
+            "No other virtual machine that Veyron can see uses this GPU.",
         )
     }
 }
@@ -715,8 +770,17 @@ pub fn require_ready_to_start(
     machine: &VmPciAssignment,
     assignments: &PciAssignments,
 ) -> Result<()> {
-    let refuse = |reason: String| Err(Error::GpuRefused(reason));
     require_startable_definition(machine)?;
+    require_ready(inventory, machine, assignments)
+}
+
+/// The part of the start check that needs only the host.
+pub(crate) fn require_ready(
+    inventory: &GpuInventory,
+    machine: &VmPciAssignment,
+    assignments: &PciAssignments,
+) -> Result<()> {
+    let refuse = |reason: String| Err(Error::GpuRefused(reason));
     if inventory.simulated && !machine.devices.is_empty() {
         return refuse("simulated hardware cannot be used to start a virtual machine".into());
     }
@@ -776,6 +840,22 @@ pub fn require_ready_to_start(
     Ok(())
 }
 
+/// Refuse a machine that cannot receive its GPU through DynamicGPU.
+///
+/// A definition that Veyron did not write is allowed here, also if libvirt
+/// manages the device: the GPU is on the passthrough driver before the start,
+/// so libvirt finds nothing to take from the host.
+pub(crate) fn require_switchable(machine: &VmPciAssignment) -> Result<()> {
+    if machine.is_switchable() {
+        return Ok(());
+    }
+    require_startable_definition(machine)?;
+    Err(Error::GpuRefused(format!(
+        "{} is not set up for runtime switching",
+        machine.vm_name
+    )))
+}
+
 /// The part of the start check that needs only the definition.
 pub fn require_startable_definition(machine: &VmPciAssignment) -> Result<()> {
     if machine.role == GpuRole::DynamicHandoff && machine.devices.is_empty() {
@@ -790,7 +870,7 @@ pub fn require_startable_definition(machine: &VmPciAssignment) -> Result<()> {
     }
     if machine.devices.iter().any(|device| device.managed) {
         return Err(Error::GpuRefused(
-            "this definition tells libvirt to take a PCI device from its host driver, which can stop the host desktop; Veyron does not start it".into(),
+            "this definition tells libvirt to take a PCI device from its host driver, which can stop the host desktop; with DynamicGPU, use Start with GPU in the GPUs window".into(),
         ));
     }
     if !machine.devices.is_empty() && !machine.saved_by_veyron {
@@ -1017,7 +1097,7 @@ mod tests {
             machines: vec![other.clone()],
             unchecked: Vec::new(),
         };
-        let checks = check_target(&gpu, &target(), &used);
+        let checks = check_target(&gpu, &target(), &used, AssignmentMode::Permanent);
         let blocker = first_blocker(&checks).unwrap();
         assert!(blocker.detail.contains("windows (qemu:///session)"));
         // The same identifier on another connection is another machine.
@@ -1026,14 +1106,26 @@ mod tests {
             machines: vec![other],
             unchecked: Vec::new(),
         };
-        assert!(first_blocker(&check_target(&gpu, &target(), &used)).is_some());
+        assert!(first_blocker(&check_target(
+            &gpu,
+            &target(),
+            &used,
+            AssignmentMode::Permanent
+        ))
+        .is_some());
     }
 
     #[test]
     fn only_an_empty_powered_off_machine_can_receive_a_gpu() {
         let gpu = gpu("02", 12, "nvidia");
         let none = PciAssignments::default();
-        assert!(first_blocker(&check_target(&gpu, &target(), &none)).is_none());
+        assert!(first_blocker(&check_target(
+            &gpu,
+            &target(),
+            &none,
+            AssignmentMode::Permanent
+        ))
+        .is_none());
         for state in [
             VmPowerState::Running,
             VmPowerState::Paused,
@@ -1042,7 +1134,7 @@ mod tests {
             let mut busy = target();
             busy.state = state;
             assert_eq!(
-                first_blocker(&check_target(&gpu, &busy, &none))
+                first_blocker(&check_target(&gpu, &busy, &none, AssignmentMode::Permanent))
                     .unwrap()
                     .title,
                 "Power state"
@@ -1053,15 +1145,25 @@ mod tests {
             unchecked: Vec::new(),
         };
         assert_eq!(
-            first_blocker(&check_target(&gpu, &target(), &own))
-                .unwrap()
-                .title,
+            first_blocker(&check_target(
+                &gpu,
+                &target(),
+                &own,
+                AssignmentMode::Permanent
+            ))
+            .unwrap()
+            .title,
             "Existing devices"
         );
         let mut session = target();
         session.connection = "qemu:///session".into();
         assert_eq!(
-            overall(&check_target(&gpu, &session, &none)),
+            overall(&check_target(
+                &gpu,
+                &session,
+                &none,
+                AssignmentMode::Permanent
+            )),
             Support::NeedsConfiguration
         );
     }
