@@ -37,6 +37,6 @@ pkgbase = veyron
 	options = !lto
 	options = !debug
 	source = veyron-0.1.1.tar.gz::https://codeload.github.com/wessobesso/Veyron/tar.gz/refs/tags/v0.1.1
-	sha256sums = SKIP
+	sha256sums = 44c7a037215bf63588b36e6fd4031cef60378cf87137ccfccc1551e5498e44cf
 
 pkgname = veyron
