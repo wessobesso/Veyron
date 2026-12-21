@@ -30,8 +30,8 @@ optdepends=('swtpm: virtual TPM 2.0, needed by Windows 11 guests'
 install=veyron.install
 # The release profile already strips the binary and uses thin LTO.
 options=('!lto' '!debug')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+source=("$pkgname-$pkgver.tar.gz::https://codeload.github.com/wessobesso/Veyron/tar.gz/refs/tags/v$pkgver")
+sha256sums=('6bd600b87b0d4c82351921259b30723e6c473c52a45968ee83bf0b147b6d567e')
 
 _srcdir() {
   printf '%s' "$srcdir/Veyron-$pkgver"
