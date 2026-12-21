@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 
 use veyron_core::error::{Error, Result};
 use veyron_core::gpu::device::{
-    DisplayOutput, FunctionKind, GpuDevice, GpuInventory, GpuProcess, IommuState, PciFunction,
-    VfioState, VFIO_DRIVER,
+    DeviceNode, DisplayOutput, FunctionKind, GpuDevice, GpuInventory, GpuProcess, IommuState,
+    PciFunction, StartedProgram, VfioState, VFIO_DRIVER,
 };
 use veyron_core::gpu::GpuManager;
 use veyron_core::ids::PciAddress;
 use veyron_core::status::{BackendKind, BackendReadiness};
+
+use crate::programs::{self, Seen};
 
 /// GPU inventory of the running Linux host.
 #[derive(Debug)]
@@ -82,7 +84,7 @@ impl GpuManager for SysfsGpuManager {
         let isolated = devices
             .values()
             .any(|function| function.iommu_group.is_some());
-        let (processes, hidden_processes) = open_device_nodes(&self.root);
+        let (processes, hidden_processes) = read_processes(&self.root);
         let mut gpus = Vec::new();
         for (name, function) in &devices {
             if function.kind != FunctionKind::Display {
@@ -147,7 +149,8 @@ impl SysfsGpuManager {
                 group_neighbours.push(device);
             }
         }
-        let mut nodes = self.device_nodes(path, &gpu.address);
+        let gpu_nodes = self.device_nodes(path, &gpu.address);
+        let mut nodes = gpu_nodes.clone();
         for function in &functions {
             if function.kind == FunctionKind::Audio {
                 nodes.extend(sound_nodes(
@@ -168,6 +171,21 @@ impl SysfsGpuManager {
             functions,
             group_neighbours,
             outputs: outputs(path),
+            started: processes
+                .iter()
+                .filter(|process| process.marks.contains(&gpu.address.to_string()))
+                .map(|process| StartedProgram {
+                    pid: process.pid,
+                    name: process.name.clone(),
+                })
+                .collect(),
+            device_nodes: gpu_nodes
+                .iter()
+                .map(|node| DeviceNode {
+                    path: node.clone(),
+                    present: self.root.join(node.trim_start_matches('/')).exists(),
+                })
+                .collect(),
             processes: processes
                 .iter()
                 .filter_map(|process| {
@@ -424,15 +442,20 @@ fn size(bytes: u64) -> String {
     }
 }
 
+/// One process that matters to the GPUs: it has a device file open, or it
+/// was started on a GPU with `dynamicgpu run`.
 struct OpenNodes {
     pid: u32,
     name: String,
     nodes: Vec<String>,
+    /// The GPU addresses it was started on.
+    marks: Vec<String>,
 }
 
-/// GPU and sound device files that processes have open, and how many
-/// processes could not be read. Kernel threads are skipped.
-fn open_device_nodes(root: &Path) -> (Vec<OpenNodes>, u32) {
+/// GPU and sound device files that processes have open, the programs started
+/// on a GPU, and how many processes could not be read. Kernel threads are
+/// skipped; they never open these files and carry no environment.
+fn read_processes(root: &Path) -> (Vec<OpenNodes>, u32) {
     let mut found = Vec::new();
     let mut hidden = 0;
     for name in names_in(&root.join("proc")) {
@@ -440,29 +463,43 @@ fn open_device_nodes(root: &Path) -> (Vec<OpenNodes>, u32) {
             continue;
         };
         let directory = root.join("proc").join(&name);
-        let Ok(entries) = fs::read_dir(directory.join("fd")) else {
-            if read(&directory.join("cmdline")).is_some_and(|line| !line.is_empty()) {
-                hidden += 1;
-            }
-            continue;
+        let user_process = || read(&directory.join("cmdline")).is_some_and(|line| !line.is_empty());
+        let (marks, environment_hidden) = match programs::inspect(&directory) {
+            Seen::Marks(marks) => (marks, false),
+            Seen::Gone => (Vec::new(), false),
+            Seen::Unreadable => (Vec::new(), true),
         };
-        let mut nodes: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| fs::read_link(entry.path()).ok())
-            .map(|target| target.to_string_lossy().into_owned())
-            .filter(|target| {
-                ["/dev/dri/", "/dev/nvidia", "/dev/snd/", "/dev/kfd"]
-                    .iter()
-                    .any(|prefix| target.starts_with(prefix))
-            })
-            .collect();
+        let mut nodes: Vec<String> = match fs::read_dir(directory.join("fd")) {
+            Ok(entries) => {
+                if environment_hidden && user_process() {
+                    hidden += 1;
+                }
+                entries
+                    .flatten()
+                    .filter_map(|entry| fs::read_link(entry.path()).ok())
+                    .map(|target| target.to_string_lossy().into_owned())
+                    .filter(|target| {
+                        ["/dev/dri/", "/dev/nvidia", "/dev/snd/", "/dev/kfd"]
+                            .iter()
+                            .any(|prefix| target.starts_with(prefix))
+                    })
+                    .collect()
+            }
+            Err(_) => {
+                if user_process() {
+                    hidden += 1;
+                }
+                Vec::new()
+            }
+        };
         nodes.sort();
         nodes.dedup();
-        if !nodes.is_empty() {
+        if !nodes.is_empty() || !marks.is_empty() {
             found.push(OpenNodes {
                 pid,
                 name: read(&directory.join("comm")).unwrap_or_else(|| "unknown".into()),
                 nodes,
+                marks,
             });
         }
     }
@@ -633,6 +670,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use veyron_core::gpu::device::Vendor;
     use veyron_core::gpu::passthrough::{check_gpu, first_blocker, PciAssignments};
 
     /// An invented computer in a temporary folder.
@@ -831,6 +869,74 @@ mod tests {
 
     /// AMD processor graphics and an AMD card, both on amdgpu.
     #[test]
+    fn programs_started_on_a_gpu_are_found_with_their_children() {
+        let host = Host::laptop();
+        let process = |pid: u32, name: &str, environment: &str| {
+            host.write(&format!("proc/{pid}/comm"), name);
+            host.write(&format!("proc/{pid}/cmdline"), name);
+            host.write(&format!("proc/{pid}/environ"), environment);
+            fs::create_dir_all(host.0.join(format!("proc/{pid}/fd"))).unwrap();
+        };
+        let marked = "LANG=C\0DYNAMICGPU_OFFLOAD=0000:02:00.0\0__NV_PRIME_RENDER_OFFLOAD=1\0";
+        // A program and the helper it started; neither has opened the GPU yet.
+        process(40, "GravityMark.x64", marked);
+        process(41, "helper", marked);
+        // The PRIME settings typed by hand, the mark inside another value,
+        // and the mark for another GPU.
+        process(42, "glxgears", "__NV_PRIME_RENDER_OFFLOAD=1\0");
+        process(
+            43,
+            "sh",
+            "NOTE=DYNAMICGPU_OFFLOAD=0000:02:00.0\0DYNAMICGPU_OFFLOAD=0000:02:00.0x\0",
+        );
+        process(44, "vkcube", "DYNAMICGPU_OFFLOAD=0000:09:00.0\0");
+        let found = host.inventory();
+        let names = |gpu: &GpuDevice| -> Vec<(u32, String)> {
+            gpu.started
+                .iter()
+                .map(|program| (program.pid, program.name.clone()))
+                .collect()
+        };
+        assert_eq!(
+            names(&found.gpus[1]),
+            [(40, "GravityMark.x64".into()), (41, "helper".into())]
+        );
+        assert!(found.gpus[0].started.is_empty());
+        assert_eq!(found.hidden_processes, 0);
+
+        // The program crashes; its child is still found.
+        fs::remove_dir_all(host.0.join("proc/40")).unwrap();
+        assert_eq!(names(&host.inventory().gpus[1]), [(41, "helper".into())]);
+        fs::remove_dir_all(host.0.join("proc/41")).unwrap();
+        assert!(host.inventory().gpus[1].started.is_empty());
+    }
+
+    #[test]
+    fn device_files_are_listed_with_their_presence() {
+        let host = Host::laptop();
+        let nodes = |inventory: &GpuInventory| -> Vec<(String, bool)> {
+            inventory.gpus[1]
+                .device_nodes
+                .iter()
+                .map(|node| (node.path.clone(), node.present))
+                .collect()
+        };
+        let before = nodes(&host.inventory());
+        assert!(before.contains(&("/dev/dri/renderD129".into(), false)));
+        assert!(before.contains(&("/dev/nvidia0".into(), false)));
+        assert!(before.contains(&("/dev/nvidiactl".into(), false)));
+        // Sound devices are not ways to render.
+        assert!(!before.iter().any(|(path, _)| path.starts_with("/dev/snd")));
+        for node in ["dev/dri/renderD129", "dev/nvidia0", "dev/nvidiactl"] {
+            host.write(node, "");
+        }
+        let after = nodes(&host.inventory());
+        assert!(after.contains(&("/dev/dri/renderD129".into(), true)));
+        assert!(after.contains(&("/dev/nvidia0".into(), true)));
+        assert!(after.contains(&("/dev/nvidia-uvm".into(), false)));
+    }
+
+    #[test]
     fn two_amd_gpus_are_told_apart() {
         let host = Host::new();
         let internal = "pci0000:00/0000:00:08.1";
@@ -964,5 +1070,75 @@ mod tests {
         let found = manager.inventory().unwrap();
         assert!(!found.simulated);
         println!("{found:#?}");
+    }
+
+    /// On real hardware, with the real DynamicGPU:
+    /// `VEYRON_REAL_DYNAMICGPU=<DynamicGPU folder> cargo test -p veyron-gpu
+    /// -- --ignored real_dynamicgpu`.
+    #[test]
+    #[ignore = "needs the real DynamicGPU and an NVIDIA primary GPU on the nvidia driver"]
+    fn real_dynamicgpu_programs_are_listed_on_their_gpu() {
+        let folder =
+            std::env::var_os("VEYRON_REAL_DYNAMICGPU").expect("set VEYRON_REAL_DYNAMICGPU");
+        let program = Path::new(&folder).join("target/release/dynamicgpu");
+        // A shell that starts a child, as launchers do.
+        let mut child = std::process::Command::new(program)
+            .args(["run", "--", "sh", "-c", "sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        let shell = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let inventory = SysfsGpuManager::new().inventory().unwrap();
+        let _ = std::process::Command::new("pkill")
+            .args(["-P", &shell.to_string()])
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+        let nvidia = inventory
+            .gpus
+            .iter()
+            .find(|gpu| gpu.maker() == Vendor::Nvidia)
+            .expect("an NVIDIA GPU");
+        let names: Vec<&str> = nvidia
+            .started
+            .iter()
+            .map(|program| program.name.as_str())
+            .collect();
+        assert!(
+            nvidia.started.iter().any(|program| program.pid == shell),
+            "{:?}",
+            nvidia.started
+        );
+        assert!(names.contains(&"sleep"), "the child counts too: {names:?}");
+        for other in inventory
+            .gpus
+            .iter()
+            .filter(|gpu| gpu.maker() != Vendor::Nvidia)
+        {
+            assert!(other.started.is_empty(), "{}", other.pci_address);
+        }
+        for node in &nvidia.device_nodes {
+            assert!(node.present, "{}", node.path);
+        }
+        assert!(nvidia
+            .device_nodes
+            .iter()
+            .any(|node| node.path.starts_with("/dev/dri/renderD")));
+        assert!(
+            nvidia
+                .device_nodes
+                .iter()
+                .any(|node| node.path == "/dev/nvidiactl"),
+            "{:?}",
+            nvidia.device_nodes
+        );
+        // Ended: nothing is left.
+        let after = SysfsGpuManager::new().inventory().unwrap();
+        let nvidia = after
+            .gpus
+            .iter()
+            .find(|gpu| gpu.maker() == Vendor::Nvidia)
+            .unwrap();
+        assert!(nvidia.started.is_empty(), "{:?}", nvidia.started);
     }
 }

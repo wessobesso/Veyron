@@ -28,6 +28,61 @@ pub(super) const PROXY_UNIT: &str = "nvpcf-proxy.service";
 /// Written by the service once a virtual machine can connect. Only root sees it.
 const PROXY_READY: &str = "/run/dynamicgpu/nvpcf.sock.ready";
 
+/// Finds the programs started on a GPU with `dynamicgpu run`, as DynamicGPU's
+/// own switch does before it changes anything (its `shared/programs.rs`): by
+/// the whole entry `DYNAMICGPU_OFFLOAD=<GPU>` in `/proc/<pid>/environ`. A
+/// zombie, or a process whose first thread has exited, cannot show its
+/// environment; then a thread that still runs is read, and a process without
+/// one uses nothing. Any other failure means the process could not be
+/// inspected. Sets `started` and `hidden` to "name (PID n), …".
+macro_rules! offload_scan {
+    () => {
+        r#"
+thread_state() {
+    local stat
+    stat=$(cat -- "$1/stat" 2>/dev/null) || return 0
+    stat=${stat##*) }
+    printf %s "${stat%% *}"
+}
+# 0: marked, 1: not marked or gone, 2: cannot be inspected
+environ_mark() {
+    local r t
+    grep -qzxF -- "$2" "$1/environ" 2>/dev/null
+    r=$?
+    [ "$r" -le 1 ] && return "$r"
+    [ -d "$1" ] || return 1
+    for t in "$1"/task/*; do
+        grep -qzxF -- "$2" "$t/environ" 2>/dev/null
+        r=$?
+        [ "$r" -le 1 ] && return "$r"
+        [ -d "$t" ] || continue
+        case $(thread_state "$t") in Z|X|x|"") continue ;; esac
+        return 2
+    done
+    return 1
+}
+offloaded() {
+    started= hidden=
+    local dir pid name r
+    for dir in /proc/[0-9]*; do
+        pid=${dir#/proc/}
+        [ "$pid" = "$$" ] && continue
+        environ_mark "$dir" "DYNAMICGPU_OFFLOAD=$1"
+        r=$?
+        [ "$r" = 1 ] && continue
+        name=$(cat -- "$dir/comm" 2>/dev/null) || name=unknown
+        case $r in
+            0) started="${started:+$started, }$name (PID $pid)" ;;
+            2) hidden="${hidden:+$hidden, }$name (PID $pid)" ;;
+        esac
+    done
+}
+"#
+    };
+}
+#[cfg(test)]
+pub(super) use offload_scan;
+
 /// Runs as root, with the lock as standard input.
 ///
 /// It runs exactly the reviewed script. The scripts refuse to run twice until
@@ -37,9 +92,18 @@ const PROXY_READY: &str = "/run/dynamicgpu/nvpcf.sock.ready";
 /// this shell when the calling thread of Veyron ends, but not its children.
 /// Its own session keeps the terminal of Veyron away from it: the script calls
 /// `sudo`, which would otherwise run as a background job of that terminal.
-pub(super) const LAUNCHER: &str = r#"
+///
+/// The scripts know nothing of `dynamicgpu run`, so this takes DynamicGPU's
+/// lock exclusively, as DynamicGPU's own switch does: `run` holds it shared
+/// from before its checks until its program has started. The script inherits
+/// the lock and keeps it until it ends. Before a transfer to the machine, this
+/// then refuses while programs started on the GPU run.
+pub(super) const LAUNCHER: &str = concat!(
+    offload_scan!(),
+    r#"
 set -u
 script=$1 script_sum=$2 status=$3 status_sum=$4 unit=$5 ready=$6
+dgstate=${7:-} gpu=${8:-}
 refuse() { echo "VEYRON_REFUSED $*"; exit 98; }
 code=$(cat -- "$script" && printf x) || refuse "the transfer script could not be read"
 code=${code%x}
@@ -48,6 +112,22 @@ code=${code%x}
 sum=none
 [ -e "$status" ] && sum=$(sha256sum <"$status" | cut -d' ' -f1)
 [ "$sum" = "$status_sum" ] || refuse "DynamicGPU ran again since the review"
+if [ -n "$dgstate" ] && [ -d "$dgstate" ]; then
+    [ -e "$dgstate/lock" ] || (umask 022 && : >>"$dgstate/lock") \
+        || refuse "DynamicGPU's lock could not be created"
+    exec 9<"$dgstate/lock" || refuse "DynamicGPU's lock could not be opened"
+    flock -n -x 9 \
+        || refuse "DynamicGPU is busy right now, with a switch or while dynamicgpu run starts a program. Try again in a moment"
+fi
+if [ -n "$gpu" ]; then
+    offloaded "$gpu"
+    [ -z "$started" ] \
+        || refuse "Programs started on the GPU with dynamicgpu run are still running: $started. Close them first"
+    # Only root sees every process. A test copy runs as the user.
+    if [ -n "$hidden" ] && [ "$(id -u)" = 0 ]; then
+        refuse "Some processes could not be inspected ($hidden), so programs started on the GPU with dynamicgpu run may still be running"
+    fi
+fi
 if [ "$sum" != none ]; then
     archive=$(mktemp -d "${status%/*}/archive-veyron-$(date +%Y%m%dT%H%M%S)-XXXX") \
         && chmod 755 "$archive" && mv -- "$status" "$archive/" \
@@ -73,7 +153,8 @@ if [ "$rc" -eq 0 ] && [ -n "$unit" ] && systemctl cat "$unit" >/dev/null 2>&1; t
     [ "$proxy" = ready ] || echo "VEYRON_PROXY_FAILED"
 fi
 exit "$rc"
-"#;
+"#
+);
 
 /// What is known about one direction of the transfer.
 pub(super) struct Contract {
@@ -359,6 +440,17 @@ impl DynamicGpuProgram {
             TransferDirection::ToGuest if !scripts.simulated => PROXY_UNIT,
             _ => "",
         };
+        // A test copy keeps DynamicGPU's state in its own folder, as the
+        // simulated program does with SIMULATION_STATE.
+        let state = if scripts.simulated {
+            scripts.root.join("state")
+        } else {
+            self.state_folder.clone()
+        };
+        let scan = match request.direction {
+            TransferDirection::ToGuest => script.devices[0].to_string(),
+            TransferDirection::ToHost => String::new(),
+        };
         let arguments: Vec<OsString> = vec![
             script.path.clone().into(),
             script_sum.into(),
@@ -366,6 +458,8 @@ impl DynamicGpuProgram {
             status_sum.into(),
             unit.into(),
             PROXY_READY.into(),
+            state.into(),
+            scan.into(),
         ];
         let mut report = Report::default();
         match self.launch(

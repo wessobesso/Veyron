@@ -134,6 +134,23 @@ pub struct GpuProcess {
     pub device_nodes: Vec<String>,
 }
 
+/// A process started on a GPU with DynamicGPU's `dynamicgpu run`, or by such a
+/// process. It inherits the mark that the launcher sets (see
+/// [`crate::gpu::offload::MARKER`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedProgram {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// A file under `/dev` through which programs use a GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceNode {
+    pub path: String,
+    /// The file exists now.
+    pub present: bool,
+}
+
 /// Host graphics adapter known to Veyron.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuDevice {
@@ -154,6 +171,12 @@ pub struct GpuDevice {
     pub group_neighbours: Vec<PciFunction>,
     pub outputs: Vec<DisplayOutput>,
     pub processes: Vec<GpuProcess>,
+    /// Running programs that were started on this GPU with `dynamicgpu run`,
+    /// whether they have opened it yet or not. Only processes whose
+    /// environment could be read are known; see `hidden_processes`.
+    pub started: Vec<StartedProgram>,
+    /// The device files of this GPU that the kernel announces.
+    pub device_nodes: Vec<DeviceNode>,
     pub capabilities: Vec<(String, String)>,
 }
 
@@ -221,7 +244,8 @@ pub struct GpuInventory {
     pub iommu_groups: u32,
     pub vfio: VfioState,
     pub gpus: Vec<GpuDevice>,
-    /// Processes of other users, whose open devices cannot be read.
+    /// Processes of other users, whose open devices and environment cannot
+    /// be read.
     pub hidden_processes: u32,
     /// The data comes from a test folder and not from this computer.
     pub simulated: bool,

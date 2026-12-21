@@ -15,7 +15,7 @@ sudo pacman -S --needed base-devel git rust desktop-file-utils appstream
 git clone https://github.com/wessobesso/Veyron.git
 cd Veyron
 packaging/arch/build-local.sh
-sudo pacman -U target/arch/veyron-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U target/arch/veyron-0.1.1-1-x86_64.pkg.tar.zst
 ```
 
 `build-local.sh` builds the package from your checkout with the project's PKGBUILD, and runs its tests, which start no virtual machines. The package ends up in `target/arch`, or in the folder given as the first argument. Further arguments go to `makepkg`: if your Rust comes from `rustup` rather than pacman, use `packaging/arch/build-local.sh target/arch --nodeps`.
@@ -43,7 +43,7 @@ makepkg -si
 No release has been published yet. Once one is, download `veyron-<version>-1-x86_64.pkg.tar.zst` from the project's releases page and install it:
 
 ```bash
-sudo pacman -U veyron-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U veyron-0.1.1-1-x86_64.pkg.tar.zst
 ```
 
 pacman installs the dependencies listed below.
@@ -83,7 +83,8 @@ pacman lists these after the installation. Install the ones for the features you
 | `virt-viewer` | Opening a console in an external viewer |
 | `xdg-desktop-portal` (or `kdialog`, or `zenity`) | The Browse buttons |
 | `polkit` | Runtime GPU switching asks for your password through it (usually installed already) |
-| `dynamicgpu` | Runtime GPU switching. A separate project; see [DynamicGPU](#dynamicgpu-optional) |
+| `dynamicgpu` | Runtime GPU switching, and programs on the primary GPU. A separate project; see [DynamicGPU](#dynamicgpu-optional) |
+| `nvidia-utils` | Programs on an NVIDIA primary GPU (**Run on GPU**) |
 
 ## After installing
 
@@ -108,13 +109,13 @@ For GPU passthrough you also need an active IOMMU; see [USER_GUIDE.md](USER_GUID
 
 ## DynamicGPU (optional)
 
-DynamicGPU moves a GPU between Linux and a running virtual machine. It is a separate project with its own license and package; Veyron does not include it, and works without it.
+DynamicGPU moves a GPU between Linux and a running virtual machine, and starts single programs on it while Linux has it. It is a separate project with its own license and package; Veyron does not include it, and works without it.
 
 1. Install DynamicGPU as its own documentation describes (its Arch package installs `/usr/bin/dynamicgpu`).
 2. **Confirm the GPU roles in DynamicGPU's own menu**, once: run `sudo ./dynamicgpu` in its folder, or `sudo dynamicgpu menu` with the installed package. Its first launch shows which GPU stays with Linux and which one moves to the virtual machine, and saves your answer. Veyron reads these roles; it never sets them, and refuses to switch until they are confirmed.
 3. Start Veyron. It finds DynamicGPU in `PATH`, in the usual folders (`~/DynamicGPU`, `~/Documents/DynamicGPU`, `~/Projects/DynamicGPU`, `~/.local/share/dynamicgpu`, `/opt/dynamicgpu`, `/usr/share/dynamicgpu`, `/usr/lib/dynamicgpu`, and next to Veyron), or in the folder you choose in **Preferences > GPU**. The System Check and the status bar show what was found.
 
-Only DynamicGPU's hardware test build can move a GPU; its normal build checks and explains. See [USER_GUIDE.md](USER_GUIDE.md#runtime-gpu-switching) and [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
+Only DynamicGPU's hardware test build can move a GPU; its normal build checks and explains. **Run on GPU** works with either build, but needs a DynamicGPU that has `dynamicgpu run` (its `v1.0` branch since 2026-12-21); the System Check says whether yours has it. See [USER_GUIDE.md](USER_GUIDE.md#runtime-gpu-switching) and [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 
 ## Your data
 

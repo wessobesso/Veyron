@@ -19,8 +19,15 @@
 //!
 //! The scripts move the GPU that they name, because that is the verified way.
 //! The program moves any other GPU. A GPU returns with the engine that moved it.
+//!
+//! The program's `run` command also starts single programs on the primary GPU
+//! while Linux has it (`run.rs`). Programs started that way block a transfer
+//! to the virtual machine: DynamicGPU's own switch refuses while they run, and
+//! the launcher of the transfer scripts checks for them under DynamicGPU's
+//! lock, because the scripts themselves do not know them.
 
 mod program;
+mod run;
 mod scripts;
 
 use std::ffi::{OsStr, OsString};
@@ -39,14 +46,17 @@ use veyron_core::gpu::journal::TransferLock;
 use veyron_core::ids::PciAddress;
 use veyron_core::integration::{
     DynamicGpuAvailability, DynamicGpuInfo, DynamicGpuIntegration, DynamicGpuSelection,
-    OwnershipReport, PreflightCheck, PreflightResult, TransferDirection, TransferEnd,
-    TransferEngine, TransferPreflight, TransferRequest,
+    OffloadAvailability, OffloadEnd, OffloadRequest, OffloadStarted, OwnershipReport,
+    PreflightCheck, PreflightResult, TransferDirection, TransferEnd, TransferEngine,
+    TransferPreflight, TransferRequest,
 };
 
 use program::{Position, Program};
 use scripts::Scripts;
 
 const PROGRAM: &str = "dynamicgpu";
+/// Where DynamicGPU keeps its roles, its record, and its lock.
+const DYNAMICGPU_STATE: &str = "/var/lib/dynamicgpu";
 /// The name of its source folder.
 const FOLDER: &str = "DynamicGPU";
 /// Ends every message about a DynamicGPU that cannot be found.
@@ -84,6 +94,13 @@ pub struct DynamicGpuProgram {
     environment: Vec<(String, String)>,
     read_timeout: Duration,
     transfer_timeout: Duration,
+    /// How long `dynamicgpu run` may check before its program starts.
+    run_timeout: Duration,
+    /// Where started programs write their output. Without it, nowhere.
+    output_folder: Option<PathBuf>,
+    /// DynamicGPU's state folder, with the lock that its switches and its
+    /// `run` take. The transfer scripts take it as well.
+    state_folder: PathBuf,
     state: Mutex<State>,
 }
 
@@ -100,8 +117,17 @@ impl DynamicGpuProgram {
             environment: Vec::new(),
             read_timeout: Duration::from_secs(20),
             transfer_timeout: Duration::from_secs(240),
+            run_timeout: Duration::from_secs(15),
+            output_folder: None,
+            state_folder: PathBuf::from(DYNAMICGPU_STATE),
             state: Mutex::default(),
         }
+    }
+
+    /// Keep the output of started programs in `folder`, one file per program.
+    pub fn with_output_folder(mut self, folder: Option<PathBuf>) -> Self {
+        self.output_folder = folder;
+        self
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -526,6 +552,25 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
             Ok(TransferEngine::Program) => {
                 self.preflight_program(&program.expect("the engine needs the program"), request)
             }
+        }
+    }
+
+    fn offload(&self) -> OffloadAvailability {
+        run::availability(&self.state())
+    }
+
+    fn start_program(
+        &self,
+        request: &OffloadRequest,
+        ended: Box<dyn FnOnce(OffloadEnd) + Send>,
+    ) -> Result<OffloadStarted> {
+        let (program, available) = {
+            let state = self.state();
+            (state.program.clone(), run::availability(&state))
+        };
+        match program.filter(|program| program.can_run) {
+            Some(program) => self.run_program(&program, request, ended),
+            None => Err(Error::OffloadRefused(available.describe())),
         }
     }
 

@@ -1,6 +1,6 @@
 # Veyron architecture
 
-Veyron is an open-source Linux desktop virtualization manager using QEMU/KVM through libvirt. It covers VM lifecycle and configuration, storage and networking, hardware settings, safe removal, virtual NVMe disks, limited live attachment of VirtIO disks and network interfaces, offline VirtIO-FS shared-folder settings, guest agent reporting, GPU inventory, and permanent GPU assignment. Runtime switching through DynamicGPU is described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
+Veyron is an open-source Linux desktop virtualization manager using QEMU/KVM through libvirt. It covers VM lifecycle and configuration, storage and networking, hardware settings, safe removal, virtual NVMe disks, limited live attachment of VirtIO disks and network interfaces, offline VirtIO-FS shared-folder settings, guest agent reporting, GPU inventory, and permanent GPU assignment. Runtime switching through DynamicGPU, and programs started on its primary GPU, are described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 
 Related documents:
 
@@ -36,7 +36,7 @@ Related documents:
 - Overwriting existing virtual network definitions
 - Deleting a virtual network that still has connected guests
 - Binding, unbinding, or resetting PCI devices
-- Copied or linked DynamicGPU code
+- Linked DynamicGPU code, or Veyron's own version of its switching steps or of its offload settings
 - Running a privileged helper or resident service
 
 ## System context
@@ -57,7 +57,7 @@ Related documents:
                     system                    MIT)
 ```
 
-DynamicGPU remains a separate repository and licensing domain. Veyron talks to it only through the `DynamicGpuIntegration` port. The adapter is `DynamicGpuProgram`, which reads DynamicGPU's JSON (`discover`, `check`, `status`), and runs either its transfer scripts or its `dynamicgpu switch-to-… --json --authorize …` commands.
+DynamicGPU remains a separate repository and licensing domain. Veyron talks to it only through the `DynamicGpuIntegration` port. The adapter is `DynamicGpuProgram`, which reads DynamicGPU's JSON (`discover`, `check`, `status`), and runs either its transfer scripts or its `dynamicgpu switch-to-… --json --authorize …` commands, and `dynamicgpu run -- <program>` as the user for **Run on GPU**. The checks before such a start live in `veyron-core::gpu::offload`, with one file per GPU vendor; `veyron-gpu` recognizes the programs it started by DynamicGPU's mark.
 
 ## Crate boundaries
 

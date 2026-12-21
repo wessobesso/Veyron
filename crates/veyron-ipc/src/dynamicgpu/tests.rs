@@ -3,6 +3,7 @@
 use super::scripts::{contract, Report, LAUNCHER, PROXY_UNIT};
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use veyron_core::gpu::journal::TransferJournal;
 
 /// A copy of the simulated DynamicGPU with its own log folder.
@@ -61,7 +62,7 @@ impl Simulation {
     }
 
     fn journal(&self) -> TransferJournal {
-        TransferJournal::new(self.folder.join("state"))
+        TransferJournal::new(self.folder.join("journal"))
     }
 
     fn run(&self, direction: TransferDirection) -> (TransferEnd, Vec<String>) {
@@ -463,4 +464,223 @@ fn the_proxy_counts_only_when_it_is_ready() {
             "{systemctl} {ready}: {text}"
         );
     }
+}
+
+// ---------------------------------------- programs started with dynamicgpu run
+
+/// A process of this test, started with or without DynamicGPU's mark.
+fn spawn(script: &str, mark: Option<&str>) -> std::process::Child {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", script])
+        .env_remove("DYNAMICGPU_OFFLOAD")
+        .stdin(Stdio::null());
+    if let Some(gpu) = mark {
+        command.env("DYNAMICGPU_OFFLOAD", gpu);
+    }
+    command.spawn().unwrap()
+}
+
+fn stop(mut child: std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn state_of(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .next()
+        .map(String::from)
+}
+
+/// Runs the launcher's scan, as the user, over the real process list.
+fn scan(gpu: &str) -> (String, String) {
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            concat!(
+                super::scripts::offload_scan!(),
+                r#"offloaded "$1"; printf '%s\n%s\n' "$started" "$hidden""#
+            ),
+            "scan",
+            gpu,
+        ])
+        .env_remove("DYNAMICGPU_OFFLOAD")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut lines = text.lines();
+    (
+        lines.next().unwrap_or_default().to_string(),
+        lines.next().unwrap_or_default().to_string(),
+    )
+}
+
+#[test]
+fn the_launcher_scan_finds_started_programs_but_not_zombies() {
+    // An address that no other test uses, so that tests can run together.
+    let gpu = "0000:fa:00.0";
+    let program = spawn("exec sleep 30", Some(gpu));
+    let other_gpu = spawn("exec sleep 30", Some("0000:fa:00.1"));
+    let plain = spawn("exec sleep 30", None);
+    let typed = spawn("exec env __NV_PRIME_RENDER_OFFLOAD=1 sleep 30", None);
+    // A zombie: it has exited, and nobody collected it yet.
+    let zombie = spawn("exit 0", Some(gpu));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state_of(zombie.id()).as_deref() != Some("Z") {
+        assert!(Instant::now() < deadline, "no zombie");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (started, _) = scan(gpu);
+    assert_eq!(started, format!("sleep (PID {})", program.id()));
+    stop(zombie);
+    for child in [other_gpu, plain, typed] {
+        stop(child);
+    }
+
+    // A program that crashed leaves its child behind, which still counts.
+    let marker = std::env::temp_dir().join(format!("veyron-scan-{}", std::process::id()));
+    let parent = spawn(
+        &format!("sleep 30 & echo $! >{}; wait", marker.display()),
+        Some(gpu),
+    );
+    let child: u32 = loop {
+        if let Some(pid) = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the child did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    stop(program);
+    stop(parent);
+    assert_eq!(scan(gpu).0, format!("sleep (PID {child})"));
+    let _ = Command::new("kill").arg(child.to_string()).status();
+    while !scan(gpu).0.is_empty() {
+        assert!(
+            Instant::now() < deadline + Duration::from_secs(5),
+            "still found"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = fs::remove_file(marker);
+}
+
+/// Simulated scripts for a GPU that no other test uses.
+fn simulation_for(bus: u8, scenario: &str) -> (Simulation, Vec<PciAddress>) {
+    let simulation = Simulation::new(scenario);
+    let devices = vec![PciAddress::new(0, bus, 0, 0), PciAddress::new(0, bus, 0, 1)];
+    for direction in [ToGuest, ToHost] {
+        simulation.edit(
+            direction,
+            "GPU=0000:e2:00.0",
+            &format!("GPU={}", devices[0]),
+        );
+        simulation.edit(
+            direction,
+            "AUD=0000:e2:00.1",
+            &format!("AUD={}", devices[1]),
+        );
+    }
+    (simulation, devices)
+}
+
+fn transfer_of(
+    simulation: &Simulation,
+    direction: TransferDirection,
+    devices: &[PciAddress],
+) -> TransferEnd {
+    assert!(simulation.program.probe().is_usable());
+    let request = TransferRequest {
+        operation: "test".into(),
+        direction,
+        devices: devices.to_vec(),
+    };
+    let preflight = simulation.program.preflight(&request).unwrap();
+    let token = preflight.token.expect("the preflight allows it");
+    let lock = simulation.journal().lock().unwrap();
+    simulation
+        .program
+        .transfer(&request, &token, &lock, &mut |_| {})
+}
+
+#[test]
+fn programs_started_on_the_gpu_stop_the_transfer_scripts() {
+    let (simulation, devices) = simulation_for(0xe5, "");
+    let gpu = devices[0].to_string();
+    let program = spawn("exec sleep 30", Some(&gpu));
+    match transfer_of(&simulation, ToGuest, &devices) {
+        TransferEnd::NotStarted { detail } => {
+            assert!(detail.contains("still running"), "{detail}");
+            assert!(
+                detail.contains(&format!("sleep (PID {})", program.id())),
+                "{detail}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Refused before the script ran: it left no files behind.
+    assert!(!simulation.folder.join("log").exists());
+    stop(program);
+    assert!(matches!(
+        transfer_of(&simulation, ToGuest, &devices),
+        TransferEnd::Completed { .. }
+    ));
+    // The return is not held up by them: the GPU must always be able to come back.
+    let program = spawn("exec sleep 30", Some(&gpu));
+    assert!(matches!(
+        transfer_of(&simulation, ToHost, &devices),
+        TransferEnd::Completed { .. }
+    ));
+    stop(program);
+}
+
+#[test]
+fn the_transfer_scripts_hold_dynamicgpu_lock() {
+    let (mut simulation, devices) = simulation_for(0xe6, "");
+    let state = simulation.folder.join("state");
+    fs::create_dir_all(&state).unwrap();
+    // dynamicgpu run, or a switch of the program, holds the lock.
+    fs::write(state.join("lock"), "").unwrap();
+    let running = File::open(state.join("lock")).unwrap();
+    running.lock_shared().unwrap();
+    match transfer_of(&simulation, ToGuest, &devices) {
+        TransferEnd::NotStarted { detail } => assert!(detail.contains("busy"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    drop(running);
+
+    // While the script runs, dynamicgpu run cannot take the lock.
+    simulation
+        .program
+        .environment
+        .push(("SIMULATION_DELAY".into(), "1".into()));
+    let simulation = Arc::new(simulation);
+    let transfer = std::thread::spawn({
+        let simulation = Arc::clone(&simulation);
+        let devices = devices.clone();
+        move || transfer_of(&simulation, ToGuest, &devices)
+    });
+    let log = simulation.folder.join("log/simulated-to-vfio.log");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_to_string(&log).is_ok_and(|text| text.contains("PRECHECKS")) {
+        assert!(Instant::now() < deadline, "the script did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let run = File::open(state.join("lock")).unwrap();
+    assert!(matches!(
+        run.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    assert!(matches!(
+        transfer.join().unwrap(),
+        TransferEnd::Completed { .. }
+    ));
+    // Released when the script ends.
+    run.try_lock_shared().unwrap();
 }

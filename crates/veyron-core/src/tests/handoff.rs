@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::gpu::device::{
-    DisplayOutput, FunctionKind, GpuDevice, GpuInventory, GpuProcess, IommuState, PciFunction,
-    VfioState,
+    DeviceNode, DisplayOutput, FunctionKind, GpuDevice, GpuInventory, GpuProcess, IommuState,
+    PciFunction, StartedProgram, Vendor, VfioState,
 };
 use crate::gpu::handoff::OpenTransfer;
 use crate::gpu::journal::{TransferJournal, TransferLock, TransferStage};
@@ -59,6 +59,8 @@ fn gpu(functions: Vec<PciFunction>, output: &str, enabled: bool) -> GpuDevice {
             enabled,
         }],
         processes: Vec::new(),
+        started: Vec::new(),
+        device_nodes: Vec::new(),
         capabilities: Vec::new(),
     }
 }
@@ -142,10 +144,18 @@ enum Fault {
     ReturnCancelled,
 }
 
+/// What the fake `dynamicgpu run` was asked to start.
+type Launches = Arc<Mutex<Vec<Vec<String>>>>;
+
 struct Transfers {
     host: Host,
     fault: Arc<Mutex<Fault>>,
     log: Arc<Mutex<Vec<TransferDirection>>>,
+    launches: Launches,
+    selection: Arc<Mutex<Option<DynamicGpuSelection>>>,
+    offload: Arc<Mutex<OffloadAvailability>>,
+    /// While set, a start waits until it receives something.
+    gate: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
 }
 
 impl DynamicGpuIntegration for Transfers {
@@ -170,6 +180,35 @@ impl DynamicGpuIntegration for Transfers {
 
     fn ownership(&self, _: &[PciAddress]) -> Result<OwnershipReport> {
         Err(Error::Unimplemented("ownership"))
+    }
+
+    fn selection(&self) -> Option<DynamicGpuSelection> {
+        self.selection.lock().unwrap().clone()
+    }
+
+    fn offload(&self) -> OffloadAvailability {
+        self.offload.lock().unwrap().clone()
+    }
+
+    fn start_program(
+        &self,
+        request: &OffloadRequest,
+        ended: Box<dyn FnOnce(OffloadEnd) + Send>,
+    ) -> Result<OffloadStarted> {
+        assert_eq!(request.gpu, addresses()[0]);
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.recv().unwrap();
+        }
+        self.launches.lock().unwrap().push(request.command.clone());
+        ended(OffloadEnd::Exited(0));
+        Ok(OffloadStarted {
+            pid: 4242,
+            name: request.command[0].clone(),
+            output: None,
+            ended_early: None,
+            confirmed: true,
+        })
     }
 
     fn preflight(&self, _: &TransferRequest) -> Result<TransferPreflight> {
@@ -235,6 +274,10 @@ struct Setup {
     host: Host,
     fault: Arc<Mutex<Fault>>,
     log: Arc<Mutex<Vec<TransferDirection>>>,
+    launches: Launches,
+    selection: Arc<Mutex<Option<DynamicGpuSelection>>>,
+    offload: Arc<Mutex<OffloadAvailability>>,
+    gate: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     folder: PathBuf,
 }
 
@@ -273,6 +316,13 @@ fn setup_with(fault: Fault, change: impl FnOnce(&mut MemoryVms)) -> Setup {
     let host: Host = Arc::new(Mutex::new(host()));
     let fault = Arc::new(Mutex::new(fault));
     let log = Arc::default();
+    let launches = Launches::default();
+    let selection = Arc::new(Mutex::new(Some(selection(true))));
+    let offload = Arc::new(Mutex::new(OffloadAvailability::Available {
+        program: "dynamicgpu test".into(),
+        simulated: false,
+    }));
+    let gate = Arc::default();
     let mut vms = MemoryVms::new(vm::VmPowerState::ShutOff, false);
     vms.assignments = vec![machine("mem-1", GpuRole::DynamicHandoff)];
     change(&mut vms);
@@ -283,6 +333,10 @@ fn setup_with(fault: Fault, change: impl FnOnce(&mut MemoryVms)) -> Setup {
             host: Arc::clone(&host),
             fault: Arc::clone(&fault),
             log: Arc::clone(&log),
+            launches: Arc::clone(&launches),
+            selection: Arc::clone(&selection),
+            offload: Arc::clone(&offload),
+            gate: Arc::clone(&gate),
         }),
     )
     .with_transfer_journal(TransferJournal::new(&folder));
@@ -291,12 +345,38 @@ fn setup_with(fault: Fault, change: impl FnOnce(&mut MemoryVms)) -> Setup {
         host,
         fault,
         log,
+        launches,
+        selection,
+        offload,
+        gate,
         folder,
     }
 }
 
 fn setup(fault: Fault) -> Setup {
     setup_with(fault, |_| {})
+}
+
+/// DynamicGPU's roles: the Intel GPU stays, the second GPU moves.
+fn selection(confirmed: bool) -> DynamicGpuSelection {
+    let role = |address: PciAddress, vendor| RoleGpu {
+        address,
+        name: "GPU".into(),
+        vendor,
+    };
+    DynamicGpuSelection {
+        cpu: Vendor::Intel,
+        host: Some(role(PciAddress::new(0, 0, 2, 0), Vendor::Intel)),
+        primary: Some(role(addresses()[0].clone(), Vendor::Nvidia)),
+        roles_confirmed: confirmed,
+        implementations: Vec::new(),
+        status: SelectionStatus::Verified,
+        reasons: Vec::new(),
+        changes: Vec::new(),
+        verified_with_scripts: true,
+        primary_devices: addresses(),
+        can_switch: true,
+    }
 }
 
 impl Setup {
@@ -699,4 +779,262 @@ fn a_cancelled_return_can_be_repeated() {
     *test.fault.lock().unwrap() = Fault::None;
     test.runtime.return_gpu(&mut |_| {}).unwrap();
     assert_eq!(drivers(&test.host), HOST);
+}
+
+// ------------------------------------------------- programs on the primary GPU
+
+impl Setup {
+    /// The moving GPU is an NVIDIA GPU on its driver, with its device files.
+    fn nvidia(self) -> Self {
+        {
+            let mut host = self.host.lock().unwrap();
+            let gpu = &mut host.gpus[1];
+            gpu.vendor_id = 0x10de;
+            gpu.device_nodes = ["/dev/dri/renderD129", "/dev/nvidia0", "/dev/nvidiactl"]
+                .iter()
+                .map(|path| DeviceNode {
+                    path: path.to_string(),
+                    present: true,
+                })
+                .collect();
+        }
+        self
+    }
+
+    fn launch(&self, command: &[&str]) -> Result<OffloadStarted> {
+        let ended = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&ended);
+        let result = self.runtime.start_offloaded(
+            &addresses()[0],
+            command.iter().map(ToString::to_string).collect(),
+            Box::new(move |end| *seen.lock().unwrap() = Some(end)),
+        );
+        if result.is_ok() {
+            assert_eq!(*ended.lock().unwrap(), Some(OffloadEnd::Exited(0)));
+        }
+        result
+    }
+
+    fn launched(&self) -> usize {
+        self.launches.lock().unwrap().len()
+    }
+
+    fn set_started(&self, programs: &[(u32, &str)]) {
+        self.host.lock().unwrap().gpus[1].started = programs
+            .iter()
+            .map(|(pid, name)| StartedProgram {
+                pid: *pid,
+                name: name.to_string(),
+            })
+            .collect();
+    }
+
+    #[track_caller]
+    fn offload_refused(&self, title: &str, words: &str) {
+        let review = self.runtime.review_offload(&addresses()[0]).unwrap();
+        assert!(!review.allowed());
+        let blocker = review.blocker().unwrap();
+        assert!(blocker.starts_with(title), "{blocker}");
+        assert!(blocker.contains(words), "{blocker}");
+        let before = self.launched();
+        let error = self.launch(&["vkcube"]).unwrap_err();
+        assert!(matches!(error, Error::OffloadRefused(_)), "{error}");
+        assert!(error.to_string().contains(words), "{error}");
+        assert_eq!(self.launched(), before, "nothing may start");
+    }
+}
+
+#[test]
+fn programs_start_only_while_linux_has_the_gpu() {
+    let test = setup(Fault::None).nvidia();
+    let review = test.runtime.review_offload(&addresses()[0]).unwrap();
+    assert!(review.allowed(), "{:?}", review.checks);
+    let started = test.launch(&["vkcube", "--present-mode", "0"]).unwrap();
+    assert_eq!(started.pid, 4242);
+    assert_eq!(
+        test.launches.lock().unwrap()[0],
+        ["vkcube", "--present-mode", "0"]
+    );
+
+    // The machine has the GPU now.
+    test.start().unwrap();
+    test.offload_refused("Owner", "transferred to memory");
+    // Also without Veyron's record, for example with permanent passthrough.
+    std::fs::remove_file(test.folder.join("record.json")).unwrap();
+    test.offload_refused("Owner", "Linux does not have the whole GPU");
+
+    bind(&test.host, HOST);
+    assert!(test.launch(&["vkcube"]).is_ok());
+    assert_eq!(test.launched(), 2);
+}
+
+#[test]
+fn started_programs_and_their_children_block_the_transfer() {
+    let test = setup(Fault::None).nvidia();
+    test.set_started(&[(4000, "GravityMark.x64"), (4001, "helper")]);
+    let blocked = |words: &str| {
+        let review = test.runtime.review_gpu_start(&test.id()).unwrap();
+        assert!(!review.allowed());
+        let check = review
+            .checks
+            .iter()
+            .find(|check| check.title == "Programs on the GPU")
+            .unwrap();
+        assert!(check.blocks);
+        assert!(check.detail.contains(words), "{}", check.detail);
+        // Refused before DynamicGPU was asked.
+        assert!(!review
+            .checks
+            .iter()
+            .any(|check| check.title.starts_with("DynamicGPU:")));
+    };
+    blocked("GravityMark.x64 (PID 4000), helper (PID 4001)");
+    // The program crashes, and the helper it started keeps running.
+    test.set_started(&[(4001, "helper")]);
+    blocked("still running: helper (PID 4001)");
+    assert_eq!(test.transfers(), 0);
+    // Everything has exited: the transfer is allowed again.
+    test.set_started(&[]);
+    test.start().unwrap();
+    assert!(test.running());
+}
+
+#[test]
+fn a_program_that_starts_after_the_review_still_stops_the_transfer() {
+    let test = setup(Fault::None).nvidia();
+    let review = test.runtime.review_gpu_start(&test.id()).unwrap();
+    assert!(review.allowed());
+    // Started between the review and the confirmation.
+    test.set_started(&[(4100, "vkcube")]);
+    let error = test
+        .runtime
+        .start_with_gpu(&review, &mut |_| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("vkcube (PID 4100)"), "{error}");
+    assert_eq!(test.transfers(), 0);
+    assert!(matches!(test.runtime.open_transfer(), OpenTransfer::None));
+}
+
+#[test]
+fn launches_and_transfers_exclude_each_other() {
+    let test = Arc::new(setup(Fault::None).nvidia());
+    // A transfer holds Veyron's lock: no program starts meanwhile.
+    let journal = TransferJournal::new(&test.folder);
+    let transferring = journal.lock().unwrap();
+    let error = test.launch(&["vkcube"]).unwrap_err();
+    assert!(error.to_string().contains("transfer is running"), "{error}");
+    assert_eq!(test.launched(), 0);
+    drop(transferring);
+
+    // A start holds the lock until its program runs: no transfer meanwhile.
+    let review = test.runtime.review_gpu_start(&test.id()).unwrap();
+    assert!(review.allowed());
+    let (open, gate) = std::sync::mpsc::channel();
+    *test.gate.lock().unwrap() = Some(gate);
+    let launching = std::thread::spawn({
+        let test = Arc::clone(&test);
+        move || test.launch(&["vkcube"]).map(|started| started.pid)
+    });
+    while test.gate.lock().unwrap().is_some() {
+        std::thread::yield_now();
+    }
+    let error = test
+        .runtime
+        .start_with_gpu(&review, &mut |_| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("still running"), "{error}");
+    assert_eq!(test.transfers(), 0);
+    open.send(()).unwrap();
+    assert_eq!(launching.join().unwrap().unwrap(), 4242);
+    // Once the program has exited, the transfer goes ahead.
+    test.start().unwrap();
+    assert_eq!(test.transfers(), 1);
+}
+
+#[test]
+fn amd_and_intel_gpus_are_prepared_but_refused() {
+    for (vendor, name) in [(0x1002, "AMD"), (0x8086, "Intel")] {
+        let test = setup(Fault::None).nvidia();
+        test.host.lock().unwrap().gpus[1].vendor_id = vendor;
+        test.offload_refused(
+            "GPU vendor",
+            &format!("does not start programs on {name} primary GPUs yet"),
+        );
+        let review = test.runtime.review_offload(&addresses()[0]).unwrap();
+        let vendor = review
+            .checks
+            .iter()
+            .find(|check| check.title == "GPU vendor")
+            .unwrap();
+        assert_eq!(
+            vendor.support,
+            crate::gpu::passthrough::Support::Unsupported
+        );
+    }
+    let test = setup(Fault::None).nvidia();
+    test.host.lock().unwrap().gpus[1].vendor_id = 0x1234;
+    test.offload_refused("GPU vendor", "only on NVIDIA");
+}
+
+#[test]
+fn the_nvidia_driver_and_its_device_files_are_required() {
+    let test = setup(Fault::None).nvidia();
+    test.host.lock().unwrap().gpus[1].current_driver = Some("nouveau".into());
+    test.offload_refused(
+        "Owner",
+        "uses nouveau, but programs can only start on it with nvidia",
+    );
+
+    let test = setup(Fault::None).nvidia();
+    for node in &mut test.host.lock().unwrap().gpus[1].device_nodes {
+        node.present = node.path != "/dev/nvidiactl";
+    }
+    test.offload_refused("Device files", "Missing: /dev/nvidiactl");
+
+    let test = setup(Fault::None).nvidia();
+    test.host.lock().unwrap().gpus[1].device_nodes.clear();
+    test.offload_refused("Device files", "a render device");
+}
+
+#[test]
+fn dynamicgpu_decides_where_programs_may_start() {
+    let test = setup(Fault::None).nvidia();
+    *test.offload.lock().unwrap() = OffloadAvailability::Unavailable {
+        reason: "dynamicgpu has no run command".into(),
+    };
+    test.offload_refused("DynamicGPU", "no run command");
+
+    let test = setup(Fault::None).nvidia();
+    *test.selection.lock().unwrap() = Some(selection(false));
+    test.offload_refused("GPU roles", "not confirmed");
+
+    let test = setup(Fault::None).nvidia();
+    *test.selection.lock().unwrap() = None;
+    test.offload_refused("GPU roles", "could not be read");
+
+    // The desktop's own GPU needs no help.
+    let test = setup(Fault::None).nvidia();
+    let review = test
+        .runtime
+        .review_offload(&PciAddress::new(0, 0, 2, 0))
+        .unwrap();
+    assert!(review
+        .blocker()
+        .unwrap()
+        .contains("keeps the Linux desktop"));
+
+    // Simulated hardware and a real DynamicGPU never meet.
+    let test = setup(Fault::None).nvidia();
+    test.host.lock().unwrap().simulated = true;
+    test.offload_refused("DynamicGPU", "must not be combined");
+}
+
+#[test]
+fn an_empty_command_starts_nothing() {
+    let test = setup(Fault::None).nvidia();
+    for command in [&[][..], &[""][..]] {
+        let error = test.launch(command).unwrap_err();
+        assert!(error.to_string().contains("no program"), "{error}");
+    }
+    assert_eq!(test.launched(), 0);
 }

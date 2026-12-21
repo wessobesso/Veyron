@@ -193,6 +193,19 @@ fn gpu_checks(runtime: &AppRuntime) -> Vec<DiagnosticCheck> {
                 detail,
             ));
         }
+        let offload = dynamicgpu.offload();
+        checks.push(DiagnosticCheck::optional(
+            "Programs on the primary GPU",
+            offload.is_available(),
+            if offload.is_available() {
+                format!(
+                    "{}. Starts single programs on an NVIDIA primary GPU while Linux has it (GPUs > Run on GPU); AMD and Intel primary GPUs are not supported yet.",
+                    offload.describe()
+                )
+            } else {
+                offload.describe()
+            },
+        ));
     }
     checks
 }

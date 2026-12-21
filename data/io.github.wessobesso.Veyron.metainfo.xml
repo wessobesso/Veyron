@@ -18,6 +18,11 @@
       reviewed first and confirmed only after its result was checked.
     </p>
     <p>
+      While Linux has that GPU, Veyron can start single programs on it through
+      DynamicGPU, for NVIDIA GPUs, while the desktop stays on the integrated GPU.
+      The GPU does not move to a virtual machine while such a program runs.
+    </p>
+    <p>
       A System Check shows what the computer has and what is missing, and how to
       add it. Veyron never installs packages or changes host settings on its own.
     </p>
@@ -52,6 +57,17 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.1" date="2026-12-21">
+      <description>
+        <p>Programs on the primary GPU, through DynamicGPU.</p>
+        <ul>
+          <li>Run on GPU in the GPUs window starts one program on an NVIDIA primary GPU with dynamicgpu run, while the desktop stays on the host GPU</li>
+          <li>Programs started that way, and everything they start, are listed and keep the GPU from moving to a virtual machine until they exit</li>
+          <li>Starts and transfers can no longer overlap, also with DynamicGPU's transfer scripts</li>
+          <li>AMD and Intel primary GPUs are refused until they have been tried on real hardware</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-20">
       <description>
         <p>First release, for Arch Linux and Arch-based distributions.</p>

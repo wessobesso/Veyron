@@ -135,7 +135,7 @@ mod tests {
     fn rendered_report_redacts_secrets_and_lists_missing_tools() {
         let report = CompatibilityReport {
             generated_at: "now".into(),
-            application_version: "0.1.0".into(),
+            application_version: env!("CARGO_PKG_VERSION").into(),
             checks: vec![
                 DiagnosticCheck::required("QEMU", true, "/usr/bin/qemu-system-x86_64"),
                 DiagnosticCheck::optional("SPICE viewer", false, "remote-viewer was not found"),

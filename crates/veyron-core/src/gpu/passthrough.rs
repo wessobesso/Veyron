@@ -281,7 +281,40 @@ pub(crate) fn check_transfer_source(inventory: &GpuInventory, gpu: &GpuDevice) -
     let mut processes = check_processes(inventory, gpu);
     processes.blocks = !gpu.processes.is_empty();
     checks.push(processes);
+    checks.push(check_started_programs(inventory, gpu));
     checks
+}
+
+/// Programs started on the GPU with `dynamicgpu run`, and everything they
+/// started, must have exited, also those that have not opened the GPU yet.
+/// Open device files are checked separately and catch the rest.
+pub(crate) fn check_started_programs(inventory: &GpuInventory, gpu: &GpuDevice) -> Check {
+    const TITLE: &str = "Programs on the GPU";
+    if !gpu.started.is_empty() {
+        return Check::blocking(
+            TITLE,
+            Support::NeedsConfiguration,
+            format!(
+                "Programs started on this GPU with Run on GPU or dynamicgpu run are still running: {}. Close them first; whatever they started counts as well.",
+                crate::gpu::offload::list(&gpu.started)
+            ),
+        );
+    }
+    if inventory.hidden_processes > 0 {
+        return Check::new(
+            TITLE,
+            Support::Unverified,
+            format!(
+                "None of your programs was started on this GPU. {} processes of other users could not be checked; DynamicGPU checks them as root before it changes anything.",
+                inventory.hidden_processes
+            ),
+        );
+    }
+    Check::new(
+        TITLE,
+        Support::Supported,
+        "No program started on this GPU is running.",
+    )
 }
 
 /// What runtime switching needs from the GPU and the host.
@@ -932,6 +965,8 @@ mod tests {
                 enabled: false,
             }],
             processes: Vec::new(),
+            started: Vec::new(),
+            device_nodes: Vec::new(),
             capabilities: Vec::new(),
         }
     }

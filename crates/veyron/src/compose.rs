@@ -21,7 +21,9 @@ pub fn bootstrap() -> AppRuntime {
             Box::new(LibvirtHypervisor::new())
         };
 
-    let dynamicgpu = DynamicGpuProgram::new();
+    // Programs started on the GPU write their output here, one file each.
+    let dynamicgpu =
+        DynamicGpuProgram::new().with_output_folder(TransferJournal::default_folder("programs"));
     dynamicgpu.set_location(dynamicgpu_location(
         std::env::var_os("VEYRON_DYNAMICGPU"),
         &veyron_core::prefs::load_preferences().dynamicgpu_path,

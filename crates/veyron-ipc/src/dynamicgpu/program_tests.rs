@@ -8,6 +8,7 @@
 
 use super::program::{Report as ProgramReport, Status, LAUNCHER as PROGRAM_LAUNCHER};
 use super::*;
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1004,4 +1005,296 @@ fn the_launcher_hands_over_the_lock_and_the_authorization() {
         "switch-to-vm --json --authorize switch-to-vm:0000:e2:00.0"
     );
     assert!(!PROGRAM_LAUNCHER.contains("<<<"), "no answer is fed to it");
+}
+
+// ------------------------------------------------- dynamicgpu run -- <program>
+
+impl Fake {
+    fn run_request(command: &[&str]) -> OffloadRequest {
+        OffloadRequest {
+            gpu: PciAddress::new(0, 0xe2, 0, 0),
+            command: command.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// Start a program and wait for its end.
+    fn start(&self, command: &[&str]) -> (Result<OffloadStarted>, Option<OffloadEnd>) {
+        self.client.probe();
+        let (sender, receiver) = mpsc::channel();
+        let result = self.client.start_program(
+            &Self::run_request(command),
+            Box::new(move |end| {
+                let _ = sender.send(end);
+            }),
+        );
+        let end = receiver.recv_timeout(Duration::from_secs(10)).ok();
+        (result, end)
+    }
+
+    fn refused(&self, words: &str) {
+        let marker = self.folder.join("started");
+        let (result, end) = self.start(&["touch", marker.to_str().unwrap()]);
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::OffloadRefused(_)), "{error}");
+        assert!(error.to_string().contains(words), "{error}");
+        assert_eq!(end, None, "nothing ran, so nothing ended");
+        assert!(!marker.exists(), "the program must not run");
+    }
+}
+
+#[test]
+fn run_is_offered_only_by_a_dynamicgpu_that_has_it() {
+    // Every build has it, also the normal build that cannot switch.
+    for scenario in ["", "normal-build"] {
+        let fake = Fake::new(scenario);
+        fake.client.probe();
+        let available = fake.client.offload();
+        assert!(available.is_available(), "{scenario}: {available:?}");
+        assert!(matches!(
+            available,
+            OffloadAvailability::Available {
+                simulated: true,
+                ..
+            }
+        ));
+    }
+    let old = Fake::new("no-run");
+    old.client.probe();
+    let reason = old.client.offload().describe();
+    assert!(reason.contains("has no run command"), "{reason}");
+    old.refused("has no run command");
+
+    let missing = DynamicGpuProgram::new();
+    missing.set_location(Some("/nonexistent/DynamicGPU".into()));
+    missing.probe();
+    assert!(!missing.offload().is_available());
+}
+
+#[test]
+fn a_program_gets_the_nvidia_settings_and_nothing_else_changes() {
+    let mut fake = Fake::new("");
+    // As inherited from the desktop file that keeps programs on the host GPU.
+    fake.client.environment.extend([
+        (
+            "VK_DRIVER_FILES".to_string(),
+            "/usr/share/vulkan/icd.d/intel_icd.json".to_string(),
+        ),
+        (
+            "VK_ICD_FILENAMES".into(),
+            "/usr/share/vulkan/icd.d/intel_icd.json".into(),
+        ),
+        (
+            "__EGL_VENDOR_LIBRARY_FILENAMES".into(),
+            "/usr/share/glvnd/egl_vendor.d/50_mesa.json".into(),
+        ),
+        ("KWIN_DRM_DEVICES".into(), "/dev/dri/card1".into()),
+        ("DISABLE_LAYER_NV_OPTIMUS_1".into(), "1".into()),
+        ("LANG".into(), "C.UTF-8".into()),
+    ]);
+    let output = fake.folder.join("environment");
+    let script = format!("env >{}; sleep 0.3", output.display());
+    let (started, end) = fake.start(&["sh", "-c", &script]);
+    let started = started.unwrap();
+    assert!(started.confirmed, "the mark was seen");
+    assert_eq!(started.ended_early, None);
+    assert_eq!(started.name, "sh");
+    assert_eq!(end, Some(OffloadEnd::Exited(0)));
+    let environment: BTreeMap<String, String> = fs::read_to_string(&output)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    // OpenGL through GLX and EGL, and Vulkan through NVIDIA's layer.
+    assert_eq!(environment["__NV_PRIME_RENDER_OFFLOAD"], "1");
+    assert_eq!(environment["__GLX_VENDOR_LIBRARY_NAME"], "nvidia");
+    assert_eq!(environment["__VK_LAYER_NV_optimus"], "NVIDIA_only");
+    assert_eq!(environment["DYNAMICGPU_OFFLOAD"], "0000:e2:00.0");
+    // The desktop's limits to the host GPU are lifted for this program only.
+    for limit in [
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "__EGL_VENDOR_LIBRARY_FILENAMES",
+        "DISABLE_LAYER_NV_OPTIMUS_1",
+    ] {
+        assert!(!environment.contains_key(limit), "{limit}");
+    }
+    // KWin's settings and everything else pass unchanged.
+    assert_eq!(environment["KWIN_DRM_DEVICES"], "/dev/dri/card1");
+    assert_eq!(environment["LANG"], "C.UTF-8");
+    // Veyron's own environment was not changed.
+    assert!(std::env::var_os("__NV_PRIME_RENDER_OFFLOAD").is_none());
+}
+
+#[test]
+fn arguments_and_exit_codes_pass_through_unchanged() {
+    let fake = Fake::new("");
+    let output = fake.folder.join("arguments");
+    let script = format!("printf '%s\\n' \"$@\" >{}; exit 7", output.display());
+    let (started, end) = fake.start(&["sh", "-c", &script, "sh", "a b", "", "--flag"]);
+    let started = started.unwrap();
+    assert_eq!(end, Some(OffloadEnd::Exited(7)));
+    // Ended so quickly that it may have been seen or not.
+    if let Some(code) = started.ended_early {
+        assert_eq!(code, 7);
+    }
+    assert_eq!(fs::read_to_string(output).unwrap(), "a b\n\n--flag\n");
+}
+
+#[test]
+fn a_crashed_program_is_reported_as_such() {
+    let fake = Fake::new("");
+    let (started, end) = fake.start(&["sh", "-c", "sleep 0.3; kill -SEGV $$"]);
+    assert!(started.unwrap().confirmed);
+    assert_eq!(end, Some(OffloadEnd::Signalled(11)));
+}
+
+#[test]
+fn run_refuses_while_the_vm_side_has_the_gpu() {
+    let fake = Fake::new("");
+    assert!(matches!(fake.run(ToGuest).0, TransferEnd::Completed { .. }));
+    fake.refused("with the VM side. Return it first");
+    assert!(matches!(fake.run(ToHost).0, TransferEnd::Completed { .. }));
+    let (started, _) = fake.start(&["true"]);
+    assert!(started.is_ok());
+}
+
+#[test]
+fn run_refuses_after_an_unfinished_switch() {
+    let fake = Fake::new("");
+    fs::create_dir_all(fake.folder.join("state")).unwrap();
+    fs::write(fake.folder.join("state/position"), "needs_attention\n").unwrap();
+    fake.refused("did not finish cleanly");
+}
+
+#[test]
+fn run_refuses_during_a_switch() {
+    let fake = Fake::new("");
+    fs::create_dir_all(fake.folder.join("state")).unwrap();
+    fs::write(fake.folder.join("state/lock"), "").unwrap();
+    // A switch holds DynamicGPU's lock exclusively.
+    let switching = File::open(fake.folder.join("state/lock")).unwrap();
+    switching.lock().unwrap();
+    fake.refused("A switch is running right now");
+    drop(switching);
+    assert!(fake.start(&["true"]).0.is_ok());
+}
+
+#[test]
+fn run_refuses_without_confirmed_roles_and_for_amd_and_intel() {
+    Fake::new("unconfirmed").refused("roles have not been confirmed");
+    for (vendor, name) in [("amd", "an AMD"), ("intel", "an Intel")] {
+        Fake::with("", &[("SIMULATION_PRIMARY", vendor)])
+            .refused(&format!("cannot start programs on {name} primary GPU yet"));
+    }
+}
+
+#[test]
+fn a_missing_program_is_explained() {
+    let fake = Fake::new("");
+    let (result, end) = fake.start(&["veyron-no-such-program"]);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("veyron-no-such-program could not be started"),
+        "{error}"
+    );
+    assert_eq!(end, None);
+    let error = fake
+        .client
+        .start_program(&Fake::run_request(&["./relative"]), Box::new(|_| {}))
+        .unwrap_err();
+    assert!(error.to_string().contains("not a full path"), "{error}");
+}
+
+#[test]
+fn the_output_of_a_program_is_kept_per_program() {
+    let mut fake = Fake::new("");
+    let folder = fake.folder.join("programs");
+    fake.client.output_folder = Some(folder.clone());
+    let (started, end) = fake.start(&["sh", "-c", "echo hello; echo trouble >&2; sleep 0.2"]);
+    let started = started.unwrap();
+    assert_eq!(end, Some(OffloadEnd::Exited(0)));
+    assert_eq!(
+        started.output.as_deref(),
+        Some(folder.join("sh.log").as_path())
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("sh.log")).unwrap(),
+        "hello\ntrouble\n"
+    );
+    // A refusal is read from the same file.
+    fs::write(fake.folder.join("state/position"), "vm\n").unwrap();
+    fake.refused("with the VM side");
+}
+
+/// On real hardware, with the real DynamicGPU, while Linux has the primary
+/// GPU: `VEYRON_REAL_DYNAMICGPU=<DynamicGPU folder> cargo test -p veyron-ipc
+/// -- --ignored real_dynamicgpu`. Starts `vulkaninfo --summary` and
+/// `glxinfo -B` through Veyron's own launch code and checks that they ran on
+/// the NVIDIA GPU; nothing is switched.
+#[test]
+#[ignore = "needs the real DynamicGPU and an NVIDIA primary GPU on the nvidia driver"]
+fn real_dynamicgpu_starts_programs_on_the_nvidia_gpu() {
+    let folder = PathBuf::from(
+        std::env::var_os("VEYRON_REAL_DYNAMICGPU").expect("set VEYRON_REAL_DYNAMICGPU"),
+    );
+    let output = std::env::temp_dir().join(format!("veyron-real-run-{}", std::process::id()));
+    let client = DynamicGpuProgram::new().with_output_folder(Some(output.clone()));
+    client.set_location(Some(folder));
+    assert!(client.probe().is_usable() || client.offload().is_available());
+    let available = client.offload();
+    assert!(
+        matches!(
+            available,
+            OffloadAvailability::Available {
+                simulated: false,
+                ..
+            }
+        ),
+        "{available:?}"
+    );
+    let selection = client.selection().expect("DynamicGPU reports its roles");
+    assert!(selection.roles_confirmed);
+    let gpu = selection.primary.expect("a primary GPU").address;
+    let start = |command: &[&str]| {
+        let (sender, receiver) = mpsc::channel();
+        let started = client
+            .start_program(
+                &OffloadRequest {
+                    gpu: gpu.clone(),
+                    command: command.iter().map(ToString::to_string).collect(),
+                },
+                Box::new(move |end| {
+                    let _ = sender.send(end);
+                }),
+            )
+            .unwrap();
+        let end = receiver.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(end, OffloadEnd::Exited(0), "{command:?}");
+        fs::read_to_string(started.output.unwrap()).unwrap()
+    };
+    let vulkan = start(&["vulkaninfo", "--summary"]);
+    let first = vulkan
+        .split("GPU0:")
+        .nth(1)
+        .and_then(|gpu| gpu.lines().find(|line| line.contains("deviceName")))
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        first.contains("NVIDIA"),
+        "Vulkan's first GPU: {first}\n{vulkan}"
+    );
+    let opengl = start(&["glxinfo", "-B"]);
+    assert!(
+        opengl
+            .lines()
+            .any(|line| line.starts_with("OpenGL renderer string") && line.contains("NVIDIA")),
+        "{opengl}"
+    );
+    let environment = start(&["sh", "-c", "env"]);
+    assert!(
+        environment.contains(&format!("DYNAMICGPU_OFFLOAD={gpu}")),
+        "{environment}"
+    );
+    let _ = fs::remove_dir_all(output);
 }

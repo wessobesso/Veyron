@@ -332,6 +332,71 @@ pub enum TransferEnd {
     StillRunning { detail: String },
 }
 
+/// Whether DynamicGPU can start programs on its primary GPU (`dynamicgpu run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OffloadAvailability {
+    /// A `dynamicgpu` program with the `run` command was found. Any build has
+    /// it; it does not need the hardware test build.
+    Available {
+        program: String,
+        /// A test program that never touches hardware.
+        simulated: bool,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+impl OffloadAvailability {
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available { .. })
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Available { program, .. } => format!("dynamicgpu run, from {program}"),
+            Self::Unavailable { reason } => reason.clone(),
+        }
+    }
+}
+
+/// Start one program on a GPU with `dynamicgpu run -- <command>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffloadRequest {
+    /// The GPU that Veyron checked. DynamicGPU starts the program on its
+    /// confirmed primary GPU, and Veyron confirms that this is the same one.
+    pub gpu: PciAddress,
+    /// The program and its arguments, passed on unchanged.
+    pub command: Vec<String>,
+}
+
+/// A program that DynamicGPU started on the GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffloadStarted {
+    pub pid: u32,
+    /// The program's name, for messages.
+    pub name: String,
+    /// Where the program's output goes.
+    pub output: Option<PathBuf>,
+    /// The program ended before Veyron saw it start on the GPU, with this
+    /// exit code (-1 after a signal). It ran, but it may not have rendered
+    /// anything.
+    pub ended_early: Option<i32>,
+    /// Veyron saw DynamicGPU's mark for the requested GPU in the program's
+    /// environment, so `dynamicgpu run` checked the GPU and started it there.
+    pub confirmed: bool,
+}
+
+/// How a started program ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OffloadEnd {
+    Exited(i32),
+    /// Ended by a signal, for example after a crash.
+    Signalled(i32),
+    /// Veyron could not wait for it.
+    Unknown(String),
+}
+
 /// Optional integration port for the independent DynamicGPU project.
 ///
 /// Veyron remains a complete VM manager when this port reports absence.
@@ -367,4 +432,24 @@ pub trait DynamicGpuIntegration: Send + Sync {
         lock: &TransferLock,
         progress: &mut dyn FnMut(String),
     ) -> TransferEnd;
+
+    /// Whether `dynamicgpu run` can be used, as of the last probe.
+    fn offload(&self) -> OffloadAvailability {
+        OffloadAvailability::Unavailable {
+            reason: "This DynamicGPU connection cannot start programs on a GPU.".into(),
+        }
+    }
+
+    /// Start one program with `dynamicgpu run`, as the desktop user. Returns
+    /// once the program runs on the GPU, or DynamicGPU refused, which is an
+    /// error that starts nothing. `ended` is called when the program exits.
+    fn start_program(
+        &self,
+        _request: &OffloadRequest,
+        _ended: Box<dyn FnOnce(OffloadEnd) + Send>,
+    ) -> Result<OffloadStarted> {
+        Err(crate::error::Error::OffloadRefused(
+            self.offload().describe(),
+        ))
+    }
 }

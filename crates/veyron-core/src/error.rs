@@ -47,6 +47,11 @@ pub enum Error {
     #[error("GPU transfer: {0}")]
     GpuTransfer(String),
 
+    /// A program could not be started on a GPU with DynamicGPU's
+    /// `dynamicgpu run`. Nothing was started.
+    #[error("program not started on the GPU: {0}")]
+    OffloadRefused(String),
+
     /// The hypervisor returned an error during a hypervisor operation.
     #[error("hypervisor error: {0}")]
     Hypervisor(String),
@@ -184,6 +189,9 @@ impl Error {
             }
             Self::GpuTransfer(_) => {
                 "Open GPUs to see the current state of the GPU."
+            }
+            Self::OffloadRefused(_) => {
+                "The GPUs window shows whether programs can start on the GPU now, and why not."
             }
             Self::GpuRefused(_) => {
                 "The GPUs window shows every check and the host preparation that is missing."

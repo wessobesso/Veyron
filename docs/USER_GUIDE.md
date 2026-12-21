@@ -82,6 +82,16 @@ No other virtual machine may run during a switch. The ordinary **Start** is disa
 
 While a GPU's state is not verified, Veyron refuses every other use of it. Veyron never restarts the desktop, ends programs, or interrupts a running transfer. A success is never assumed from a finished command alone.
 
+### Programs on the GPU
+
+While Linux has DynamicGPU's primary GPU, you can start a single program on it, such as a game or a benchmark, without moving anything. The desktop and every other program stay on the host GPU.
+
+1. In **GPUs**, select the primary GPU. **Programs on this GPU** shows the checks: confirmed roles, an NVIDIA GPU, a DynamicGPU that has `dynamicgpu run`, Linux owning the whole GPU on the `nvidia` driver, and its device files.
+2. Type the program and its arguments into **Run on this GPU**, for example `vkcube`, `~/GravityMark/GravityMark.x64 -vk`, or `sh -c 'vkcube --c 300'`, and choose **Run on GPU**. No password is needed. Quotes work like in a terminal; variables, pipes, and redirections need `sh -c '…'`.
+3. The status line says when the program runs on the GPU, with its process number. Its output goes to `~/.local/state/veyron/programs/<program>.log`.
+
+While such a program, or anything it started, runs, **Start with GPU…** is refused and the GPUs window lists them. Close them first. Programs cannot start while a machine has the GPU or a transfer runs. Only NVIDIA primary GPUs are supported; for Steam games, use the launch option `dynamicgpu run -- %command%`.
+
 ## Troubleshooting
 
 | Problem | What to do |
@@ -95,6 +105,9 @@ While a GPU's state is not verified, Veyron refuses every other use of it. Veyro
 | DynamicGPU is "not found" | Install it, or choose its folder in **Preferences > GPU** |
 | "Role not confirmed in DynamicGPU" | Start DynamicGPU's menu once (`sudo ./dynamicgpu`, or `sudo dynamicgpu menu`) and confirm the roles |
 | A GPU switch ended as Unknown | **Return GPU to host…**; if refused, restart the computer |
+| **Run on GPU** is disabled | The checks under **Programs on this GPU** say why: the GPU must be DynamicGPU's NVIDIA primary GPU, with Linux, on the `nvidia` driver |
+| A program started with **Run on GPU** still uses the Intel GPU | It handed its work to a copy that was already running; close that first. Its output is in `~/.local/state/veyron/programs/` |
+| "Programs started on this GPU … are still running" | Close them, and whatever they started; the GPUs window lists them |
 
 For a bug report, attach the exported System Check report and `~/.local/state/veyron/veyron.log`. Neither contains passwords or disk contents.
 

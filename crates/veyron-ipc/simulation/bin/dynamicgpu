@@ -31,6 +31,12 @@
 #   schema          answers in an unknown, newer format
 #   lies            says it succeeded, and moves nothing
 #   garbled         answers check with a value that DynamicGPU does not have
+#   no-run          an older DynamicGPU without the run command
+#
+# "run -- PROGRAM..." starts a program as DynamicGPU's run does: the same
+# refusals and exit codes (125 refused, 126 cannot run, 127 not found), its
+# shared lock on "lock" in the state folder, and the same settings. It then
+# becomes the program. Only an NVIDIA primary GPU is accepted.
 set -u
 state=${SIMULATION_STATE:-${TMPDIR:-/tmp}/veyron-simulated-dynamicgpu-$(id -u)}
 scenario=${SIMULATION:-}
@@ -377,6 +383,39 @@ EOF
     ;;
 switch-to-vm|switch-to-host)
     switch "$@" ;;
+run)
+    shift
+    [ "$scenario" = no-run ] && { echo "error: unrecognized subcommand 'run'" >&2; exit 2; }
+    case ${1:-} in
+        --help) echo "Start one program on the primary GPU while Linux has it"; exit 0 ;;
+        --) shift ;;
+    esac
+    [ $# -gt 0 ] || { echo "error: the following required arguments were not provided: <PROGRAM>..." >&2; exit 2; }
+    no() { echo "dynamicgpu run: $*" >&2; exit 125; }
+    [ "$(id -u)" = 0 ] && no "Start programs as yourself, not with sudo: a program run as root cannot use your desktop."
+    if [ -e "$state/lock" ]; then
+        exec 9<"$state/lock" || no "$state/lock cannot be opened"
+        flock -s -n 9 || no "A switch is running right now. Wait for it to finish."
+    fi
+    [ "$scenario" = busy ] && no "A switch is running right now. Wait for it to finish."
+    [ "$confirmed" = true ] || no "The GPU roles have not been confirmed. Start DynamicGPU first: sudo dynamicgpu menu"
+    case $position in
+        vm) no "The primary GPU is with the VM side. Return it first: sudo dynamicgpu switch-to-host" ;;
+        moving|needs_attention|reboot_required)
+            no "The last switch did not finish cleanly, so the primary GPU cannot be used. Run: dynamicgpu status" ;;
+    esac
+    case $primary in
+        amd) no "DynamicGPU cannot start programs on an AMD primary GPU yet." ;;
+        intel) no "DynamicGPU cannot start programs on an Intel primary GPU yet." ;;
+    esac
+    mkdir -p "$state" && printf '%s\n' "$@" >"$state/run-arguments"
+    command -v -- "$1" >/dev/null || { echo "dynamicgpu run: $1 could not be started: No such file or directory (os error 2)" >&2; exit 127; }
+    # DynamicGPU's lock closes when it becomes the program.
+    exec 9<&-
+    exec env -u VK_DRIVER_FILES -u VK_ICD_FILENAMES -u __EGL_VENDOR_LIBRARY_FILENAMES \
+        -u DISABLE_LAYER_NV_OPTIMUS_1 \
+        __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia \
+        __VK_LAYER_NV_optimus=NVIDIA_only DYNAMICGPU_OFFLOAD="$GPU" "$@" ;;
 *)
     echo "error: unrecognized command" >&2
     exit 2 ;;

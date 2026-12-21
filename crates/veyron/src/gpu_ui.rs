@@ -1,4 +1,5 @@
-//! The GPU window: inventory, compatibility, assignment, and runtime switching.
+//! The GPU window: inventory, compatibility, assignment, runtime switching, and
+//! programs started on DynamicGPU's primary GPU.
 
 use std::sync::{Arc, Mutex};
 
@@ -7,12 +8,14 @@ use std::time::Duration;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use veyron_core::gpu::device::{FunctionKind, GpuDevice, GpuInventory, GpuRole, IommuState};
 use veyron_core::gpu::handoff::{HandoffReview, OpenTransfer};
+use veyron_core::gpu::offload::{self, OffloadSituation};
 use veyron_core::gpu::passthrough::{
-    check_gpu, overall, AssignmentMode, Check, GpuChange, GpuReview, PciAssignments, Support,
-    VmPciAssignment,
+    check_gpu, first_blocker, overall, AssignmentMode, Check, GpuChange, GpuReview, PciAssignments,
+    Support, VmPciAssignment,
 };
 use veyron_core::integration::{
-    DynamicGpuAvailability, DynamicGpuSelection, OwnershipReport, RoleGpu, TransferDirection,
+    DynamicGpuAvailability, DynamicGpuSelection, OffloadAvailability, OffloadEnd, OffloadStarted,
+    OwnershipReport, RoleGpu, TransferDirection,
 };
 use veyron_core::vm::{VmPowerState, VmSummary};
 use veyron_core::{AppRuntime, BackendReadiness};
@@ -41,6 +44,8 @@ struct Loaded {
     /// What DynamicGPU says about each GPU, in the order of the inventory.
     owners: Vec<Option<OwnershipReport>>,
     open: OpenTransfer,
+    /// Whether DynamicGPU can start programs on its primary GPU.
+    offload: OffloadAvailability,
 }
 
 /// What the review dialog shows. Only this can be confirmed.
@@ -128,6 +133,10 @@ pub fn bind(
     window.on_runtime_assign_requested(on(GpuManagerWindow::review_runtime_assignment));
     window.on_runtime_start_requested(on(GpuManagerWindow::review_start));
     window.on_runtime_return_requested(on(GpuManagerWindow::review_return));
+    window.on_offload_requested({
+        let manager = manager.clone();
+        move |command| manager.start_offload(command.to_string())
+    });
     window.on_close_requested(on(GpuManagerWindow::close));
     window.on_gpu_selected({
         let manager = manager.clone();
@@ -265,6 +274,7 @@ impl GpuManagerWindow {
                 });
                 let dynamicgpu = runtime.dynamic_gpu().probe();
                 let selection = runtime.dynamic_gpu().selection();
+                let offload = runtime.dynamic_gpu().offload();
                 let owners = inventory
                     .gpus
                     .iter()
@@ -284,6 +294,7 @@ impl GpuManagerWindow {
                     selection,
                     owners,
                     open: runtime.open_transfer(),
+                    offload,
                 })
             },
             move |manager, result| {
@@ -375,6 +386,74 @@ impl GpuManagerWindow {
             runtime.dynamic_gpu().probe();
             runtime.review_gpu_return().map(Pending::Transfer)
         });
+    }
+
+    /// Start one program on the selected GPU with `dynamicgpu run`.
+    fn start_offload(&self, text: String) {
+        let Some(gpu) = self.state().gpu.clone() else {
+            return;
+        };
+        let home = std::env::var("HOME").ok();
+        let command = match split_command(&text, home.as_deref()) {
+            Ok(command) => command,
+            Err(reason) => {
+                {
+                    let mut state = self.state();
+                    state.status = "Nothing was started.".into();
+                    state.error = reason;
+                }
+                self.refresh();
+                return;
+            }
+        };
+        let name = program_name(&command[0]);
+        let operation = self
+            .activity
+            .begin("GPU", &format!("Starting {name} on GPU {gpu}"));
+        let runtime = Arc::clone(&self.runtime);
+        let ended = self.program_ended(name.clone());
+        self.run(
+            &format!("Starting {name} on GPU {gpu}…"),
+            move || match runtime.start_offloaded(&gpu, command, ended) {
+                Ok(started) => {
+                    let message = started_message(&started, &gpu);
+                    operation.succeed(&message);
+                    Ok(message)
+                }
+                Err(error) => {
+                    operation.record_error(&error);
+                    Err(error_message(&error))
+                }
+            },
+            |manager, result| match result {
+                Ok(message) => manager.load(&message),
+                Err(error) => {
+                    manager.state().last_failure = Some(error);
+                    manager.load("");
+                }
+            },
+        );
+    }
+
+    /// Tell the window when a started program ends, so that the list of
+    /// programs on the GPU, and what they block, is read again.
+    fn program_ended(&self, name: String) -> Box<dyn FnOnce(OffloadEnd) + Send> {
+        let manager = self.clone();
+        Box::new(move |end| {
+            let _ = slint::invoke_from_event_loop(move || {
+                let message = ended_message(&name, &end);
+                let visible = manager
+                    .window
+                    .upgrade()
+                    .is_some_and(|window| window.window().is_visible());
+                if visible && !manager.state().busy {
+                    manager.load(&message);
+                } else if visible {
+                    manager.state().status = message;
+                    manager.refresh();
+                }
+            });
+        })
     }
 
     fn review(
@@ -769,6 +848,19 @@ impl GpuManagerWindow {
                 selected.and_then(|index| loaded.owners[index].as_ref()),
                 &loaded.open,
             )));
+            let view = offload_view(
+                loaded,
+                gpu,
+                selected.and_then(|index| loaded.owners[index].as_ref()),
+            );
+            window.set_offload_visible(view.visible);
+            window.set_offload_enabled(view.enabled);
+            window.set_offload_checks(checks_model(&view.checks));
+            window.set_offload_details(entries(view.details));
+            window.set_offload_hint(view.hint.into());
+        } else {
+            window.set_offload_visible(false);
+            window.set_offload_enabled(false);
         }
 
         let machine = loaded
@@ -955,6 +1047,17 @@ fn runtime_entries(
         ));
     }
     entries.push((
+        "Programs started on it".into(),
+        if gpu.started.is_empty() {
+            "None running".into()
+        } else {
+            format!(
+                "{}. The GPU cannot move to a virtual machine until they exit.",
+                offload::list(&gpu.started)
+            )
+        },
+    ));
+    entries.push((
         "Open transfer".into(),
         match open {
             OpenTransfer::None => "None".into(),
@@ -1043,6 +1146,186 @@ fn selection_entries(selection: &DynamicGpuSelection, gpu: &GpuDevice) -> Vec<(S
             .map(|change| ("Changed since verification".to_string(), change.clone())),
     );
     entries
+}
+
+/// What the window shows about programs on one GPU.
+struct OffloadView {
+    visible: bool,
+    enabled: bool,
+    checks: Vec<Check>,
+    details: Vec<(String, String)>,
+    hint: String,
+}
+
+fn offload_view(loaded: &Loaded, gpu: &GpuDevice, owner: Option<&OwnershipReport>) -> OffloadView {
+    let selection = loaded.selection.as_ref();
+    let is = |role: Option<&RoleGpu>| role.is_some_and(|role| role.address == gpu.pci_address);
+    let host = selection.is_some_and(|selection| is(selection.host.as_ref()));
+    let primary = selection.is_some_and(|selection| is(selection.primary.as_ref()));
+    let shows_desktop = gpu.outputs.iter().any(|output| output.enabled);
+    // The desktop's own GPU needs no help, so the section is left out there.
+    let visible =
+        !host && (primary || !gpu.started.is_empty() || (!gpu.integrated && !shows_desktop));
+    let checks = offload::checks(&OffloadSituation {
+        inventory: &loaded.inventory,
+        gpu,
+        available: &loaded.offload,
+        selection,
+        owner,
+        open: &loaded.open,
+    });
+    let blocker = first_blocker(&checks)
+        .map(|check| format!("{}: {}", check.title, check.detail.trim_end_matches('.')));
+    let mut details = vec![(
+        "Running here".to_string(),
+        if gpu.started.is_empty() {
+            "No program started on this GPU is running.".to_string()
+        } else {
+            format!(
+                "{}. While they or anything they started run, the GPU cannot move to a virtual machine.",
+                offload::list(&gpu.started)
+            )
+        },
+    )];
+    if loaded.inventory.hidden_processes > 0 {
+        details.push((
+            "Not visible".into(),
+            format!(
+                "{} processes of other users could not be read. Before a switch, DynamicGPU checks them as root.",
+                loaded.inventory.hidden_processes
+            ),
+        ));
+    }
+    details.push(("Started with".into(), loaded.offload.describe()));
+    let hint = match &blocker {
+        None => "Starts the program as you, with dynamicgpu run. A name without a path is looked up in PATH. No shell is involved: quotes work, but variables, pipes, and redirections do not; use sh -c '…' for those.".into(),
+        Some(reason) => format!("Programs cannot start on this GPU now. {reason}."),
+    };
+    OffloadView {
+        visible,
+        enabled: blocker.is_none(),
+        checks,
+        details,
+        hint,
+    }
+}
+
+/// "vkcube" for "/usr/bin/vkcube".
+fn program_name(program: &str) -> String {
+    program
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(program)
+        .to_string()
+}
+
+fn started_message(started: &OffloadStarted, gpu: &veyron_core::ids::PciAddress) -> String {
+    let output = started
+        .output
+        .as_ref()
+        .map(|path| format!(" Its output goes to {}.", path.display()))
+        .unwrap_or_default();
+    let name = &started.name;
+    let pid = started.pid;
+    match started.ended_early {
+        Some(code) if code >= 0 => format!(
+            "{name} was started on GPU {gpu} and ended right away with exit code {code}.{output}"
+        ),
+        Some(_) => format!(
+            "{name} was started on GPU {gpu} and was ended right away by a signal.{output}"
+        ),
+        None if started.confirmed => format!(
+            "{name} runs on GPU {gpu} (PID {pid}), started by DynamicGPU. The desktop stays on the host GPU. Until {name} and everything it started have exited, the GPU cannot move to a virtual machine.{output}"
+        ),
+        None => format!(
+            "{name} was started with dynamicgpu run (PID {pid}), but Veyron did not see it reach GPU {gpu} yet. It keeps running; the GPUs window lists it once it does.{output}"
+        ),
+    }
+}
+
+fn ended_message(name: &str, end: &OffloadEnd) -> String {
+    let how = match end {
+        OffloadEnd::Exited(0) => format!("{name} has ended."),
+        OffloadEnd::Exited(code) => format!("{name} has ended with exit code {code}."),
+        OffloadEnd::Signalled(signal) => format!("{name} was ended by signal {signal}."),
+        OffloadEnd::Unknown(reason) => format!("Veyron lost track of {name}: {reason}."),
+    };
+    format!("{how} The GPU can move again once nothing else started on it runs.")
+}
+
+/// Split a command line into the program and its arguments, as a shell
+/// would for plain words and quotes, without running a shell. Variables,
+/// pipes, and redirections are refused rather than passed on literally.
+fn split_command(text: &str, home: Option<&str>) -> Result<Vec<String>, String> {
+    const SHELL: &str = "Variables, pipes, redirections, and command lists need a shell. Start one on the GPU instead: sh -c '…'.";
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut letters = text.chars();
+    while let Some(letter) = letters.next() {
+        match letter {
+            ' ' | '\t' | '\n' => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match letters.next() {
+                        Some('\'') => break,
+                        Some(letter) => word.push(letter),
+                        None => return Err("A single quote (') is not closed.".into()),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match letters.next() {
+                        Some('"') => break,
+                        Some('\\') => match letters.next() {
+                            Some(letter @ ('"' | '\\' | '$' | '`')) => word.push(letter),
+                            Some(letter) => {
+                                word.push('\\');
+                                word.push(letter);
+                            }
+                            None => return Err("A double quote (\") is not closed.".into()),
+                        },
+                        Some('$' | '`') => return Err(SHELL.into()),
+                        Some(letter) => word.push(letter),
+                        None => return Err("A double quote (\") is not closed.".into()),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                match letters.next() {
+                    Some(letter) => word.push(letter),
+                    None => return Err("The command ends with a backslash.".into()),
+                }
+            }
+            '|' | '&' | ';' | '<' | '>' | '$' | '`' | '(' | ')' => return Err(SHELL.into()),
+            letter => {
+                in_word = true;
+                word.push(letter);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    if words.is_empty() {
+        return Err("Type the program to run, and its arguments.".into());
+    }
+    for word in &mut words {
+        if word == "~" || word.starts_with("~/") {
+            let home = home.ok_or("The home folder is not known, so ~ cannot be used.")?;
+            word.replace_range(..1, home);
+        }
+    }
+    Ok(words)
 }
 
 fn saved_message(review: &GpuReview) -> String {
@@ -1482,6 +1765,75 @@ mod tests {
         let texts = review_texts(&refused);
         assert!(texts.heading.contains("cannot be assigned"));
         assert!(texts.confirm.is_empty());
+    }
+
+    #[test]
+    fn commands_are_split_like_a_terminal_without_a_shell() {
+        let split = |text| split_command(text, Some("/home/someone"));
+        assert_eq!(split("vkcube").unwrap(), ["vkcube"]);
+        assert_eq!(
+            split("  ./GravityMark.x64   -vk -benchmark 1 ").unwrap(),
+            ["./GravityMark.x64", "-vk", "-benchmark", "1"]
+        );
+        assert_eq!(
+            split(r#"~/FurMark/furmark --demo "furmark gl" '' a\ b "q\"uote" 'it''s'"#).unwrap(),
+            [
+                "/home/someone/FurMark/furmark",
+                "--demo",
+                "furmark gl",
+                "",
+                "a b",
+                "q\"uote",
+                "its"
+            ]
+        );
+        assert_eq!(
+            split("sh -c 'env | grep NV'").unwrap(),
+            ["sh", "-c", "env | grep NV"]
+        );
+        for shell in [
+            "vkcube | tee log",
+            "a && b",
+            "echo $HOME",
+            "a > out",
+            "a; b",
+            "\"$x\"",
+        ] {
+            assert!(split(shell).unwrap_err().contains("sh -c"), "{shell}");
+        }
+        for broken in ["'open", "\"open", "end\\"] {
+            assert!(split(broken).unwrap_err().contains("not closed") || broken.ends_with('\\'));
+        }
+        assert!(split("   ").unwrap_err().contains("Type the program"));
+        assert!(split_command("~/game", None)
+            .unwrap_err()
+            .contains("home folder"));
+    }
+
+    #[test]
+    fn program_messages_say_what_is_known() {
+        let gpu = PciAddress::new(0, 2, 0, 0);
+        let started = |ended_early, confirmed| OffloadStarted {
+            pid: 42,
+            name: "vkcube".into(),
+            output: Some("/state/programs/vkcube.log".into()),
+            ended_early,
+            confirmed,
+        };
+        let running = started_message(&started(None, true), &gpu);
+        assert!(running.contains("runs on GPU 0000:02:00.0 (PID 42)"));
+        assert!(running.contains("cannot move to a virtual machine"));
+        assert!(running.contains("/state/programs/vkcube.log"));
+        let unseen = started_message(&started(None, false), &gpu);
+        assert!(unseen.contains("did not see it reach"), "{unseen}");
+        assert!(!unseen.contains("runs on"));
+        assert!(started_message(&started(Some(3), false), &gpu).contains("exit code 3"));
+        assert!(ended_message("vkcube", &OffloadEnd::Exited(0)).contains("can move again"));
+        assert!(ended_message("vkcube", &OffloadEnd::Signalled(11)).contains("signal 11"));
+        assert_eq!(
+            program_name("/opt/GravityMark/GravityMark.x64"),
+            "GravityMark.x64"
+        );
     }
 
     #[test]

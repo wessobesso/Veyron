@@ -82,6 +82,9 @@ pub(super) struct Program {
     pub(super) can_switch: bool,
     /// A test program that never touches hardware.
     pub(super) simulated: bool,
+    /// Has `dynamicgpu run`, which starts one program on the primary GPU.
+    /// Every build has it; older versions do not.
+    pub(super) can_run: bool,
 }
 
 impl Program {
@@ -375,11 +378,16 @@ impl DynamicGpuProgram {
             ))
             }
         };
+        // An older DynamicGPU answers an unknown command with an error.
+        let can_run = self
+            .read(path, &["run", "--help"])
+            .is_ok_and(|(status, _)| status.success());
         Ok(Program {
             path: path.to_path_buf(),
             version: clean(version),
             can_switch,
             simulated,
+            can_run,
         })
     }
 

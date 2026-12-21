@@ -548,6 +548,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
     refresh_create(&create, &lock_state(&state));
     about.set_theme_index(lock_state(&state).theme.index());
     about.set_version(env!("CARGO_PKG_VERSION").into());
+    preferences.set_version(env!("CARGO_PKG_VERSION").into());
     about.set_log_path(
         crate::app_log::path()
             .map(|path| path.display().to_string())

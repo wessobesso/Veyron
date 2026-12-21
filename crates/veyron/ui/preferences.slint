@@ -21,6 +21,7 @@ export component PreferencesWindow inherits Window {
     in property <string> privilege-hint: "";
     in property <string> gpu-status: "";
     in property <string> gpu-detail: "";
+    in property <string> version: "";
     in property <string> dynamicgpu-status: "";
     in property <string> dynamicgpu-detail: "";
     in-out property <string> dynamicgpu-path: "";
@@ -334,7 +335,7 @@ export component PreferencesWindow inherits Window {
                         }
 
                         Text {
-                            text: "Veyron 0.1.0";
+                            text: "Veyron " + root.version;
                             color: Palette.foreground;
                             font-size: 16px;
                             font-weight: 600;

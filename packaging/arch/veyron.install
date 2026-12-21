@@ -8,12 +8,17 @@ post_install() {
 ==>   - libvirt running:  sudo systemctl enable --now libvirtd.socket
 ==>   - for qemu:///system without prompts:  sudo usermod -aG libvirt $USER
 ==>     (then sign in again)
-==> Runtime GPU switching also needs DynamicGPU, which is a separate package.
+==> Runtime GPU switching, and starting programs on the primary GPU
+==> (GPUs > Run on GPU), need DynamicGPU, which is a separate package.
 MSG
 }
 
 post_upgrade() {
-  :
+  cat <<'MSG'
+==> Run on GPU (GPUs window) starts single programs on an NVIDIA primary GPU
+==> through DynamicGPU's dynamicgpu run. It needs a DynamicGPU that has that
+==> command; the System Check says whether yours does.
+MSG
 }
 
 post_remove() {

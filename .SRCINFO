@@ -1,6 +1,6 @@
 pkgbase = veyron
 	pkgdesc = Desktop manager for QEMU/KVM virtual machines, with GPU passthrough
-	pkgver = 0.1.0
+	pkgver = 0.1.1
 	pkgrel = 1
 	url = https://github.com/wessobesso/Veyron
 	install = veyron.install
@@ -32,10 +32,11 @@ pkgbase = veyron
 	optdepends = virt-viewer: open consoles in an external viewer
 	optdepends = xdg-desktop-portal: file dialogs (or kdialog, or zenity)
 	optdepends = polkit: authorization for runtime GPU switching (pkexec)
-	optdepends = dynamicgpu: runtime GPU switching, a separate project
+	optdepends = dynamicgpu: runtime GPU switching and programs on the primary GPU, a separate project
+	optdepends = nvidia-utils: programs on an NVIDIA primary GPU (PRIME render offload)
 	options = !lto
 	options = !debug
-	source = veyron-0.1.0.tar.gz::https://codeload.github.com/wessobesso/Veyron/tar.gz/refs/tags/v0.1.0
-	sha256sums = 6bd600b87b0d4c82351921259b30723e6c473c52a45968ee83bf0b147b6d567e
+	source = veyron-0.1.1.tar.gz::https://codeload.github.com/wessobesso/Veyron/tar.gz/refs/tags/v0.1.1
+	sha256sums = SKIP
 
 pkgname = veyron

@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 import { CheckItem, DetailEntry, GpuItem } from "types.slint";
 import { DetailRow, EmptyState, MutedText, Panel, SectionTitle } from "widgets.slint";
 
@@ -113,6 +113,13 @@ export component GpuWindow inherits Window {
     in property <bool> assign-enabled: false;
     in property <bool> remove-enabled: false;
     in property <string> machine-hint: "";
+    // Programs on the primary GPU, through DynamicGPU's dynamicgpu run.
+    in property <bool> offload-visible: false;
+    in property <bool> offload-enabled: false;
+    in property <[CheckItem]> offload-checks: [];
+    in property <[DetailEntry]> offload-details: [];
+    in property <string> offload-hint: "";
+    in-out property <string> offload-command: "";
 
     callback gpu-selected(int);
     callback machine-selected(int);
@@ -122,6 +129,7 @@ export component GpuWindow inherits Window {
     callback runtime-assign-requested();
     callback runtime-start-requested();
     callback runtime-return-requested();
+    callback offload-requested(string);
     callback close-requested();
 
     changed theme-index => { root.apply-theme(); }
@@ -204,6 +212,18 @@ export component GpuWindow inherits Window {
                             }
                         }
 
+                        if root.offload-visible: SectionTitle { text: "Programs on this GPU"; font-size: 15px; }
+                        if root.offload-visible: MutedText {
+                            text: "While Linux has this GPU, DynamicGPU can start single programs on it. The desktop and every other program stay on the host GPU. A program started here, and everything it starts, keeps the GPU from moving to a virtual machine until it exits.";
+                        }
+                        if root.offload-visible: VerticalLayout {
+                            for entry in root.offload-details: DetailRow {
+                                label: entry.label;
+                                value: entry.value;
+                            }
+                        }
+                        if root.offload-visible: CheckList { checks: root.offload-checks; }
+
                         SectionTitle { text: "PCI functions"; font-size: 15px; }
                         VerticalLayout {
                             for entry in root.gpu-functions: DetailRow {
@@ -274,6 +294,32 @@ export component GpuWindow inherits Window {
             }
             Rectangle { horizontal-stretch: 1; }
         }
+        if root.offload-visible && root.gpus.length > 0: HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Run on this GPU";
+                color: Palette.foreground;
+                vertical-alignment: center;
+            }
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Program and arguments, for example: vkcube, or ~/FurMark/furmark --demo furmark-gl";
+                text <=> root.offload-command;
+                enabled: !root.busy;
+                accessible-label: "Program to run on this GPU";
+                accepted(text) => {
+                    if (root.offload-enabled && !root.busy && text != "") {
+                        root.offload-requested(text);
+                    }
+                }
+            }
+            Button {
+                text: "Run on GPU";
+                enabled: root.offload-enabled && !root.busy && root.offload-command != "";
+                clicked => { root.offload-requested(root.offload-command); }
+            }
+        }
+        if root.offload-visible && root.gpus.length > 0: MutedText { text: root.offload-hint; }
         MutedText { text: root.machine-hint; }
         MutedText { text: root.status-text; }
         if root.error-text != "": Text {

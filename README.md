@@ -12,14 +12,14 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
   <img alt="Platform: Arch Linux" src="https://img.shields.io/badge/platform-Arch%20Linux-1793d1">
-  <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-informational">
+  <img alt="Version 0.1.1" src="https://img.shields.io/badge/version-0.1.1-informational">
 </p>
 
 ---
 
 Veyron is a graphical application for creating and running virtual machines on Linux. It uses **libvirt** to manage **QEMU/KVM** machines and presents them in a familiar manager window, in the style of VirtualBox but implemented independently.
 
-Its particular focus is computers with two GPUs. Veyron can give a GPU to a virtual machine permanently, or, together with the separate **[DynamicGPU](https://github.com/wessobesso/Dynamic_GPU)** project, move a GPU between Linux and a running virtual machine without restarting the computer. Every GPU change is reviewed before it happens, and counted as done only after its result has been verified.
+Its particular focus is computers with two GPUs. Veyron can give a GPU to a virtual machine permanently, or, together with the separate **[DynamicGPU](https://github.com/wessobesso/Dynamic_GPU)** project, move a GPU between Linux and a running virtual machine without restarting the computer, and start single programs, such as games and benchmarks, on that GPU while Linux has it. Every GPU change is reviewed before it happens, and counted as done only after its result has been verified.
 
 Veyron is a desktop application: it starts from the application menu and needs no terminal in normal use.
 
@@ -51,6 +51,7 @@ Veyron is a desktop application: it starts from the application menu and needs n
 - A GPUs window that shows every GPU with its driver, IOMMU group, the screens it drives, and the machines that use it, plus each check that allows or blocks passthrough, with the reason
 - **Permanent passthrough** of a whole GPU, with all its functions, to a powered-off machine, after a review of the exact change
 - **Runtime GPU switching** through DynamicGPU, using either its transfer scripts or its `dynamicgpu` program (see [GPU management](#gpu-management))
+- **Run on GPU**: start one program on DynamicGPU's NVIDIA primary GPU with `dynamicgpu run`, while the desktop and everything else stay on the host GPU. Programs started that way, and whatever they start, are listed and keep the GPU from moving to a virtual machine until they exit
 - DynamicGPU's hardware detection shown in Veyron: the processor vendor, which GPU stays with Linux and which can move, whether those roles are confirmed, and the implementation DynamicGPU selected for the platform, the host GPU, and the switching
 - Vendor-aware safety checks for Intel, AMD, and NVIDIA GPUs, such as refusing a switch while a program has the GPU's device files open (`/dev/dri`, `/dev/nvidia*`, `/dev/kfd`), and refusing an Intel GPU definition that would let libvirt take the GPU back by itself
 
@@ -142,7 +143,7 @@ sudo pacman -S --needed base-devel git rust desktop-file-utils appstream
 git clone https://github.com/wessobesso/Veyron.git
 cd Veyron
 packaging/arch/build-local.sh
-sudo pacman -U target/arch/veyron-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U target/arch/veyron-0.1.1-1-x86_64.pkg.tar.zst
 ```
 
 `build-local.sh` builds the package from your checkout with the project's PKGBUILD and runs its tests; no virtual machine is created or started. If your Rust comes from `rustup` rather than pacman, run `packaging/arch/build-local.sh target/arch --nodeps`.
@@ -196,13 +197,16 @@ Veyron offers three ways to use a physical GPU in a virtual machine.
 
 A GPU always returns to Linux with the same method that moved it.
 
+**Programs on the GPU.** While Linux has the primary GPU, **Run on GPU** in the GPUs window starts a program on it through DynamicGPU's `dynamicgpu run`, as you, without a password. DynamicGPU gives only that program NVIDIA's PRIME render offload settings for Vulkan, OpenGL, and EGL on Wayland; KDE Plasma, KWin, and every other program stay on the host GPU, and no session setting changes. Before the start, the GPUs window shows whether Linux owns the whole GPU, whether the NVIDIA driver and its device files are there, and why a start is refused, for example while a virtual machine has the GPU. Only NVIDIA primary GPUs are supported; AMD and Intel are refused until DynamicGPU has verified them.
+
 ## Project status
 
-Version 0.1.0 is the first release.
+Version 0.1.1 adds programs on the primary GPU. Version 0.1.0 was the first release.
 
 - The package has been built, installed with pacman, started from the KDE application menu, and removed again on Arch Linux.
 - **Runtime GPU switching with the transfer scripts has been verified on real hardware.** On one laptop (Intel Arrow Lake processor and integrated GPU, NVIDIA RTX 5060 Laptop GPU), the installed package moved the NVIDIA GPU into a Windows 11 guest with **Start with GPU…**, where it appeared in Device Manager, and returned it to Linux with **Return GPU to host…**. Both directions were authorized through polkit and passed DynamicGPU's verification, without a restart, while the Linux desktop kept running on the Intel GPU.
 - That verifies the transfer-script path on that computer only. **Switching with the `dynamicgpu` program has not been verified physically**: it has passed simulated tests, and on real hardware only its read-only answers and its refusals have been checked. No other combination of Intel, AMD, and NVIDIA hardware has been verified.
+- **Run on GPU** has been verified on the same laptop through Veyron's own launch code with the real DynamicGPU: Vulkan and OpenGL programs ran on the NVIDIA GPU, and Veyron found a started program and its child there. A transfer refused because such a program still runs has passed simulated tests only.
 - Starting a guest with a permanently assigned GPU has not been tested.
 - Most settings are changed while a machine is powered off. Disks and user-mode network interfaces can be attached to some running machines.
 

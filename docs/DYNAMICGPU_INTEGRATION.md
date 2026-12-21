@@ -1,8 +1,10 @@
 # DynamicGPU integration
 
-This document describes how Veyron uses DynamicGPU to move a GPU between the host and a virtual machine.
+This document describes how Veyron uses DynamicGPU to move a GPU between the host and a virtual machine, and to start single programs on that GPU while Linux has it.
 
 **Status.** DynamicGPU's transfer scripts have moved the GPU of one computer (Intel processor, Intel integrated GPU, NVIDIA RTX 5060 laptop GPU) in both directions without a restart, repeatedly, with a Windows 11 guest using the GPU in between. Those scripts are still the only physically verified way to switch. On 2026-12-20 Veyron itself completed a real round trip with them on that computer: **Start with GPU** moved the GPU into the Windows 11 guest, and **Return GPU to host** gave it back (see [A round trip started from Veyron](#a-round-trip-started-from-veyron)). DynamicGPU's newer Rust switching modules for NVIDIA, AMD, and Intel GPUs have passed simulated tests only, so a switch by the `dynamicgpu` program has not been verified physically, from Veyron or otherwise.
+
+Since Veyron 0.1.1, **Run on GPU** starts a program on an NVIDIA primary GPU through `dynamicgpu run` while the desktop stays on the host GPU, and such programs keep the GPU from moving to a virtual machine. On 2026-12-21 Veyron's own launch code started `vulkaninfo` and `glxinfo` on the NVIDIA GPU of the same computer with the real DynamicGPU, and its tracking found a started program and its child there (see [Programs on the primary GPU](#programs-on-the-primary-gpu)). A real transfer refused because of such a program has not been tried.
 
 ## DynamicGPU today
 
@@ -21,7 +23,7 @@ It treats the processor vendor, the host GPU vendor, and the primary GPU vendor 
 | Host GPU | Intel, AMD, NVIDIA | Keeping the desktop on the host GPU, and checking that the compositor does not use the primary GPU |
 | Switching | NVIDIA, AMD, Intel | Releasing, resetting, and binding the primary GPU and the devices that belong to it |
 
-Its workflow is **Detect → Select → Check → Run → Confirm**. Its `dynamicgpu` program answers the first three in JSON (`discover --json`, `check --json`, `status --json`), runs a switch with `switch-to-vm` and `switch-to-host`, and confirms the result itself before it reports success. For programs such as Veyron, both switch commands have a non-interactive interface: `--json --authorize <command>:<primary GPU address>`. It never asks a question and prints one `dynamicgpu.switch.v1` JSON object for every outcome (DynamicGPU's `docs/INTEGRATION.md`).
+Its workflow is **Detect → Select → Check → Run → Confirm**. Its `dynamicgpu` program answers the first three in JSON (`discover --json`, `check --json`, `status --json`), runs a switch with `switch-to-vm` and `switch-to-host`, and confirms the result itself before it reports success. For programs such as Veyron, both switch commands have a non-interactive interface: `--json --authorize <command>:<primary GPU address>`. It never asks a question and prints one `dynamicgpu.switch.v1` JSON object for every outcome (DynamicGPU's `docs/INTEGRATION.md`). Its `run -- <program>` starts one program on the primary GPU as the user who runs it (DynamicGPU's `docs/OFFLOAD.md`); every build has it, also the normal build.
 
 DynamicGPU decides how far each combination may go:
 
@@ -116,8 +118,10 @@ KWin, Xwayland, and Plasma kept running on the Intel GPU throughout, and no rest
 | Order of transfer and start, record of an open transfer | Veyron |
 | Showing DynamicGPU's findings and asking for consent | Veyron |
 | Proof of the result | Both: DynamicGPU verifies it, Veyron reads DynamicGPU's record and checks the drivers and displays again |
+| The environment of a program started on the primary GPU, and the checks under DynamicGPU's lock | DynamicGPU (`dynamicgpu run`) |
+| What a program is started with, its output, the checks shown before, and the list of started programs | Veyron |
 
-Nothing is linked or copied, and Veyron repeats none of the steps. DynamicGPU's terminal interface (its menu and its interactive commands) is not used; Veyron reads its JSON and shows the result in its own windows. DynamicGPU needs no change.
+Nothing of DynamicGPU is linked, and Veyron repeats none of its switching steps; it runs DynamicGPU as a separate process. DynamicGPU's terminal interface (its menu and its interactive commands) is not used; Veyron reads its JSON and shows the result in its own windows. DynamicGPU needs no change. Two small pieces follow DynamicGPU's code instead of calling it, because no command offers them: how a process started with `dynamicgpu run` is recognized (`veyron-gpu`, so that the GPUs window can list them without root), and the same test in the launcher of the transfer scripts, which predate `dynamicgpu run`. Veyron does not set the offload variables itself; only DynamicGPU does.
 
 ```text
 GPUs window ── AppRuntime (veyron-core::gpu::handoff)
@@ -125,10 +129,11 @@ GPUs window ── AppRuntime (veyron-core::gpu::handoff)
                  │  own driver check (veyron-gpu)
                  │  start and power state (veyron-virt)
                  └─ DynamicGpuIntegration ── veyron-ipc ─┬─ dynamicgpu discover/check/status --json (as the user)
+                                                         ├─ dynamicgpu run -- <program> (as the user)
                                                          └─ pkexec ── transfer script, or dynamicgpu switch-to-…
 ```
 
-In the code, `veyron-core::integration::dynamicgpu` holds the port and the types Veyron understands (`TransferEngine`, `DynamicGpuSelection`, `SelectionStatus`, `ImplementationMatch`). `veyron-ipc::dynamicgpu` is the adapter: `mod.rs` finds DynamicGPU and chooses the engine, `scripts.rs` runs the scripts, and `program.rs` reads the program's JSON and runs its switch.
+In the code, `veyron-core::integration::dynamicgpu` holds the port and the types Veyron understands (`TransferEngine`, `DynamicGpuSelection`, `SelectionStatus`, `ImplementationMatch`, `OffloadAvailability`, `OffloadStarted`). `veyron-core::gpu::offload` holds the checks before a start and one file for each vendor (`nvidia.rs`, `amd.rs`, `intel.rs`). `veyron-ipc::dynamicgpu` is the adapter: `mod.rs` finds DynamicGPU and chooses the engine, `scripts.rs` runs the scripts, `program.rs` reads the program's JSON and runs its switch, and `run.rs` starts programs. `veyron-gpu::programs` recognizes started programs.
 
 ## Interface
 
@@ -160,11 +165,13 @@ With the scripts, the launcher that runs as root:
 
 1. reads the script and stops if its checksum differs from the checked one (a start also needs the checksum that the review showed);
 2. stops if DynamicGPU ran again since the review;
-3. moves the status file and log of the last run to `/var/tmp/dynamicgpu/archive-veyron-…`;
-4. runs the reviewed text of the script, with `HOST_USER` set to the desktop user, and in a session without a terminal;
-5. after a successful transfer to the guest, starts `nvpcf-proxy.service` if it is installed, and waits up to five seconds until it accepts connections. If it does not, the message says so. A guest that uses the proxy then does not start, because QEMU cannot connect, and the GPU returns to the host.
+3. if `/var/lib/dynamicgpu` exists, takes DynamicGPU's lock (`/var/lib/dynamicgpu/lock`) exclusively, without waiting, and keeps it until the script has ended, as DynamicGPU's own switch does. If a switch of the program or a starting `dynamicgpu run` holds it, the transfer is refused before any change;
+4. for a transfer to the guest only, while holding that lock, refuses while any process carries the mark of `dynamicgpu run` for this GPU, and, as root, while any process cannot be inspected (see [Programs on the primary GPU](#programs-on-the-primary-gpu));
+5. moves the status file and log of the last run to `/var/tmp/dynamicgpu/archive-veyron-…`;
+6. runs the reviewed text of the script, with `HOST_USER` set to the desktop user, and in a session without a terminal;
+7. after a successful transfer to the guest, starts `nvpcf-proxy.service` if it is installed, and waits up to five seconds until it accepts connections. If it does not, the message says so. A guest that uses the proxy then does not start, because QEMU cannot connect, and the GPU returns to the host.
 
-Step 3 replaces what was done by hand between the successful runs. It keeps the purpose of DynamicGPU's lock: it happens only if the last run succeeded or stopped before its first change. After any other run somebody has to review the files and move them away.
+Step 5 replaces what was done by hand between the successful runs. It keeps the purpose of DynamicGPU's lock: it happens only if the last run succeeded or stopped before its first change. After any other run somebody has to review the files and move them away.
 
 With the program, the launcher that runs as root:
 
@@ -183,6 +190,8 @@ With the program, the launcher that runs as root:
 The two directions also depend on each other. The GPU does not leave the host while the last return still needs a review. It does not return while the transfer to the machine hangs or has no exit code, because another driver change could then block as well.
 
 **Open device files.** Veyron refuses a start while a program of the user has a device file of the GPU open (`/dev/nvidia*`, the DRM nodes of the GPU, and `/dev/kfd` for AMD GPUs). DynamicGPU then checks all users, as root. A program that opens the GPU between that check and the release can make the driver change hang. Do not start programs during a transfer.
+
+**Started programs.** Independently of open files, a start is refused while a program started with **Run on GPU** or `dynamicgpu run`, or anything it started, still runs on this GPU, whether it has opened the GPU yet or not. See [Programs on the primary GPU](#programs-on-the-primary-gpu).
 
 **Understanding the result.**
 
@@ -227,6 +236,79 @@ Every message for you contains DynamicGPU's error message and details, the error
 | `status` cannot be read | Unknown |
 
 While DynamicGPU runs, the window shows that it is switching the GPU. The JSON interface reports no steps in between.
+
+## Programs on the primary GPU
+
+The desktop of a computer set up for DynamicGPU runs on the host GPU, and its desktop file keeps graphics programs there too (`VK_DRIVER_FILES`, `__EGL_VENDOR_LIBRARY_FILENAMES`), so that the primary GPU stays free to move. **Run on GPU** starts one program on the primary GPU anyway, while Linux has it, without changing anything for the rest of the session.
+
+**Starting.** In the GPUs window, select the primary GPU, type the program and its arguments (for example `vkcube`, `~/GravityMark/GravityMark.x64 -vk`, or `sh -c 'env | grep NV'`), and choose **Run on GPU**. Veyron splits the line like a terminal (quotes, backslashes, `~/`), but runs no shell: variables, pipes, and redirections are refused with a hint to use `sh -c`. It then runs, as the desktop user, without `pkexec`:
+
+```text
+dynamicgpu run -- <program> <arguments…>
+```
+
+in the program's own folder (the home folder for a name looked up in `PATH`), with standard input closed and the output in `~/.local/state/veyron/programs/<program>.log`, emptied at each start of that program. The program is not ended when Veyron quits.
+
+**What the program receives.** DynamicGPU, not Veyron, sets the environment, for that program only: it removes `VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, `__EGL_VENDOR_LIBRARY_FILENAMES`, and `DISABLE_LAYER_NV_OPTIMUS_1`, sets `__NV_PRIME_RENDER_OFFLOAD=1`, `__GLX_VENDOR_LIBRARY_NAME=nvidia`, and `__VK_LAYER_NV_optimus=NVIDIA_only` (Vulkan, OpenGL through GLX, and EGL on Wayland), and marks it with `DYNAMICGPU_OFFLOAD=<GPU address>`. KWin's settings and everything else pass unchanged. Veyron's own environment, the desktop's, and every other program's stay as they are.
+
+**Checks.** The GPUs window shows them, in this order, and **Run on GPU** is enabled only when all pass. Veyron checks them again under its lock right before the start, and DynamicGPU checks again under its own lock:
+
+| Check | Passes when |
+|---|---|
+| GPU roles | DynamicGPU's roles are confirmed and this is its primary GPU (never the host GPU) |
+| GPU vendor | DynamicGPU can start programs on this vendor: NVIDIA only |
+| DynamicGPU | A DynamicGPU with `run` was found (a test copy only together with simulated hardware) |
+| Owner | Linux has every function of the GPU: no `vfio-pci`, no open transfer in Veyron's record, DynamicGPU's owner is Linux, and the GPU is on the `nvidia` driver |
+| Device files | The GPU's render node, `/dev/nvidiaN`, and `/dev/nvidiactl` exist |
+
+A refusal starts nothing and names the failed check. When DynamicGPU itself refuses (exit code 125, 126, or 127 with a `dynamicgpu run:` line), Veyron shows that line, for example *The primary GPU is with the VM side. Return it first*.
+
+**Result.** Veyron waits until it sees its program carry the mark, up to 15 seconds, and then reports it as running on the GPU with its process ID. A program that ends before is reported with its exit code; one that is not seen in time is reported as started but not yet confirmed. When a program ends, the GPUs window reads the hardware again.
+
+**Tracking.** Every process that a started program creates inherits the mark, children and grandchildren included. Veyron finds them as DynamicGPU does, by reading the environment each process was started with (`/proc/<pid>/environ`) and matching the whole entry, the GPU's address included:
+
+- nothing is written down: a program that has exited or crashed is no longer found, but its children are, because they may still render;
+- a zombie, or a process whose first thread has exited, is read through a thread that still runs; with none left, it cannot use the GPU and is not counted;
+- processes of other users cannot be read without root; the window says how many, and the switch, run as root, checks them;
+- a process number that is used again belongs to a new process with its own environment.
+
+The GPUs window lists started programs under **Programs on this GPU** and in the runtime details, and the review of **Start with GPU** refuses while any is listed (*Programs on the GPU*). If processes could not be read, that check is shown as not verified, and the root side decides.
+
+**Locks.** Within Veyron, a start and a transfer take the same lock (`gpu-transfer/lock`), so a program cannot start during a transfer, and a transfer does not begin while a start is being checked. `dynamicgpu run` holds DynamicGPU's lock shared from its checks until the program has started; DynamicGPU's switch, and now also Veyron's launcher of the transfer scripts, hold it exclusively and look for marked programs while holding it. A start from a terminal therefore cannot slip between the check and the transfer either.
+
+**Vendors.** Each vendor has its own place in `veyron-core::gpu::offload`, with the drivers and device files it needs, mirroring DynamicGPU's `offload/<vendor>.rs`:
+
+| Primary GPU | Veyron |
+|---|---|
+| NVIDIA, `nvidia` driver | Supported, as verified by DynamicGPU on the reference laptop with an Intel host GPU |
+| AMD | Prepared, refused: DynamicGPU does not start programs on AMD primary GPUs yet |
+| Intel | Prepared, refused: DynamicGPU does not start programs on Intel primary GPUs yet |
+
+Neither Veyron nor DynamicGPU claims more. A vendor is enabled only after DynamicGPU has added and verified it.
+
+**Limits** (from DynamicGPU's `docs/OFFLOAD.md`):
+
+- A program that hands its work to a copy that is already running, such as a second Steam, stays on the host GPU. Close the running copy first.
+- A program that overwrites its own environment loses its mark; the check for open device files still stops a transfer while it uses the GPU.
+- Vulkan still lists the Intel GPU after the NVIDIA GPU; a program that picks a device by number should use device 0.
+- Desktop entries and Steam are not changed. For Steam, use the launch option `dynamicgpu run -- %command%`.
+- A terminal started on the GPU counts as a started program, and so does everything run from it. So does Veyron, if it was itself started with `dynamicgpu run`.
+- Monitoring tools that open `/dev/nvidia*` for sensors block a transfer through the device-file check, even when they render on the host GPU.
+
+### Troubleshooting
+
+| Symptom | What to do |
+|---|---|
+| **Run on GPU** is disabled | The checks above it say why. The System Check says whether the DynamicGPU found has `dynamicgpu run`; an older DynamicGPU needs an update. |
+| *DynamicGPU cannot start programs on an AMD/Intel primary GPU yet* | Not supported yet, by design |
+| *Linux does not have the whole GPU* | The GPU is on `vfio-pci` or has no driver. **Return GPU to host** first, or check `dynamicgpu status` |
+| *uses X, but programs can only start on it with nvidia* | Install and load the NVIDIA driver (`nvidia-utils` and the kernel module) |
+| *Device files: … is missing* | The NVIDIA module is not loaded completely; `nvidia-smi` should list the GPU |
+| *a GPU transfer is running right now* | Wait until the transfer has finished |
+| The program still reports Intel or Mesa | It handed its work to a copy already running, or rewrote its environment. Try `sh -c 'env \| grep -E "VK_\|EGL\|NV_\|GLX\|DYNAMICGPU"'` with **Run on GPU**: `VK_DRIVER_FILES` and `__EGL_VENDOR_LIBRARY_FILENAMES` must be missing from its log |
+| **Start with GPU** says programs are still running | Close them, and what they started; the GPUs window lists them. `sudo dynamicgpu status` lists those of every user |
+| *DynamicGPU is busy right now* when a transfer starts | A switch of the program or a starting `dynamicgpu run` holds DynamicGPU's lock. Try again in a moment |
+| Is the GPU really used? | `nvidia-smi pmon -c 1` shows the program with type `G` or `C+G` and a non-zero `sm` value while it renders |
 
 ## Vendor handling in Veyron
 
@@ -297,9 +379,9 @@ Veyron writes `managed='no'` in both modes, so libvirt itself never takes a GPU 
 
 ## Files
 
-Veyron keeps the lock, the record, and the output of the last transfer in `$XDG_STATE_HOME/veyron/gpu-transfer/` (normally `~/.local/state/veyron/gpu-transfer/`). Debug builds with simulated hardware use `gpu-transfer-simulated/`.
+Veyron keeps the lock, the record, and the output of the last transfer in `$XDG_STATE_HOME/veyron/gpu-transfer/` (normally `~/.local/state/veyron/gpu-transfer/`). Debug builds with simulated hardware use `gpu-transfer-simulated/`. The output of programs started on the GPU is in `$XDG_STATE_HOME/veyron/programs/`.
 
-The lock protects against other windows and other Veyron processes of the same user. It does not stop somebody who runs a script by hand at the same time. DynamicGPU's own lock (in `/var/lib/dynamicgpu`) stops a second switch of the program.
+Veyron's lock protects against other windows and other Veyron processes of the same user, for transfers and for starts. DynamicGPU's own lock (`/var/lib/dynamicgpu/lock`) is held by the program's switch, by `dynamicgpu run` while it starts a program, and since 0.1.1 by Veyron's launcher of the transfer scripts. It does not stop somebody who runs a script by hand at the same time.
 
 ## What is verified
 
@@ -314,6 +396,12 @@ The lock protects against other windows and other Veyron processes of the same u
 | Vendor detection, two AMD GPUs, `/dev/kfd`, the Intel `managed='yes'` refusal | Automated tests with simulated `sys` and `proc` trees and a simulated hypervisor |
 | Transfer, refused start, failed transfer, and return in the window | Simulated scripts and hardware, with a disposable machine |
 | Start and stop of a machine after a transfer, a cancelled return | Automated tests with a simulated hypervisor |
+| **Run on GPU** through Veyron's launch code with the real DynamicGPU (normal build) on the tested computer, Linux owning the GPU: `vulkaninfo --summary` lists the NVIDIA GPU first, `glxinfo -B` reports the NVIDIA renderer, the program carries `DYNAMICGPU_OFFLOAD`, and its exit code arrives (2026-12-21) | Real hardware, without a switch: `VEYRON_REAL_DYNAMICGPU=<DynamicGPU folder> cargo test -p veyron-ipc -- --ignored real_dynamicgpu` |
+| Veyron's inventory lists a shell started with the real `dynamicgpu run` and its child on the NVIDIA GPU, nothing on the Intel GPU, every NVIDIA device file present, and nothing once they have ended (2026-12-21) | Real hardware: the same with `-p veyron-gpu` |
+| The checks before a start (roles, host GPU, vendor, VM side, open transfer, `vfio-pci`, wrong driver, missing device files, unconfirmed roles, a test copy with real hardware), an empty command, and that a start and a transfer exclude each other, also when a program starts after the review | Automated tests with simulated hardware and a fake DynamicGPU (`veyron-core`) |
+| `dynamicgpu run` through the adapter: the environment a program receives and what stays unchanged, arguments, exit codes, a crash, a missing program, the output file, refusals on the VM side, after an unfinished switch, during a switch, without confirmed roles, for AMD and Intel, and a DynamicGPU without `run` | A simulated `dynamicgpu` that implements `run` like DynamicGPU's (`veyron-ipc`) |
+| Recognizing started programs: whole-entry matching, children that outlive their parent, real zombies, exited first threads, unreadable processes | Unit tests and real processes of the test (`veyron-gpu`) |
+| The launcher of the transfer scripts holds DynamicGPU's lock during the script, refuses while it is busy, and refuses a transfer to the guest while a marked program runs, but not because of zombies | Simulated scripts and real processes, without root (`veyron-ipc`) |
 
 Not verified yet:
 
@@ -321,6 +409,8 @@ Not verified yet:
 - any switch by the `dynamicgpu` program on real hardware, from Veyron or by hand. DynamicGPU has not verified its Rust modules physically;
 - a round trip on any other computer, or with an automatic return when the machine stops while Veyron is open; the verified return used **Return GPU to host**;
 - any AMD or Intel primary GPU, any AMD processor, any host GPU other than an Intel integrated GPU;
+- a real transfer refused because a started program still runs, by Veyron's review or by the launcher of the scripts as root; DynamicGPU has not verified its own refusal on hardware either. The launcher's lock and scan ran in tests as the user only;
+- **Run on GPU** clicked in the window of the installed 0.1.1 package; the launch code underneath it ran on hardware, the window with simulated hardware;
 - the start of `nvpcf-proxy.service` by Veyron;
 - Veyron itself under X11, or under a Wayland session set up differently. During the verified round trip Veyron ran under Wayland and held no NVIDIA file. The desktop session of the tested computer sets `__EGL_VENDOR_LIBRARY_FILENAMES` and `VK_DRIVER_FILES` to Mesa and Intel, so graphics programs do not load the NVIDIA libraries, and none had an NVIDIA file open. Under X11 Veyron opens only the Intel GPU. If it did open the NVIDIA GPU, both checks would refuse the transfer.
 
@@ -335,5 +425,7 @@ SIMULATION=recovers cargo run -p veyron
 ```
 
 `SIMULATION` is empty for a transfer that works. The scripts list the other scenarios. A machine never starts with simulated hardware, so **Start with GPU** always ends with the return of the GPU. The file `SIMULATED` makes Veyron run the scripts without root; Veyron never combines them with real hardware.
+
+The simulated program also implements `run`, with the same refusals and environment as DynamicGPU's; its scenario `no-run` is a DynamicGPU without it. **Run on GPU** then starts real programs, as you, with that environment.
 
 To try the program engine instead, remove `reports/` from the copy and set `VEYRON_DYNAMICGPU=/path/to/copy/bin/dynamicgpu`. `SIMULATION_CPU`, `SIMULATION_HOST`, and `SIMULATION_PRIMARY` (`intel`, `amd`, `nvidia`) choose the hardware it reports, and `SIMULATION` its scenario; the program lists them all, for example `unverified`, `refused`, `rolls-back`, `attention`, `stuck`, `killed`, `malformed`, or `schema`. It keeps its record in `SIMULATION_STATE`, or in a folder under `/tmp`.
