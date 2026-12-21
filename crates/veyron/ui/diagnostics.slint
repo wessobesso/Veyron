@@ -3,7 +3,7 @@ import { DetailEntry } from "types.slint";
 import { EmptyState, MutedText, Panel, SectionTitle } from "widgets.slint";
 
 export component DiagnosticsWindow inherits Window {
-    title: "System Compatibility";
+    title: "System Check";
     preferred-width: 780px;
     preferred-height: 620px;
     min-width: 640px;
@@ -17,6 +17,8 @@ export component DiagnosticsWindow inherits Window {
     in property <string> export-path: "";
     in property <[DetailEntry]> checks: [];
     in property <string> report-text: "";
+    // The first start of Veyron: explain what this window is.
+    in property <bool> first-launch: false;
 
     callback refresh-requested();
     callback export-requested();
@@ -38,7 +40,7 @@ export component DiagnosticsWindow inherits Window {
         HorizontalLayout {
             spacing: 8px;
             SectionTitle {
-                text: "System compatibility";
+                text: root.first-launch ? "Welcome to Veyron" : "System check";
                 font-size: 20px;
                 horizontal-stretch: 1;
             }
@@ -58,13 +60,29 @@ export component DiagnosticsWindow inherits Window {
             }
         }
 
+        if root.first-launch: Panel {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 6px;
+                Text {
+                    text: "Before you start, Veyron checked this computer.";
+                    color: Palette.foreground;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                MutedText {
+                    text: "Items that need attention are listed first, each with the command that fixes it. Optional items only matter for the features they name, such as UEFI guests, TPM, shared folders, or GPU passthrough. Veyron changes nothing on its own: it does not install packages, join groups, start services, or confirm GPU roles. Open this check again at any time from Help > System Check.";
+                }
+            }
+        }
+
         MutedText {
-            text: "This report is read-only. It does not change virtual machines, disks, networking, GPU bindings, or host services.";
+            text: "This check only reads. It does not change virtual machines, disks, networking, GPU bindings, or host services.";
         }
 
         if root.checks.length == 0: EmptyState {
             title: "No report yet";
-            body: "Refresh to detect QEMU, KVM, libvirt, OVMF, viewers, CPU virtualization, and available backends.";
+            body: root.busy ? "Checking QEMU, KVM, libvirt, firmware, GPUs, and DynamicGPU…" : "Refresh to check QEMU, KVM, libvirt, firmware, GPUs, and DynamicGPU.";
         }
 
         if root.checks.length > 0: Panel {

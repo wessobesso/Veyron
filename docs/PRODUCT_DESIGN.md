@@ -77,6 +77,12 @@ Toolbar and Machine menu actions follow familiar desktop hypervisor workflows:
 
 Actions that are invalid for the current state stay visible and disabled, matching the expected desktop manager pattern.
 
+## First start and System Check
+
+The first start opens the System Check beside the main window; later starts open it only while a required component is missing. It lists, in this order, what needs attention, what is optional and missing, notes, and what is fine. Each missing item names the Arch package or the command that fixes it. It never installs, joins groups, starts services, or confirms GPU roles. It covers the operating system, QEMU, KVM and access to it, CPU virtualization, the libvirt library, sockets, connection, group, firmware, TPM, shared folders, viewers, `pkexec`, the GPUs and which one drives the desktop, the IOMMU, DynamicGPU, and whether its GPU roles are confirmed. It is also printed by `veyron --system-check`.
+
+A start that fails before a window can appear is shown as a desktop notification and written to `~/.local/state/veyron/veyron.log`, because a program started from the menu has no terminal.
+
 ## VM creation and installation wizard
 
 The wizard is guided and short by default, with an expert path for full control.

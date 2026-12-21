@@ -2,7 +2,7 @@
 
 This document describes how Veyron uses DynamicGPU to move a GPU between the host and a virtual machine.
 
-**Status.** DynamicGPU's transfer scripts have moved the GPU of one computer (Intel processor, Intel integrated GPU, NVIDIA RTX 5060 laptop GPU) in both directions without a restart, repeatedly, with a Windows 11 guest using the GPU in between. Those scripts are still the only physically verified way to switch. DynamicGPU's newer Rust switching modules for NVIDIA, AMD, and Intel GPUs have passed simulated tests only. A transfer that Veyron itself started has been tested only with simulated DynamicGPU and simulated hardware.
+**Status.** DynamicGPU's transfer scripts have moved the GPU of one computer (Intel processor, Intel integrated GPU, NVIDIA RTX 5060 laptop GPU) in both directions without a restart, repeatedly, with a Windows 11 guest using the GPU in between. Those scripts are still the only physically verified way to switch. On 2026-12-20 Veyron itself completed a real round trip with them on that computer: **Start with GPU** moved the GPU into the Windows 11 guest, and **Return GPU to host** gave it back (see [A round trip started from Veyron](#a-round-trip-started-from-veyron)). DynamicGPU's newer Rust switching modules for NVIDIA, AMD, and Intel GPUs have passed simulated tests only, so a switch by the `dynamicgpu` program has not been verified physically, from Veyron or otherwise.
 
 ## DynamicGPU today
 
@@ -89,6 +89,21 @@ From the status files and logs of the scripts, and independently from the system
 | The Windows 11 guest ran with the GPU | Two sessions of more than seven hours each |
 | Reset of both functions by the kernel when the machine started and stopped | In the journal for both sessions |
 | Benchmarks in the guest | Reported, but not recorded |
+
+#### A round trip started from Veyron
+
+On 2026-12-20, with the installed `veyron 0.1.0-1` package on the same computer (Intel Arrow Lake processor, Intel integrated GPU `0000:00:02.0` driving the laptop panel, NVIDIA RTX 5060 Laptop GPU `0000:02:00.0` with its audio function `0000:02:00.1`, IOMMU group 12), under a KDE Plasma Wayland session. The engine was the transfer scripts, which Veyron chose because they name this GPU. From DynamicGPU's logs and status files in `/var/tmp/dynamicgpu`, Veyron's transfer output, and the system journal:
+
+| Step | Time | Result |
+|---|---|---|
+| **Start with GPU…** for `dynamicgpu-win11`: `pkexec` session through Veyron's launcher, authorized in the polkit dialog | 22:41:47 | Accepted |
+| Host to `vfio-pci` by the script | 22:41:47–22:41:53 | `TO_VFIO_PASS`: both functions on `vfio-pci`, `/dev/vfio/12` free, Intel desktop intact |
+| Veyron started the machine | 22:41:54 | `dynamicgpu-win11` running; the user saw the NVIDIA GeForce RTX 5060 Laptop GPU in the guest's Device Manager |
+| The machine stopped | 22:43:33 | Guest ran for about 1 min 40 s |
+| **Return GPU to host…**: `pkexec` session through Veyron's launcher | 22:43:40 | Accepted |
+| `vfio-pci` to host by the script | 22:43:40–22:43:47 | `RESTORE_PASS EXIT=0`: `nvidia` and `snd_hda_intel` bound again, `nvidia-smi` lists the GPU, desktop and sound checks passed |
+
+KWin, Xwayland, and Plasma kept running on the Intel GPU throughout, and no restart was needed. Afterwards both machines were shut off and the drivers were the same as before the test. This verifies Veyron's control of the transfer scripts, its authorization through `pkexec`, its start of the machine after a verified transfer, and its return, on this one computer. It says nothing about the `dynamicgpu` program or other hardware. The guest session was short, and no workload or benchmark ran in it.
 
 ## Boundary
 
@@ -291,6 +306,8 @@ The lock protects against other windows and other Veyron processes of the same u
 | Operation | Verified with |
 |---|---|
 | The scripts in both directions, and a guest that uses the GPU | Real hardware, started by hand. See the evidence above. |
+| A round trip started from Veyron with the scripts: **Start with GPU**, the guest with the GPU, **Return GPU to host**, each through `pkexec` and the polkit dialog | Real hardware, with the installed package, on the one tested computer. See [A round trip started from Veyron](#a-round-trip-started-from-veyron). |
+| The real `dynamicgpu` program's read-only JSON (`discover`, `check`, `status`, `--check` of both directions), and its refusal of a switch in a normal build through Veyron's real `pkexec` launcher | Real hardware, without a switch |
 | Finding the installed DynamicGPU, recognizing both scripts and their last run, showing the owner | The real installation and GPU, reading only (before this version) |
 | Every script result in the table above except a cancelled password, the archive, the checksum, the lock, a slow script | Simulated scripts with the same milestones and exit codes |
 | Reading `discover`, `check`, and `status`; the authorization, also for another GPU; every switch result above, a record mismatch, a killed process, a malformed or newer answer; the trial, the checksum, the lock, the choice of engine and the recovery | A simulated `dynamicgpu` program that implements the `dynamicgpu.switch.v1` interface with the same fields, results, and exit codes, for every mix of Intel or AMD processor and Intel, AMD, or NVIDIA host and primary GPU, and hand-written responses |
@@ -300,13 +317,12 @@ The lock protects against other windows and other Veyron processes of the same u
 
 Not verified yet:
 
-- the JSON of a real `dynamicgpu` program. The read-only answers were taken from DynamicGPU's source, and the switch response from its `docs/INTEGRATION.md` and source; a test that asks the installed DynamicGPU runs only when `VEYRON_TEST_INSTALLED_DYNAMICGPU` is set, and never switches;
+- the switch response of a real `dynamicgpu` program that changes a device. Only refusals were seen on real hardware; the success fields come from DynamicGPU's `docs/INTEGRATION.md` and source. A test that asks the installed DynamicGPU runs only when `VEYRON_TEST_INSTALLED_DYNAMICGPU` is set, and never switches;
 - any switch by the `dynamicgpu` program on real hardware, from Veyron or by hand. DynamicGPU has not verified its Rust modules physically;
+- a round trip on any other computer, or with an automatic return when the machine stops while Veyron is open; the verified return used **Return GPU to host**;
 - any AMD or Intel primary GPU, any AMD processor, any host GPU other than an Intel integrated GPU;
-- the scripts started through `pkexec` instead of `sudo`, with the password dialog;
 - the start of `nvpcf-proxy.service` by Veyron;
-- a physical GPU session that Veyron controls from start to return;
-- Veyron itself under Wayland. The desktop session of the tested computer sets `__EGL_VENDOR_LIBRARY_FILENAMES` and `VK_DRIVER_FILES` to Mesa and Intel, so graphics programs do not load the NVIDIA libraries, and none had an NVIDIA file open. Under X11 Veyron opens only the Intel GPU. If it did open the NVIDIA GPU, both checks would refuse the transfer.
+- Veyron itself under X11, or under a Wayland session set up differently. During the verified round trip Veyron ran under Wayland and held no NVIDIA file. The desktop session of the tested computer sets `__EGL_VENDOR_LIBRARY_FILENAMES` and `VK_DRIVER_FILES` to Mesa and Intel, so graphics programs do not load the NVIDIA libraries, and none had an NVIDIA file open. Under X11 Veyron opens only the Intel GPU. If it did open the NVIDIA GPU, both checks would refuse the transfer.
 
 ## Try it without hardware
 

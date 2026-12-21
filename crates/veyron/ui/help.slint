@@ -66,7 +66,7 @@ export component HelpWindow inherits Window {
                     Text { text: "GPUs"; color: Palette.foreground; font-weight: 600; }
                     MutedText { text: "GPUs lists the graphics processors of this computer and why each can or cannot be assigned. A GPU belongs to one powered-off machine. Saving an assignment changes only the definition of that machine. For permanent passthrough, the host driver must be replaced by vfio-pci before the machine can start, which an administrator has to set up. A saved assignment is no proof that the GPU works in the guest."; }
                     Text { text: "Runtime switching"; color: Palette.foreground; font-weight: 600; }
-                    MutedText { text: "With runtime switching the host keeps the GPU until you choose Start with GPU, and receives it again when the machine stops. DynamicGPU does the transfer as root, so each direction asks for an administrator password. No other virtual machine may run. If the state of a GPU is not verified, choose Return GPU to host. If that is refused, restart the computer."; }
+                    MutedText { text: "With runtime switching the host keeps the GPU until you choose Start with GPU, and receives it again when the machine stops. It needs DynamicGPU, a separate program, and GPU roles confirmed once in DynamicGPU's own menu (sudo ./dynamicgpu, or sudo dynamicgpu menu); Veyron shows the roles but never sets them. DynamicGPU does the transfer as root, so each direction asks for an administrator password. No other virtual machine may run. If the state of a GPU is not verified, choose Return GPU to host. If that is refused, restart the computer."; }
                 }
                 VerticalLayout {
                     spacing: 2px;
@@ -86,7 +86,7 @@ export component HelpWindow inherits Window {
                 VerticalLayout {
                     spacing: 2px;
                     Text { text: "When something fails"; color: Palette.foreground; font-weight: 600; }
-                    MutedText { text: "View, Recent operations lists what was done and why something failed. Help, System compatibility checks this computer for missing parts."; }
+                    MutedText { text: "View, Recent operations lists what was done and why something failed. Help, System Check checks this computer for missing parts and says how to add them."; }
                 }
             }
         }

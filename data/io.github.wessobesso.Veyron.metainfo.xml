@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.wessobesso.Veyron</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Veyron</name>
+  <summary>Manage QEMU/KVM virtual machines, with GPU passthrough</summary>
+  <description>
+    <p>
+      Veyron is a desktop manager for virtual machines that run with QEMU and KVM
+      through libvirt. It creates, configures, starts, and removes machines,
+      manages their disks and networks, and shows their consoles in its own windows.
+    </p>
+    <p>
+      For a computer with two GPUs, Veyron can give one GPU to a virtual machine
+      permanently, or, together with the separate DynamicGPU project, move it
+      between Linux and a running machine without a restart. Every GPU change is
+      reviewed first and confirmed only after its result was checked.
+    </p>
+    <p>
+      A System Check shows what the computer has and what is missing, and how to
+      add it. Veyron never installs packages or changes host settings on its own.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.wessobesso.Veyron.desktop</launchable>
+  <icon type="stock">io.github.wessobesso.Veyron</icon>
+  <url type="homepage">https://github.com/wessobesso/Veyron</url>
+  <url type="bugtracker">https://github.com/wessobesso/Veyron/issues</url>
+  <developer id="io.github.wessobesso">
+    <name>Veyron contributors</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>Emulator</category>
+  </categories>
+  <keywords>
+    <keyword>virtual machine</keyword>
+    <keyword>QEMU</keyword>
+    <keyword>KVM</keyword>
+    <keyword>libvirt</keyword>
+    <keyword>GPU passthrough</keyword>
+  </keywords>
+  <provides>
+    <binary>veyron</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">1120</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-20">
+      <description>
+        <p>First release, for Arch Linux and Arch-based distributions.</p>
+      </description>
+    </release>
+  </releases>
+</component>

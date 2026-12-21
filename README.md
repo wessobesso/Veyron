@@ -1,170 +1,234 @@
-# Veyron
+<p align="center">
+  <img src="data/icons/hicolor/scalable/apps/io.github.wessobesso.Veyron.svg" alt="Veyron icon" width="112">
+</p>
 
-Veyron is an open-source Linux desktop virtualization manager. It uses QEMU/KVM through libvirt and presents a Slint GUI. With DynamicGPU it can move a GPU between the host and a VM without a restart.
+<h1 align="center">Veyron</h1>
 
-The desktop experience follows familiar VirtualBox manager workflows. The UI is implemented independently and does not copy VirtualBox source, artwork, or branding.
+<p align="center">
+  A desktop virtual machine manager for Linux, built on QEMU/KVM and libvirt,<br>
+  with GPU passthrough and runtime GPU switching.
+</p>
 
-Veyron remains usable without DynamicGPU. DynamicGPU is a separate project and repository (MIT); Veyron does not vendor, copy, or require it.
+<p align="center">
+  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
+  <img alt="Platform: Arch Linux" src="https://img.shields.io/badge/platform-Arch%20Linux-1793d1">
+  <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-informational">
+</p>
 
-## Current implementation status
+---
 
-Veyron is at version 0.1.0 and runs from its source tree. There are no packages yet. It supports:
+Veyron is a graphical application for creating and running virtual machines on Linux. It uses **libvirt** to manage **QEMU/KVM** machines and presents them in a familiar manager window, in the style of VirtualBox but implemented independently.
 
-- VM creation, lifecycle, offline settings, and removal, with storage and virtual networks
-- Discover host USB devices and attach or detach them on powered-off guests
-- USB 2.0 and USB 3.0 controllers, with conflicting assignments refused
-- Virtual TPM 2.0 through the libvirt emulator backend, preserving existing TPM state
-- UEFI Secure Boot with discovered OVMF firmware and preserved NVRAM
-- CPU topology and model, pinning, NUMA, ballooning, controllers, input, serial, watchdog, RNG, and timers
-- VM removal unregisters by default and preserves storage; storage cleanup is separately confirmed and safety-checked
-- Live VirtIO disk attachment is available only for supported running i440fx guests and updates/verifies live and persistent definitions
-- Live attachment of a VirtIO interface with QEMU user-mode networking is available for running Q35 guests with a free PCIe hotplug port; it is verified in live XML, saved XML, and QEMU itself
-- VirtIO-FS folders and SPICE guest integration channels are configurable while the VM is powered off; read-write and read-only mounts were verified inside a Linux guest
-- Details of a running VM include guest OS, hostname, addresses, and filesystems when `qemu-guest-agent` runs in the guest
-- Self-contained export packages with optional disk selection and conversion; import of packages, domain XML, and qcow2, raw, or VMDK images
-- Full and linked clones, with cancellation that removes partial copies
-- Templates with a configurable default disk size and unique names
-- GPU window with compatibility checks, and permanent assignment of a whole GPU to a powered-off machine after a review of the exact change
-- Operation history, notifications, a system compatibility report, and keyboard help
-- A disconnected mode without libvirt (`VEYRON_DISCONNECTED=1`)
+Its particular focus is computers with two GPUs. Veyron can give a GPU to a virtual machine permanently, or, together with the separate **[DynamicGPU](https://github.com/wessobesso/Dynamic_GPU)** project, move a GPU between Linux and a running virtual machine without restarting the computer. Every GPU change is reviewed before it happens, and counted as done only after its result has been verified.
 
-Running a guest with a permanently assigned GPU has not been tested. Runtime switching works on real hardware when its scripts are started by hand; starting them from Veyron is tested only with simulated hardware.
+Veyron is a desktop application: it starts from the application menu and needs no terminal in normal use.
 
-Documentation:
+## Contents
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- [docs/PRODUCT_DESIGN.md](docs/PRODUCT_DESIGN.md)
-- [docs/DYNAMICGPU_INTEGRATION.md](docs/DYNAMICGPU_INTEGRATION.md)
-- [docs/LICENSING.md](docs/LICENSING.md)
+- [Features](#features)
+- [Screenshots](#screenshots)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Getting started](#getting-started)
+- [GPU management](#gpu-management)
+- [Project status](#project-status)
+- [Documentation](#documentation)
+- [License](#license)
 
-Live disk and NIC removal, live USB changes, and live CPU/memory changes remain unavailable; those changes use the existing offline settings flows where supported. The verified live disk attach path is not evidence that the guest OS mounted or used the device. Physical NVMe passthrough is not implemented. Veyron never changes GPU drivers itself. No guest has been started with a physical GPU by Veyron, and no physical GPU has been transferred. Looking Glass remains deferred. Host bridges, routes, and firewall rules are never modified by Veyron.
+## Features
 
-The manager connects to `qemu:///session` by default. Switch to `qemu:///system` in Preferences to see system libvirt guests.
+**Virtual machines**
+
+- Create, start, pause, shut down, and remove machines on `qemu:///session` or `qemu:///system`
+- Configure powered-off machines in detail: CPU topology and pinning, memory, UEFI or BIOS firmware with Secure Boot, virtual TPM 2.0, disks and controllers, USB devices, networks, shared folders (VirtIO-FS), and SPICE guest integration
+- Manage storage pools, disks, and virtual networks
+- Snapshots, full and linked clones, templates, and export and import of self-contained machine packages
+- SPICE and VNC consoles in Veyron's own windows, or in an external viewer
+- Removing a machine keeps its disks unless you separately confirm their deletion
+
+**GPUs**
+
+- A GPUs window that shows every GPU with its driver, IOMMU group, the screens it drives, and the machines that use it, plus each check that allows or blocks passthrough, with the reason
+- **Permanent passthrough** of a whole GPU, with all its functions, to a powered-off machine, after a review of the exact change
+- **Runtime GPU switching** through DynamicGPU, using either its transfer scripts or its `dynamicgpu` program (see [GPU management](#gpu-management))
+- DynamicGPU's hardware detection shown in Veyron: the processor vendor, which GPU stays with Linux and which can move, whether those roles are confirmed, and the implementation DynamicGPU selected for the platform, the host GPU, and the switching
+- Vendor-aware safety checks for Intel, AMD, and NVIDIA GPUs, such as refusing a switch while a program has the GPU's device files open (`/dev/dri`, `/dev/nvidia*`, `/dev/kfd`), and refusing an Intel GPU definition that would let libvirt take the GPU back by itself
+
+**Safety and recovery**
+
+- Every switch is reviewed first, and authorized once with your password through polkit (`pkexec`). The authorization covers only the reviewed GPU and the exact, checksum-verified DynamicGPU program
+- A switch counts as done only when DynamicGPU's own verification, its saved record, and Veyron's look at the drivers agree. Success is never assumed from a finished command
+- A failed, interrupted, or unconfirmed switch is reported as such. The GPU is then blocked for other uses until it has been returned to Linux; a running transfer is never interrupted
+
+**System Check**
+
+- Opens on the first start, and whenever something required is missing
+- Checks QEMU, KVM, CPU virtualization, libvirt, firmware, TPM, shared folders, viewers, group membership, `pkexec`, GPUs, the IOMMU, DynamicGPU, and whether its GPU roles are confirmed
+- Names the Arch package or command that fixes each missing item. Veyron never installs packages or changes system settings itself
+- Also available in a terminal as `veyron --system-check`
+
+## Screenshots
+
+<p align="center">
+  <a href="docs/screenshots/system-check.webp"><img src="docs/screenshots/system-check.webp" alt="The Veyron main window with the System Check open on the first start" width="100%"></a>
+  <br>
+  <em>The main window, with the System Check that opens on the first start.</em>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/gpu-management.png"><img src="docs/screenshots/gpu-management.png" alt="The GPUs window listing an Intel and an NVIDIA GPU with their passthrough checks" width="100%"></a>
+      <br>
+      <em>The GPUs window: each GPU's role, driver, and IOMMU group, and every check for passthrough.</em>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/gpu-transfer-review.png"><img src="docs/screenshots/gpu-transfer-review.png" alt="The review shown before a GPU is transferred to a virtual machine" width="100%"></a>
+      <br>
+      <em>The review before a runtime GPU transfer, with what is supported and what is not yet verified.</em>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <a href="docs/screenshots/console-windows-guest.png"><img src="docs/screenshots/console-windows-guest.png" alt="A Veyron console window showing a Windows 11 guest" width="80%"></a>
+  <br>
+  <em>A Windows 11 guest in Veyron's console window.</em>
+</p>
+
+Select a screenshot to see it at full size.
 
 ## Requirements
 
-To build:
+**Operating system**
 
-- Linux, and Rust 1.95 or newer with Cargo
-- A C compiler and `pkg-config`
-- Development files of libvirt and fontconfig
+Arch Linux, or an Arch-based distribution that uses Arch's packages, on x86_64 with a Wayland or X11 desktop. Veyron has been tested on Arch Linux with KDE Plasma. Other distributions are not supported in this release.
 
-To run:
+**Installed with the package**
 
-- A Wayland or X11 session
-- libvirt with the QEMU driver, reachable as `qemu:///session` or `qemu:///system`
-- QEMU with KVM, and `qemu-img`
+`libvirt`, `qemu-system-x86`, `qemu-img`, `edk2-ovmf`, and the libraries of the window toolkit.
 
-Only for some features:
+**Optional**
 
-| Component | Needed for |
+| Package | Needed for |
 |---|---|
-| OVMF (edk2) | UEFI guests, which are the default, and Secure Boot |
-| `swtpm` | Virtual TPM |
+| `swtpm` | Virtual TPM 2.0 (Windows 11) |
 | `virtiofsd` | Shared folders |
-| `remote-viewer` or another SPICE or VNC viewer | Opening a console outside of Veyron |
-| An XDG desktop portal, `kdialog`, or `zenity` | Browse buttons |
-| DynamicGPU and `pkexec` | [Runtime switching](#runtime-switching-with-dynamicgpu) |
+| `dnsmasq` | libvirt's default NAT network |
+| `virt-viewer` | External console viewer |
+| `xdg-desktop-portal`, `kdialog`, or `zenity` | File dialogs |
+| `polkit` | Authorizing runtime GPU switching |
+| DynamicGPU | Runtime GPU switching (installed separately) |
 
-**Help > System compatibility** in Veyron shows which components were found. Veyron does not install anything.
+**For GPU passthrough**
 
-## Build and run
+- Two GPUs: one keeps the Linux desktop, the other goes to the virtual machine
+- An active IOMMU (VT-d or AMD-Vi), and a GPU in its own IOMMU group
+- The `qemu:///system` connection
 
-```bash
-cargo build --release
-./target/release/veyron
-```
+**For runtime GPU switching**, additionally:
 
-For development, `cargo run` starts a debug build.
+- DynamicGPU, installed separately. It is not bundled with Veyron
+- GPU roles confirmed once in DynamicGPU's own menu (`sudo ./dynamicgpu` in its folder, or `sudo dynamicgpu menu` when installed as a package). Veyron reads these roles; it never sets them
 
-Veyron stores its preferences in `~/.config/veyron` and the disks that it creates for `qemu:///session` in `~/.local/share/veyron`.
+## Installation
 
-## Tests
+### Build and install the package (available now)
 
-```bash
-VEYRON_SKIP_LIBVIRT=1 cargo test --workspace
-```
-
-This needs no hypervisor, starts no VM, and does not read existing ones. Windows are tested in memory, without a display.
-
-**Without `VEYRON_SKIP_LIBVIRT=1` the tests also create, start, and delete small disposable VMs** in `qemu:///session`, and try to create one in `qemu:///system`. Their names begin with `veyron-`. They do not change other VMs.
-
-One more test boots a real OS. It needs an Alpine Linux "virt" ISO and outbound network access:
+Veyron is installed as a regular Arch package. Until the first release is published, build that package from this repository:
 
 ```bash
-VEYRON_TEST_GUEST_ISO=/path/to/alpine-virt.iso \
-  cargo test -p veyron-virt -- --ignored --nocapture session_guest_os
+sudo pacman -S --needed base-devel git rust desktop-file-utils appstream
+git clone https://github.com/wessobesso/Veyron.git
+cd Veyron
+packaging/arch/build-local.sh
+sudo pacman -U target/arch/veyron-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-## Development flags
+`build-local.sh` builds the package from your checkout with the project's PKGBUILD and runs its tests; no virtual machine is created or started. If your Rust comes from `rustup` rather than pacman, run `packaging/arch/build-local.sh target/arch --nodeps`.
 
-| Variable | Effect |
+The package installs the `veyron` program, its menu entry, icon, AppStream metadata, and documentation, and nothing else: no services, sudo rules, or setuid files. To remove it:
+
+```bash
+sudo pacman -R veyron
+```
+
+Your machines, disks, and settings are kept.
+
+### Planned distribution channels
+
+These are prepared but **not yet published**:
+
+- **AUR**: a `veyron` package built from the release source, using the PKGBUILD in [`packaging/arch`](packaging/arch)
+- **GitHub releases**: a prebuilt `veyron-<version>-1-x86_64.pkg.tar.zst` for `pacman -U`
+
+See [docs/INSTALL.md](docs/INSTALL.md) for dependencies, first-time setup, DynamicGPU, upgrading, and removing your data.
+
+## Getting started
+
+1. **Start Veyron** from your application menu.
+2. **Read the System Check.** It opens on the first start and lists anything that is missing, with the command that fixes it.
+3. **Fix what is required.** Usually that means starting libvirt (`sudo systemctl enable --now libvirtd.socket`) and joining the `libvirt` group (`sudo usermod -aG libvirt $USER`, then sign in again). Veyron does not do this for you.
+4. **For runtime GPU switching:** install DynamicGPU and confirm its GPU roles in DynamicGPU's own menu. Veyron shows the roles and refuses to switch until they are confirmed.
+5. **Choose the connection** in Preferences: `qemu:///session` (the default) for machines that run as you, or `qemu:///system`, which GPU passthrough needs.
+6. **Create a machine** with **New**, or bring one in with **File > Import virtual machine…**.
+7. **Give it a GPU** where supported: open **Machine > GPUs…**, select the GPU, and follow the review.
+
+The [user guide](docs/USER_GUIDE.md) covers each step in detail.
+
+## GPU management
+
+Veyron offers three ways to use a physical GPU in a virtual machine.
+
+| | Permanent passthrough | Runtime switching: transfer scripts | Runtime switching: `dynamicgpu` program |
+|---|---|---|---|
+| The GPU is used by | One machine, always | Linux, until the machine starts | Linux, until the machine starts |
+| Needs DynamicGPU | No | Yes | Yes |
+| Hardware | Any GPU that passes the checks | Only the computer and GPU the scripts were written for | The combinations DynamicGPU's selection allows |
+| Host preparation | You bind the GPU to `vfio-pci` | Done by DynamicGPU for each switch | Done by DynamicGPU for each switch |
+
+**Permanent passthrough** saves the GPU in a powered-off machine's definition after a review. Veyron never changes host drivers, boot settings, or kernel parameters.
+
+**Runtime switching** moves the GPU when you choose **Start with GPU…**, and returns it when the machine stops. DynamicGPU does the work as root after you authorize it:
+
+- **Transfer scripts.** DynamicGPU's original scripts are made for one specific computer and GPU (an Intel processor with an Intel integrated GPU and an NVIDIA GPU). Veyron uses them for exactly the GPU they name.
+- **The `dynamicgpu` program.** For other hardware, DynamicGPU detects the processor and GPUs, decides which GPU stays with Linux, and selects a vendor-specific implementation for Intel and AMD processors and Intel, AMD, and NVIDIA GPUs. Veyron runs it through its non-interactive JSON interface. Only DynamicGPU's hardware test build can move a GPU, and DynamicGPU allows a switch only for hardware it supports. Some machines are refused, such as computers with two NVIDIA GPUs.
+
+A GPU always returns to Linux with the same method that moved it.
+
+## Project status
+
+Version 0.1.0 is the first release.
+
+- The package has been built, installed with pacman, started from the KDE application menu, and removed again on Arch Linux.
+- **Runtime GPU switching with the transfer scripts has been verified on real hardware.** On one laptop (Intel Arrow Lake processor and integrated GPU, NVIDIA RTX 5060 Laptop GPU), the installed package moved the NVIDIA GPU into a Windows 11 guest with **Start with GPU…**, where it appeared in Device Manager, and returned it to Linux with **Return GPU to host…**. Both directions were authorized through polkit and passed DynamicGPU's verification, without a restart, while the Linux desktop kept running on the Intel GPU.
+- That verifies the transfer-script path on that computer only. **Switching with the `dynamicgpu` program has not been verified physically**: it has passed simulated tests, and on real hardware only its read-only answers and its refusals have been checked. No other combination of Intel, AMD, and NVIDIA hardware has been verified.
+- Starting a guest with a permanently assigned GPU has not been tested.
+- Most settings are changed while a machine is powered off. Disks and user-mode network interfaces can be attached to some running machines.
+
+Details: [docs/DYNAMICGPU_INTEGRATION.md](docs/DYNAMICGPU_INTEGRATION.md) and the [changelog](CHANGELOG.md).
+
+## Documentation
+
+| For | Document |
 |---|---|
-| `VEYRON_DISCONNECTED=1` | Start without libvirt |
-| `VEYRON_CONFIG_DIR=<folder>` | Use another folder for preferences and templates |
-| `VEYRON_UI_PREVIEW=1` | Show example machines |
-| `VEYRON_UI_CONNECTION=system` | Select the connection, whatever the preferences say |
-| `VEYRON_UI_SELECT=0` | Select a machine by its position |
-| `VEYRON_UI_OPEN_CREATE=1`, `VEYRON_UI_OPEN_STORAGE=1`, `VEYRON_UI_OPEN_NETWORK=1` | Open a window at the start |
-| `VEYRON_UI_OPEN_SETTINGS=1` | Open the settings of the selected machine |
-
-## Repository structure
-
-```text
-Cargo.toml    Workspace, shared dependency versions, and release profile
-crates/       The five crates described below
-data/icons/   Application icon, not used by the program yet
-docs/         Architecture, product design, DynamicGPU integration, licensing
-```
-
-| Crate | Role |
-|---|---|
-| `veyron` | Desktop binary, Slint UI, and adapter composition |
-| `veyron-core` | Domain model, ports, and orchestration |
-| `veyron-virt` | Virtualization backend adapters |
-| `veyron-gpu` | Host GPU inventory and assignment adapters |
-| `veyron-ipc` | Service communication, including the optional DynamicGPU client port |
-
-## Console
-
-The console of a VM opens in its own window after a successful start. **Preferences > Display** turns that off. **Open Console** in the toolbar, the **Machine** menu, the details, or the right-click menu of the list opens it at any time while the VM runs. Veyron shows SPICE and VNC consoles itself, and can hand them to an external viewer. Click the screen to capture keyboard and mouse, and press Right Alt+Enter to release them, or to capture them again; the shortcut can be changed in the same place. A click anywhere else releases them too, also in another window or on the title bar. While the mouse is captured, only the pointer of the VM is shown over its screen. On Wayland the desktop then passes its own shortcuts, such as the Super key, to the VM. The line above the screen shows whether it agreed. Closing a console, or Veyron, does not stop a VM, unless you set up automatic shutdown.
-
-## GPU modes
-
-1. **Emulated display** — default; no host GPU assignment.
-2. **Permanent passthrough** — a host GPU belongs to one VM and is bound to `vfio-pci`. This path does not use DynamicGPU.
-3. **Runtime switching** — the host keeps the GPU while the VM is off, and DynamicGPU transfers it for each start. It needs a computer with two GPUs, and either DynamicGPU's transfer scripts made for this computer or a hardware test build of its `dynamicgpu` program that allows this hardware.
-
-### Assign a GPU permanently
-
-1. Open **GPUs** in the main window and select a GPU. Each check is marked *Supported*, *Not verified*, *Requires configuration*, or *Unsupported*, with the reason. The GPU that shows your desktop cannot be assigned.
-2. Select a powered-off virtual machine and choose **Review assignment**. The review shows the XML that will be added and the steps that an administrator has to do on the host.
-3. Confirm and save. Veyron reads the definition back and restores the previous one if libvirt stored something else.
-
-Requirements:
-
-- An active IOMMU (VT-d or AMD-Vi), and an IOMMU group that contains only the GPU and its own functions.
-- All functions of the GPU, such as its audio device, are assigned together.
-- `vfio-pci` must own every function before the machine can start. Veyron never changes a host driver, the boot configuration, or kernel parameters.
-- Use `qemu:///system`. A user session normally may not use VFIO devices.
-
-**Saved is not the same as working.** A saved assignment means that libvirt stored the definition. Whether the guest driver accepts the GPU, and whether the GPU can be reset between starts, depends on the hardware and is not tested by Veyron.
-
-### Runtime switching with DynamicGPU
-
-DynamicGPU's transfer scripts have moved the GPU of one computer (Intel processor, Intel integrated GPU, NVIDIA GPU) to a Windows 11 guest and back several times without a restart. Veyron runs the same scripts with `pkexec`, which asks for an administrator password in each direction. For other hardware, Veyron can run DynamicGPU's `dynamicgpu` program, which selects implementations for Intel and AMD processors and Intel, AMD, and NVIDIA GPUs; those have passed simulated tests only, so DynamicGPU runs them as a supervised trial. **No physical GPU has been transferred from within Veyron yet.** See [docs/DYNAMICGPU_INTEGRATION.md](docs/DYNAMICGPU_INTEGRATION.md) for the evidence and the open points.
-
-Veyron looks for DynamicGPU each time it starts; no environment variable is needed. The status bar shows the result. To use the `dynamicgpu` program, first start DynamicGPU once yourself (`sudo ./dynamicgpu` in its folder): its first launch asks which GPU stays with Linux and which moves to the VM. Veyron only reads these roles and refuses to switch until they are confirmed. Click it, or open **Preferences > GPU**, to see the reason, to search again, or to choose another folder, which is then remembered. Use `qemu:///system`.
-
-1. Open **GPUs** and select the GPU. **Runtime switching** shows whether DynamicGPU can transfer it, and why not.
-2. Select a powered-off VM and choose **Assign for runtime switching…**. This saves the definition and transfers nothing. Skip this step for a VM that already contains the GPU.
-3. Choose **Start with GPU…** in the main window or in **GPUs**, read the checks, and confirm. No other VM may run. Veyron starts the VM only after DynamicGPU verified the transfer and Veyron itself sees the expected drivers. The ordinary **Start** is disabled for such a VM, and Veyron also refuses it internally. All other VMs start with **Start** as usual.
-4. Shut the VM down. While Veyron is open, the GPU returns to the host after you enter the password. Otherwise, choose **Return GPU to host…** later.
-
-If a transfer fails, **GPUs** shows what is known. While the state is not verified, Veyron refuses every other use of that GPU. Choose **Return GPU to host…**. If DynamicGPU refuses that too, restart the computer; Veyron forgets the transfer when the host drivers are back. Veyron never restarts the desktop, ends programs, or ends a running transfer.
+| Installing, dependencies, DynamicGPU setup, removal | [Installation guide](docs/INSTALL.md) |
+| Using Veyron, GPU passthrough and switching, troubleshooting | [User guide](docs/USER_GUIDE.md) |
+| Changes in each version | [Changelog](CHANGELOG.md) |
+| How Veyron is built | [Architecture](docs/ARCHITECTURE.md), [Product design](docs/PRODUCT_DESIGN.md) |
+| How Veyron works with DynamicGPU | [DynamicGPU integration](docs/DYNAMICGPU_INTEGRATION.md) |
+| Building from source and running tests | [Development](docs/DEVELOPMENT.md) |
+| Producing a release | [Releasing](docs/RELEASING.md) |
+| Licenses of Veyron and its components | [Licensing](docs/LICENSING.md) |
 
 ## License
 
-Veyron is licensed under the GNU General Public License, version 3 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE) and [docs/LICENSING.md](docs/LICENSING.md).
+Veyron is free software, licensed under the **GNU General Public License, version 3 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) and [docs/LICENSING.md](docs/LICENSING.md).
 
-Slint is used under GNU GPLv3. DynamicGPU remains outside this repository and under its own MIT license.
+Its user interface uses [Slint](https://slint.dev) under the GNU GPLv3. DynamicGPU is a separate project under the MIT license; it is not part of Veyron.
+
+## Links
+
+- Repository: <https://github.com/wessobesso/Veyron>
+- Issues: <https://github.com/wessobesso/Veyron/issues>
+- DynamicGPU: <https://github.com/wessobesso/Dynamic_GPU>

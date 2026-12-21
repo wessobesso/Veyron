@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use veyron_core::diagnostics::{CompatibilityReport, DiagnosticCheck};
+use veyron_core::diagnostics::{CompatibilityReport, DependencyKind, DiagnosticCheck};
 use veyron_core::permissions::ConnectionPrivilege;
 use veyron_core::prefs::config_dir;
 use veyron_core::redact::redact_text;
@@ -65,11 +65,12 @@ pub fn collect_report(
             Err(error) => (false, error.to_string()),
         };
         checks.push(DiagnosticCheck::new("Virtual networks", available, detail));
+        checks.extend(gpu_checks(runtime));
     } else {
         checks.push(DiagnosticCheck::new(
             "Libvirt connection",
             false,
-            "not checked here; open System compatibility in the manager to inspect the connection",
+            "not checked here; open Help > System Check in Veyron to inspect the connection",
         ));
     }
 
@@ -83,10 +84,117 @@ pub fn collect_report(
                 .into(),
             "Supported libvirt connections are qemu:///session and qemu:///system. Switch them in Preferences.".into(),
             "SPICE and VNC viewers, OVMF, swtpm, qemu-img, Looking Glass, and DynamicGPU are optional.".into(),
+            "Veyron never installs packages, joins groups, or confirms GPU roles for you; every fix above is a command you run yourself.".into(),
             "Diagnostics never define, start, or modify virtual machines, packages, networking, or GPU bindings.".into(),
         ],
         logs: logs.iter().map(|line| redact_text(line)).collect(),
     }
+}
+
+/// GPUs, IOMMU, and DynamicGPU, as far as they matter for GPU passthrough.
+/// DynamicGPU is the authority for GPU roles; Veyron only reports them.
+fn gpu_checks(runtime: &AppRuntime) -> Vec<DiagnosticCheck> {
+    use veyron_core::gpu::device::IommuState;
+    let mut checks = Vec::new();
+    match runtime.gpu_manager().inventory() {
+        Ok(inventory) => {
+            let gpus: Vec<String> = inventory
+                .gpus
+                .iter()
+                .map(|gpu| {
+                    let screens: Vec<&str> = gpu
+                        .outputs
+                        .iter()
+                        .filter(|output| output.enabled)
+                        .map(|output| output.name.as_str())
+                        .collect();
+                    format!(
+                        "{} at {} ({}{}, driver {}{})",
+                        gpu.title(),
+                        gpu.pci_address,
+                        if gpu.integrated {
+                            "integrated"
+                        } else {
+                            "discrete"
+                        },
+                        if gpu.boot_display {
+                            ", boot display"
+                        } else {
+                            ""
+                        },
+                        gpu.current_driver.as_deref().unwrap_or("none"),
+                        if screens.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", shows the desktop on {}", screens.join(", "))
+                        }
+                    )
+                })
+                .collect();
+            checks.push(DiagnosticCheck::new(
+                "GPUs",
+                !gpus.is_empty(),
+                if gpus.is_empty() {
+                    "No GPU was found.".to_string()
+                } else {
+                    gpus.join("; ")
+                },
+            ));
+            let active = inventory.iommu == IommuState::Active;
+            checks.push(DiagnosticCheck::optional(
+                "IOMMU",
+                active,
+                if active {
+                    format!("Active, with {} groups. Needed for GPU passthrough.", inventory.iommu_groups)
+                } else {
+                    "Not active. GPU passthrough needs it: enable VT-d or AMD-Vi in the firmware, and add intel_iommu=on (Intel) or iommu=pt (AMD) to the kernel command line.".to_string()
+                },
+            ));
+        }
+        Err(error) => checks.push(DiagnosticCheck::new("GPUs", false, error.to_string())),
+    }
+    let dynamicgpu = runtime.dynamic_gpu();
+    let availability = match dynamicgpu.availability() {
+        veyron_core::integration::DynamicGpuAvailability::Unchecked => dynamicgpu.probe(),
+        known => known,
+    };
+    let found = !matches!(
+        availability,
+        veyron_core::integration::DynamicGpuAvailability::Absent { .. }
+    );
+    checks.push(DiagnosticCheck::optional(
+        "DynamicGPU",
+        availability.is_usable(),
+        if found {
+            availability.describe()
+        } else {
+            format!(
+                "{} DynamicGPU is a separate, optional project, needed only to move a GPU between Linux and a running machine. Veyron finds it in PATH, in the usual folders, or in the folder chosen in Preferences > GPU.",
+                availability.describe()
+            )
+        },
+    ));
+    if found {
+        if let Some(selection) = dynamicgpu.selection() {
+            let detail = match (
+                &selection.host,
+                &selection.primary,
+                selection.roles_confirmed,
+            ) {
+                (Some(host), Some(primary), true) => format!(
+                    "Confirmed: {} at {} stays with Linux; {} at {} can move to a virtual machine.",
+                    host.name, host.address, primary.name, primary.address
+                ),
+                _ => format!("Not confirmed. {}", veyron_core::integration::ROLE_SETUP),
+            };
+            checks.push(DiagnosticCheck::optional(
+                "DynamicGPU GPU roles",
+                selection.roles_confirmed,
+                detail,
+            ));
+        }
+    }
+    checks
 }
 
 pub fn export_report(rendered: &str) -> Result<String, String> {
@@ -98,22 +206,56 @@ pub fn export_report(rendered: &str) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
+/// Checks for the window: what needs attention first, then what is optional
+/// and missing, then notes, then everything that is fine.
 pub fn check_entries(report: &CompatibilityReport) -> Vec<(String, String)> {
-    report
-        .checks
-        .iter()
+    let rank = |check: &DiagnosticCheck| match (check.available, check.kind) {
+        (false, DependencyKind::Required) => 0,
+        (false, DependencyKind::Optional) => 1,
+        (false, DependencyKind::Informational) => 2,
+        (true, _) => 3,
+    };
+    let mut checks: Vec<&DiagnosticCheck> = report.checks.iter().collect();
+    checks.sort_by_key(|check| rank(check));
+    checks
+        .into_iter()
         .map(|check| {
-            (
-                format!(
-                    "{} · {} · {}",
-                    check.name,
-                    check.kind.label(),
-                    check.status_label()
-                ),
-                check.detail.clone(),
-            )
+            let status = match (check.available, check.kind) {
+                (false, DependencyKind::Required) => "Needs attention",
+                (false, DependencyKind::Optional) => "Optional, not available",
+                (false, DependencyKind::Informational) => "Note",
+                (true, _) => "OK",
+            };
+            (format!("{status} · {}", check.name), check.detail.clone())
         })
         .collect()
+}
+
+/// One line for the bottom of the window.
+pub fn summary(report: &CompatibilityReport) -> Result<String, String> {
+    let missing: Vec<String> = report
+        .missing_required()
+        .iter()
+        .map(|check| check.name.clone())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Veyron cannot manage virtual machines until these are fixed: {}.",
+            missing.join(", ")
+        ));
+    }
+    let optional = report
+        .checks
+        .iter()
+        .filter(|check| !check.available && check.kind == DependencyKind::Optional)
+        .count();
+    Ok(match optional {
+        0 => "Everything Veyron uses is available.".into(),
+        1 => "Everything required is available. One optional item is not available.".into(),
+        count => {
+            format!("Everything required is available. {count} optional items are not available.")
+        }
+    })
 }
 
 fn unix_seconds() -> u64 {
@@ -127,7 +269,7 @@ fn timestamp() -> String {
 }
 
 /// Format seconds since 1970 as a UTC date and time.
-fn utc(seconds: u64) -> String {
+pub(crate) fn utc(seconds: u64) -> String {
     // Days to a civil date, counting years from March so leap days come last.
     let days = seconds / 86400 + 719_468;
     let era_day = days % 146_097;
@@ -164,15 +306,38 @@ mod tests {
             .checks
             .iter()
             .any(|check| check.name == "SPICE viewer"));
-        assert!(report.checks.iter().any(|check| check.name == "QEMU"
-            && check.kind == veyron_core::diagnostics::DependencyKind::Required));
+        assert!(report
+            .checks
+            .iter()
+            .any(|check| check.name == "QEMU" && check.kind == DependencyKind::Required));
         assert!(report.checks.iter().any(|check| {
-            check.name == "SPICE viewer"
-                && check.kind == veyron_core::diagnostics::DependencyKind::Optional
+            check.name == "SPICE viewer" && check.kind == DependencyKind::Optional
         }));
         let rendered = report.render();
         assert!(!rendered.contains("hidden"));
         assert!(rendered.contains("qemu:///session"));
         assert!(rendered.contains("never installs packages"));
+    }
+
+    #[test]
+    fn problems_are_listed_before_what_is_fine() {
+        let report = CompatibilityReport {
+            checks: vec![
+                DiagnosticCheck::required("QEMU", true, "/usr/bin/qemu-system-x86_64"),
+                DiagnosticCheck::optional("swtpm", false, "missing"),
+                DiagnosticCheck::required("KVM", false, "missing"),
+            ],
+            ..Default::default()
+        };
+        let entries = check_entries(&report);
+        assert_eq!(entries[0].0, "Needs attention · KVM");
+        assert_eq!(entries[1].0, "Optional, not available · swtpm");
+        assert_eq!(entries[2].0, "OK · QEMU");
+        assert!(summary(&report).unwrap_err().contains("KVM"));
+        let fine = CompatibilityReport {
+            checks: vec![DiagnosticCheck::optional("swtpm", false, "missing")],
+            ..Default::default()
+        };
+        assert!(summary(&fine).unwrap().contains("One optional item"));
     }
 }

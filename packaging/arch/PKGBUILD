@@ -1,0 +1,80 @@
+# Maintainer: Veyron contributors <https://github.com/wessobesso/Veyron>
+#
+# Builds Veyron from a release tarball. To build the current checkout instead,
+# run packaging/arch/build-local.sh, which uses this file unchanged.
+
+pkgname=veyron
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Desktop manager for QEMU/KVM virtual machines, with GPU passthrough'
+arch=('x86_64')
+url='https://github.com/wessobesso/Veyron'
+license=('GPL-3.0-or-later')
+# Linked: libvirt, fontconfig, freetype2. Loaded at run time by the window
+# toolkit: Wayland or X11, xkbcommon, and EGL/OpenGL (software rendering is
+# the fallback).
+depends=('gcc-libs' 'glibc' 'libvirt' 'fontconfig' 'freetype2'
+         'wayland' 'libxkbcommon' 'libglvnd'
+         'libx11' 'libxcursor' 'libxi' 'libxkbcommon-x11'
+         'qemu-system-x86' 'qemu-img' 'edk2-ovmf'
+         'hicolor-icon-theme')
+makedepends=('cargo' 'pkgconf')
+checkdepends=('desktop-file-utils' 'appstream')
+optdepends=('swtpm: virtual TPM 2.0, needed by Windows 11 guests'
+            'virtiofsd: shared folders'
+            'dnsmasq: the default NAT network of libvirt'
+            'virt-viewer: open consoles in an external viewer'
+            'xdg-desktop-portal: file dialogs (or kdialog, or zenity)'
+            'polkit: authorization for runtime GPU switching (pkexec)'
+            'dynamicgpu: runtime GPU switching, a separate project')
+install=veyron.install
+# The release profile already strips the binary and uses thin LTO.
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+_srcdir() {
+  printf '%s' "$srcdir/Veyron-$pkgver"
+}
+
+# Build paths end up in panic messages. Map them to neutral names, so the
+# package names neither the build folder nor the builder's home folder.
+_rust_env() {
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+}
+
+prepare() {
+  cd "$(_srcdir)"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$(_srcdir)"
+  _rust_env
+  cargo build --frozen --release --package veyron
+}
+
+check() {
+  cd "$(_srcdir)"
+  _rust_env
+  # Never create, start, or read virtual machines while packaging.
+  VEYRON_SKIP_LIBVIRT=1 cargo test --frozen --workspace
+  desktop-file-validate data/io.github.wessobesso.Veyron.desktop
+  appstreamcli validate --no-net data/io.github.wessobesso.Veyron.metainfo.xml
+}
+
+package() {
+  cd "$(_srcdir)"
+  local id=io.github.wessobesso.Veyron
+  install -Dm755 target/release/veyron "$pkgdir/usr/bin/veyron"
+  install -Dm644 "data/$id.desktop" "$pkgdir/usr/share/applications/$id.desktop"
+  install -Dm644 "data/$id.metainfo.xml" "$pkgdir/usr/share/metainfo/$id.metainfo.xml"
+  install -Dm644 "data/icons/hicolor/scalable/apps/$id.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/$id.svg"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/docs" docs/*.md
+}

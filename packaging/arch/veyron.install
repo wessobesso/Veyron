@@ -1,0 +1,25 @@
+# Messages only. Nothing here changes the system.
+
+post_install() {
+  cat <<'MSG'
+==> Veyron is installed. Start it from the application menu.
+==> Its System Check (Help > System Check, or: veyron --system-check) lists
+==> anything still missing. Usually that is:
+==>   - libvirt running:  sudo systemctl enable --now libvirtd.socket
+==>   - for qemu:///system without prompts:  sudo usermod -aG libvirt $USER
+==>     (then sign in again)
+==> Runtime GPU switching also needs DynamicGPU, which is a separate package.
+MSG
+}
+
+post_upgrade() {
+  :
+}
+
+post_remove() {
+  cat <<'MSG'
+==> Veyron was removed. Your virtual machines, disks, and settings were kept:
+==>   ~/.config/veyron, ~/.local/state/veyron, ~/.local/share/veyron, and
+==>   the machines registered in libvirt. Delete them yourself if unwanted.
+MSG
+}

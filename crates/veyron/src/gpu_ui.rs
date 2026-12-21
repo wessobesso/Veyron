@@ -742,11 +742,15 @@ impl GpuManagerWindow {
         window.set_host_summary(host_summary(&loaded.inventory).into());
         window.set_gpus(ModelRc::new(VecModel::from_iter(gpus.iter().map(|gpu| {
             let row = gpu_row(&loaded.inventory, gpu, &loaded.assignments);
+            let display = match role_line(loaded.selection.as_ref(), &gpu.pci_address) {
+                Some(role) => format!("{role} · {}", row.display),
+                None => row.display,
+            };
             GpuItem {
                 title: row.title.into(),
                 address: gpu.pci_address.to_string().into(),
                 summary: row.summary.into(),
-                display: row.display.into(),
+                display: display.into(),
                 assignment: row.assignment.into(),
                 status: row.status.into(),
             }
@@ -1115,6 +1119,22 @@ fn preferred_gpu(inventory: &GpuInventory) -> Option<veyron_core::ids::PciAddres
         .map(|gpu| gpu.pci_address.clone())
 }
 
+/// DynamicGPU's role for this GPU, in the words of the list. DynamicGPU
+/// decides the roles; Veyron only shows them.
+fn role_line(
+    selection: Option<&DynamicGpuSelection>,
+    gpu: &veyron_core::ids::PciAddress,
+) -> Option<&'static str> {
+    let selection = selection?;
+    let is = |role: Option<&RoleGpu>| role.is_some_and(|role| role.address == *gpu);
+    match (is(selection.host.as_ref()), is(selection.primary.as_ref())) {
+        (true, _) if selection.roles_confirmed => Some("Stays with Linux"),
+        (_, true) if selection.roles_confirmed => Some("Can move to a virtual machine"),
+        (true, _) | (_, true) => Some("Role not confirmed in DynamicGPU"),
+        _ => None,
+    }
+}
+
 fn host_summary(inventory: &GpuInventory) -> String {
     let mut text = match inventory.iommu {
         IommuState::Active => format!(
@@ -1386,6 +1406,44 @@ mod tests {
     use super::*;
     use veyron_core::gpu::passthrough::GpuChangePreview;
     use veyron_core::ids::{PciAddress, VmId};
+
+    #[test]
+    fn each_gpu_shows_dynamicgpu_role() {
+        let address = |bus| PciAddress::new(0, bus, 0, 0);
+        let role = |bus| RoleGpu {
+            address: address(bus),
+            name: "GPU".into(),
+            vendor: veyron_core::gpu::Vendor::Other,
+        };
+        let mut selection = DynamicGpuSelection {
+            cpu: veyron_core::gpu::Vendor::Intel,
+            host: Some(role(0)),
+            primary: Some(role(2)),
+            roles_confirmed: true,
+            implementations: Vec::new(),
+            status: veyron_core::integration::SelectionStatus::Verified,
+            reasons: Vec::new(),
+            changes: Vec::new(),
+            verified_with_scripts: false,
+            primary_devices: vec![address(2)],
+            can_switch: false,
+        };
+        assert_eq!(
+            role_line(Some(&selection), &address(0)),
+            Some("Stays with Linux")
+        );
+        assert_eq!(
+            role_line(Some(&selection), &address(2)),
+            Some("Can move to a virtual machine")
+        );
+        assert_eq!(role_line(Some(&selection), &address(5)), None);
+        assert_eq!(role_line(None, &address(2)), None);
+        selection.roles_confirmed = false;
+        assert_eq!(
+            role_line(Some(&selection), &address(2)),
+            Some("Role not confirmed in DynamicGPU")
+        );
+    }
 
     fn review(steps: &[&str]) -> GpuReview {
         GpuReview {

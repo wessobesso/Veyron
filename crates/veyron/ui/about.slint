@@ -4,12 +4,14 @@ import { MutedText, SectionTitle } from "widgets.slint";
 export component AboutWindow inherits Window {
     title: "About Veyron";
     preferred-width: 480px;
-    preferred-height: 320px;
+    preferred-height: 380px;
     min-width: 420px;
-    min-height: 280px;
+    min-height: 340px;
     background: Palette.background;
 
     in-out property <int> theme-index: 0;
+    in property <string> version: "";
+    in property <string> log-path: "";
     callback close-requested();
 
     changed theme-index => {
@@ -30,18 +32,30 @@ export component AboutWindow inherits Window {
         padding: 24px;
         spacing: 10px;
 
-        SectionTitle {
-            text: "Veyron";
-            font-size: 24px;
-        }
-
-        Text {
-            text: "Version 0.1.0";
-            color: Palette.foreground;
+        HorizontalLayout {
+            spacing: 14px;
+            alignment: start;
+            Image {
+                source: @image-url("../../../data/icons/hicolor/scalable/apps/io.github.wessobesso.Veyron.svg");
+                width: 56px;
+                height: 56px;
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                SectionTitle {
+                    text: "Veyron";
+                    font-size: 24px;
+                }
+                Text {
+                    text: "Version " + root.version;
+                    color: Palette.foreground;
+                }
+            }
         }
 
         MutedText {
-            text: "Linux desktop virtualization manager.";
+            text: "Desktop manager for QEMU/KVM virtual machines, with GPU passthrough. https://github.com/wessobesso/Veyron";
         }
 
         MutedText {
@@ -49,7 +63,11 @@ export component AboutWindow inherits Window {
         }
 
         MutedText {
-            text: "Slint is used under the GNU GPLv3. DynamicGPU is optional, proprietary, and external to Veyron.";
+            text: "Slint is used under the GNU GPLv3. DynamicGPU is a separate, optional project under the MIT license; it is not part of Veyron.";
+        }
+
+        if root.log-path != "": MutedText {
+            text: "Log: " + root.log-path;
         }
 
         Rectangle { vertical-stretch: 1; }

@@ -18,6 +18,8 @@ veyron-virt.workspace = true
 veyron-gpu.workspace = true
 veyron-ipc.workspace = true
 zbus.workspace = true
+# Ends Veyron cleanly when the session ends (SIGTERM).
+libc.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 

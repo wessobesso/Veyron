@@ -25,6 +25,10 @@ pub struct AppPreferences {
     /// Folder of DynamicGPU. Empty means that Veyron searches for it.
     #[serde(default)]
     pub dynamicgpu_path: String,
+    /// The System Check opened once on its own. It still opens at the start
+    /// while a required component is missing.
+    #[serde(default)]
+    pub system_check_seen: bool,
 }
 
 fn default_console_host_key() -> String {
@@ -50,6 +54,7 @@ impl Default for AppPreferences {
             console_scale: "fit".into(),
             open_console: true,
             dynamicgpu_path: String::new(),
+            system_check_seen: false,
         }
     }
 }
@@ -159,6 +164,7 @@ pub(crate) mod tests {
                 console_scale: "fit".into(),
                 open_console: false,
                 dynamicgpu_path: "/opt/DynamicGPU".into(),
+                system_check_seen: true,
             };
             save_preferences(&prefs).unwrap();
             assert_eq!(load_preferences(), prefs);
@@ -179,6 +185,8 @@ pub(crate) mod tests {
         );
         assert_eq!(prefs.dynamicgpu_path, "");
         assert!(prefs.open_console);
+        // Upgraded installations see the System Check once.
+        assert!(!prefs.system_check_seen);
     }
 
     #[test]
@@ -192,6 +200,7 @@ pub(crate) mod tests {
             console_scale: "stretch".into(),
             open_console: true,
             dynamicgpu_path: String::new(),
+            system_check_seen: false,
         }
         .normalized();
         assert_eq!(prefs.theme, "system");

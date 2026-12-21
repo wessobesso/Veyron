@@ -1,4 +1,4 @@
-//! System compatibility report types and secret-free rendering.
+//! System Check report types and secret-free rendering.
 
 use crate::redact::redact_text;
 
@@ -92,7 +92,7 @@ impl CompatibilityReport {
 
     pub fn render(&self) -> String {
         let mut out = String::new();
-        out.push_str("Veyron system compatibility report\n");
+        out.push_str("Veyron System Check\n");
         out.push_str(&format!("Generated: {}\n", self.generated_at));
         out.push_str(&format!("Application: {}\n\n", self.application_version));
         out.push_str("Required components are needed to manage virtual machines.\n");

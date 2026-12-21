@@ -401,13 +401,16 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU (MIT) re
 7. Default machine: Q35 + UEFI.
 8. Consoles: SPICE, VNC, and optional Looking Glass.
 
+## Distribution
+
+Veyron is distributed as an Arch Linux package (`packaging/arch/PKGBUILD`), published on the AUR and optionally as a release `.pkg.tar.zst`. The package installs one binary, a desktop entry, AppStream metadata, and an icon under the application id `io.github.wessobesso.Veyron`, which the binary also sets as its Wayland app id. It installs no service, polkit rule, sudo rule, or setuid file: the GUI always runs as the logged-in user, and the only privileged step, a GPU transfer, goes through `pkexec` with a fixed launcher and a checksum-verified private copy of DynamicGPU. Configuration, state, and data stay in the XDG folders of the user, so upgrades and removal never touch them. A System Check (`veyron-virt::probe` and `veyron::diagnostics`) reports missing dependencies on the first start and names the Arch package or command that fixes each; it changes nothing. See [INSTALL.md](INSTALL.md) and [RELEASING.md](RELEASING.md).
+
 ## Unresolved decisions
 
 1. Default libvirt URI on first launch: `qemu:///session` is the safer desktop default; `qemu:///system` is more convenient for passthrough.
 2. Copyright holder name for GPL notices and the About box.
-3. First-run packaging: continue with `cargo run`, or add a `.desktop` file.
-4. Whether Looking Glass is launched by Veyron or only documented as an external viewer.
-5. Whether a privileged helper will be needed for system libvirt or VFIO checks on the target distributions.
+3. Whether Looking Glass is launched by Veyron or only documented as an external viewer.
+4. Whether a privileged helper will be needed for system libvirt or VFIO checks on the target distributions.
 
 ## Remaining work
 
@@ -415,4 +418,4 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU (MIT) re
 2. **Console and guest integration** — connect clipboard sharing and guest resizing to the console window, and test them with Windows and Wayland guests. `veyron-virt` contains guest agent commands that change a guest; they stay unused until they have a reviewed workflow.
 3. **General usability** — address concrete gaps in VM workflows and operation feedback; retain unavailable states for unverified functionality.
 4. **GPU management** — a guest start with a permanently assigned physical GPU still has to be tested on suitable hardware.
-5. **DynamicGPU integration** — Veyron runs the scripts that transferred the physical GPU, and DynamicGPU's program for other hardware. No transfer has been tested from within Veyron on real hardware, and the program's JSON has been read only from a simulated program.
+5. **DynamicGPU integration** — Veyron runs the scripts that transferred the physical GPU, and DynamicGPU's program for other hardware. The program's real read-only JSON and its switch refusals were read on real hardware, and Veyron's `pkexec` launcher was run for real against a normal build, which refused as designed. A full round trip with the transfer scripts, started and ended from Veyron, has been verified on the one tested computer. No switch by the program has been verified on real hardware, and no other hardware combination.

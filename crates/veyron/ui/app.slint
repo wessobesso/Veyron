@@ -24,6 +24,8 @@ import {
 
 export component AppWindow inherits Window {
     title: "Veyron";
+    // Used by X11 desktops; Wayland desktops take the icon of the desktop entry.
+    icon: @image-url("../../../data/icons/hicolor/scalable/apps/io.github.wessobesso.Veyron.svg");
     preferred-width: 1560px;
     preferred-height: 760px;
     min-width: 1120px;
@@ -326,7 +328,7 @@ export component AppWindow inherits Window {
                 activated => { root.open-help(); }
             }
             MenuItem {
-                title: "System compatibility…";
+                title: "System Check…";
                 activated => { root.open-diagnostics(); }
             }
             MenuItem {

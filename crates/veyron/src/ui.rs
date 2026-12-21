@@ -327,6 +327,9 @@ pub fn run(runtime: AppRuntime) -> Result<(), String> {
 fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint::PlatformError> {
     crate::console_host::select_backend()?;
     let window = AppWindow::new()?;
+    // Before any window is shown: the desktop matches windows to the desktop
+    // entry and its icon by this id.
+    slint::set_xdg_app_id(crate::app_log::APP_ID)?;
     *step = "creating the dialog windows";
     let preferences = PreferencesWindow::new()?;
     let about = AboutWindow::new()?;
@@ -544,6 +547,13 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
     refresh_preferences(&preferences, &lock_state(&state));
     refresh_create(&create, &lock_state(&state));
     about.set_theme_index(lock_state(&state).theme.index());
+    about.set_version(env!("CARGO_PKG_VERSION").into());
+    about.set_log_path(
+        crate::app_log::path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
     confirm.set_theme_index(lock_state(&state).theme.index());
     settings.set_theme_index(lock_state(&state).theme.index());
     storage.set_theme_index(lock_state(&state).theme.index());
@@ -721,10 +731,28 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
             slint::CloseRequestResponse::HideWindow
         }
     });
+    // Logging out sends SIGTERM: quit the same way as closing the window, so
+    // partial copies are removed and machines shut down as configured.
+    let quit_signal_timer = watch_quit_signals(Arc::clone(&state));
 
     *step = "showing the main window";
     crate::startup::watch_first_frame(&window);
     window.show()?;
+    // The first start, and every start with a required component missing,
+    // opens the System Check. It only reads; it never fixes anything itself.
+    if !preview {
+        let first = !lock_state(&state).preferences.system_check_seen;
+        let missing = veyron_virt::collect_host_checks().iter().any(|check| {
+            !check.available && check.kind == veyron_core::diagnostics::DependencyKind::Required
+        });
+        if first || missing {
+            diagnostics.set_first_launch(first);
+            window.invoke_open_diagnostics();
+            if first {
+                store_preferences(&state, |preferences| preferences.system_check_seen = true);
+            }
+        }
+    }
     if std::env::var("VEYRON_UI_OPEN_PREFERENCES").ok().as_deref() == Some("1") {
         if let Ok(page) = std::env::var("VEYRON_UI_PREFS_PAGE") {
             if let Ok(index) = page.parse::<i32>() {
@@ -783,6 +811,7 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
 
     *step = "running the event loop";
     slint::run_event_loop()?;
+    drop(quit_signal_timer);
     window.hide()?;
     Ok(())
 }
@@ -2089,6 +2118,37 @@ fn bind_settings_window(
 
 /// Stop running copies, so that no half-written disk stays behind, and run the
 /// shutdown automation.
+static QUIT_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn on_quit_signal(signal: libc::c_int) {
+    // Only an atomic store is safe in a signal handler.
+    QUIT_SIGNAL.store(signal, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Quit cleanly on SIGTERM, SIGINT, or SIGHUP. The handler only records the
+/// signal; the event loop notices it within a fifth of a second.
+fn watch_quit_signals(state: Arc<Mutex<UiState>>) -> slint::Timer {
+    let handler = on_quit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: the handler is async-signal-safe.
+        unsafe { libc::signal(signal, handler) };
+    }
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(200),
+        move || {
+            let signal = QUIT_SIGNAL.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if signal != 0 {
+                crate::app_log::write(&format!("quitting on signal {signal}"));
+                prepare_to_quit(&state);
+                let _ = slint::quit_event_loop();
+            }
+        },
+    );
+    timer
+}
+
 fn prepare_to_quit(state: &Arc<Mutex<UiState>>) {
     let (runtime, activity) = {
         let ui = lock_state(state);
@@ -2211,11 +2271,7 @@ fn run_diagnostics(window: &DiagnosticsWindow, state: &Arc<Mutex<UiState>>) {
     std::thread::spawn(move || {
         let report = crate::diagnostics::collect_report(Some(&runtime), connection, &logs);
         let checks = crate::diagnostics::check_entries(&report);
-        let missing: Vec<String> = report
-            .missing_required()
-            .iter()
-            .map(|check| check.name.clone())
-            .collect();
+        let summary = crate::diagnostics::summary(&report);
         let text = report.render();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(window) = window.upgrade() else {
@@ -2224,13 +2280,12 @@ fn run_diagnostics(window: &DiagnosticsWindow, state: &Arc<Mutex<UiState>>) {
             window.set_busy(false);
             window.set_checks(detail_model(checks));
             window.set_report_text(text.into());
-            if missing.is_empty() {
-                window.set_status_text("All required components are available.".into());
-            } else {
-                window.set_status_text("".into());
-                window.set_error_text(
-                    format!("Missing required components: {}.", missing.join(", ")).into(),
-                );
+            match summary {
+                Ok(text) => window.set_status_text(text.into()),
+                Err(text) => {
+                    window.set_status_text("".into());
+                    window.set_error_text(text.into());
+                }
             }
         });
     });
@@ -2659,7 +2714,7 @@ fn apply_worker_result(
                         }
                         state.inventory_message = if state.inventory.is_empty() {
                             format!(
-                                "Connected to {}. No virtual machines are registered.",
+                                "Connected to {}. No virtual machines are registered yet. Choose New to create one, or switch the connection in Preferences.",
                                 state.connection.uri()
                             )
                         } else {
@@ -2674,7 +2729,7 @@ fn apply_worker_result(
                         state.inventory.clear();
                         state.machines.clear();
                         state.select(-1);
-                        state.inventory_message = error;
+                        state.inventory_message = connection_failed(state.connection, &error);
                     }
                 }
             }
@@ -2972,6 +3027,18 @@ fn refresh_main(window: &AppWindow, state: &UiState) {
             window.set_empty_body("Choose a machine from the list to inspect its details.".into());
         }
     }
+}
+
+/// What to show when libvirt cannot be reached, with the way out.
+fn connection_failed(connection: ConnectionChoice, error: &str) -> String {
+    let start = match connection {
+        ConnectionChoice::System => "Is the libvirt service running (sudo systemctl enable --now libvirtd.socket), and are you in the libvirt group?",
+        ConnectionChoice::Session => "Is libvirt installed, and can it start for your user?",
+    };
+    format!(
+        "Veyron could not connect to {}: {error}\n\n{start} Help > System Check shows what is missing. Preferences switches between qemu:///session and qemu:///system.",
+        connection.uri()
+    )
 }
 
 fn privilege_hint(connection: ConnectionChoice) -> &'static str {

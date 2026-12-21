@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Veyron
+GenericName=Virtual Machine Manager
+Comment=Create and run QEMU/KVM virtual machines, with optional GPU passthrough
+Exec=veyron
+Icon=io.github.wessobesso.Veyron
+Terminal=false
+Categories=System;Emulator;
+Keywords=virtual machine;vm;qemu;kvm;libvirt;gpu;passthrough;vfio;
+StartupNotify=true
+StartupWMClass=io.github.wessobesso.Veyron
