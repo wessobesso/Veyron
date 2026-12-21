@@ -159,6 +159,7 @@ impl DynamicGpuIntegration for Transfers {
                 program: "test".into(),
                 devices: addresses(),
                 simulated: false,
+                engines: vec![TransferEngine::Program],
             }),
         }
     }
@@ -617,6 +618,40 @@ fn a_definition_that_veyron_did_not_write_can_switch() {
     assert!(test.running());
     assert_eq!(drivers(&test.host), GUEST);
     assert_eq!(test.transfers(), 1);
+}
+
+/// libvirt would hand an Intel GPU to Intel's own VFIO driver, and give it back
+/// to Linux by itself, so only an unmanaged definition may receive one.
+#[test]
+fn an_intel_gpu_needs_an_unmanaged_definition() {
+    let intel = |managed: bool| {
+        let mut machine = machine("mem-1", GpuRole::PermanentPassthrough);
+        machine.saved_by_veyron = false;
+        machine
+            .devices
+            .iter_mut()
+            .for_each(|item| item.managed = managed);
+        let test = setup_with(Fault::None, |vms| vms.assignments = vec![machine]);
+        test.host.lock().unwrap().gpus[1].vendor_id = 0x8086;
+        test
+    };
+    let test = intel(true);
+    let review = test.runtime.review_gpu_start(&test.id()).unwrap();
+    assert!(!review.allowed());
+    let check = review
+        .checks
+        .iter()
+        .find(|check| check.title == "Definition")
+        .unwrap();
+    assert!(
+        check.blocks && check.detail.contains("managed='no'"),
+        "{check:?}"
+    );
+    assert_eq!(test.transfers(), 0);
+
+    let test = intel(false);
+    test.start().unwrap();
+    assert_eq!(drivers(&test.host), GUEST);
 }
 
 #[test]

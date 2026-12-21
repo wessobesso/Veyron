@@ -13,7 +13,7 @@ Related documents:
 - The hypervisor path is QEMU/KVM through libvirt.
 - Both `qemu:///session` and `qemu:///system` are supported.
 - Veyron saves permanent GPU assignments in VM definitions. Host GPU isolation and driver binding are not managed here, and Veyron refuses to start guests whose GPU is not ready.
-- Runtime switching is done by the transfer scripts of DynamicGPU, which Veyron runs unchanged.
+- Runtime switching is done by DynamicGPU, which Veyron runs as a separate program: its transfer scripts, unchanged, or its `dynamicgpu` program. DynamicGPU detects the hardware, selects the GPU roles and the vendor implementations, and checks compatibility; Veyron shows the result and keeps the VM lifecycle.
 - New VMs default to Q35 and UEFI, with advanced configuration available.
 - Console support includes SPICE and VNC. Looking Glass remains a separate future feature for guests that have independently configured passthrough and shared memory.
 - The UI follows familiar VirtualBox desktop patterns and is implemented independently.
@@ -54,10 +54,10 @@ Related documents:
                   QEMU/KVM +      host GPU     optional
                     libvirt      inventory    DynamicGPU
                    session or                 (external,
-                    system                    proprietary)
+                    system                    MIT)
 ```
 
-DynamicGPU remains a separate repository and licensing domain. Veyron talks to it only through the `DynamicGpuIntegration` port. The adapter is `DynamicGpuProgram`, which runs the transfer scripts and reads their milestones.
+DynamicGPU remains a separate repository and licensing domain. Veyron talks to it only through the `DynamicGpuIntegration` port. The adapter is `DynamicGpuProgram`, which reads DynamicGPU's JSON (`discover`, `check`, `status`), and runs either its transfer scripts or its `dynamicgpu switch-to-… --json --authorize …` commands.
 
 ## Crate boundaries
 
@@ -88,9 +88,9 @@ Runtime unbind/rebind of a GPU that the host is using belongs to DynamicGPU, for
 
 ### `veyron-ipc`
 
-Service communication: the client for DynamicGPU. It finds the transfer scripts, checks that it knows them, runs them as root through `pkexec`, and turns their output into results that the core can judge. A transfer is never ended, and it keeps the lock if Veyron ends first.
+Service communication: the client for DynamicGPU (`src/dynamicgpu/`). It finds the transfer scripts and the `dynamicgpu` program, checks that it knows them, reads what DynamicGPU detected, selected, and checked, chooses the engine that moves the GPU, runs it as root through `pkexec`, and turns its output and DynamicGPU's record into results that the core can judge. A transfer is never ended, and it keeps the lock if Veyron ends first.
 
-The interface is described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md). The owner of a GPU comes from `dynamicgpu diagnostics --format json`.
+The interface is described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md). The owner of a GPU comes from `dynamicgpu status --json`.
 
 ### `veyron`
 
@@ -270,7 +270,7 @@ Emulated or permanent-passthrough VM:
 VM with runtime switching (**Start with GPU**):
 
 1. Take the lock, and refuse if another transfer is open.
-2. Check the VM, the GPU, the host displays, and the programs that use the GPU. Check the script of DynamicGPU and its last run.
+2. Check the VM, the GPU, the host displays, and the programs that use the GPU. Check what DynamicGPU selected and allows, and the script or program that will run.
 3. Record the present drivers, then let DynamicGPU run its own checks and transfer the GPU.
 4. Continue only if DynamicGPU verified the transfer and Veyron sees every function on `vfio-pci` and no lost host display.
 5. Start the domain. If that fails, return the GPU and check that too.
@@ -321,7 +321,8 @@ Runtime switching is never implied by permanent passthrough, and never enabled g
 | Permanent GPU passthrough | Owns | No |
 | Live host ↔ guest GPU ownership transfer | Requests and checks, only for VMs with runtime switching | Owns |
 | Desktop UI for VM management | Owns | Independent |
-| Licensing | GPL-3.0-or-later | Proprietary, separate project |
+| Detection, GPU roles, vendor implementations, compatibility | Shows them | Owns |
+| Licensing | GPL-3.0-or-later | MIT, separate project |
 | Source tree | This repository | Separate repository |
 
 Integration rules:
@@ -330,10 +331,11 @@ Integration rules:
 - Veyron looks for DynamicGPU at startup by reading files only.
 - DynamicGPU is run only by the GPUs window, to show its state, and for VMs with runtime switching.
 - `veyron-ipc` is the only crate that speaks DynamicGPU’s interface.
-- Unknown scripts and incomplete results are refused.
+- Unknown scripts, unknown JSON values, and incomplete results are refused.
+- DynamicGPU's terminal interface is not used.
 - DynamicGPU is not linked into the Veyron binary.
 
-DynamicGPU today: working transfer scripts for one computer, and a program for discovery and reset diagnostics.
+DynamicGPU today: transfer scripts that are physically verified on one computer (Intel + Intel iGPU + NVIDIA), and a program that detects the hardware, selects the GPU roles and a platform, host GPU, and switching implementation for Intel, AMD, and NVIDIA, and switches in its hardware test build. Its Rust switching modules have passed simulated tests only.
 
 ## Guest display and console plan
 
@@ -386,7 +388,7 @@ No async runtime, HTTP stack, or database is required for the manager core.
 
 ## Licensing
 
-Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU remains outside this source tree. See [LICENSING.md](LICENSING.md).
+Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU (MIT) remains outside this source tree. See [LICENSING.md](LICENSING.md).
 
 ## Resolved decisions
 
@@ -395,7 +397,7 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU remains 
 3. Connections: both `qemu:///session` and `qemu:///system`.
 4. Permanent passthrough is independent of DynamicGPU.
 5. Runtime switching is opt-in per VM.
-6. DynamicGPU stays separate. Veyron runs its scripts and does not repeat their steps.
+6. DynamicGPU stays separate. Veyron runs its scripts or its program and does not repeat their steps. The program runs through its non-interactive interface (`--json --authorize`); Veyron's review is the confirmation, and the JSON answer, not text, decides the result.
 7. Default machine: Q35 + UEFI.
 8. Consoles: SPICE, VNC, and optional Looking Glass.
 
@@ -405,8 +407,7 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU remains 
 2. Copyright holder name for GPL notices and the About box.
 3. First-run packaging: continue with `cargo run`, or add a `.desktop` file.
 4. Whether Looking Glass is launched by Veyron or only documented as an external viewer.
-5. Whether DynamicGPU gets a command for transfers and a separate preflight, which would replace reading the output of its scripts.
-6. Whether a privileged helper will be needed for system libvirt or VFIO checks on the target distributions.
+5. Whether a privileged helper will be needed for system libvirt or VFIO checks on the target distributions.
 
 ## Remaining work
 
@@ -414,4 +415,4 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU remains 
 2. **Console and guest integration** — connect clipboard sharing and guest resizing to the console window, and test them with Windows and Wayland guests. `veyron-virt` contains guest agent commands that change a guest; they stay unused until they have a reviewed workflow.
 3. **General usability** — address concrete gaps in VM workflows and operation feedback; retain unavailable states for unverified functionality.
 4. **GPU management** — a guest start with a permanently assigned physical GPU still has to be tested on suitable hardware.
-5. **DynamicGPU integration** — Veyron runs the scripts that transferred the physical GPU. Such a transfer still has to be tested from within Veyron.
+5. **DynamicGPU integration** — Veyron runs the scripts that transferred the physical GPU, and DynamicGPU's program for other hardware. No transfer has been tested from within Veyron on real hardware, and the program's JSON has been read only from a simulated program.

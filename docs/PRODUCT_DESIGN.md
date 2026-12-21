@@ -2,7 +2,7 @@
 
 Veyron is a fully featured, open-source Linux desktop virtualization manager. The desktop experience follows the familiar VirtualBox layout, navigation, VM workflows, and configuration depth. The UI is implemented independently. Veyron does not copy VirtualBox source code, artwork, branding, or proprietary components.
 
-DynamicGPU remains a separate proprietary project and an optional integration.
+DynamicGPU remains a separate project (MIT) and an optional integration.
 
 ## Product goals
 
@@ -166,7 +166,7 @@ Console windows stay separate from the manager window so the manager remains res
 The UI treats DynamicGPU as an optional capability:
 
 - If DynamicGPU is absent, the manager still lists VMs, creates VMs, and can configure permanent passthrough.
-- The GPUs window shows whether runtime switching is available, why not, who owns the GPU according to DynamicGPU, and whether a transfer is open.
+- The GPUs window shows whether runtime switching is available, why not, who owns the GPU according to DynamicGPU, and whether a transfer is open. It also shows what DynamicGPU detected and selected: the processor, the host and primary GPU, whether their roles are confirmed, the platform, host GPU, and switching implementations, and DynamicGPU's status with its reasons. Role confirmation and setup stay in DynamicGPU's own menu, which asks for the roles on its first launch; Veyron reads the confirmed roles, never changes them, and tells the user to start DynamicGPU when they are missing.
 - The row with **Assign for runtime switching**, **Start with GPU**, and **Return GPU to host** appears if DynamicGPU can transfer, the selected VM needs a transfer, or a GPU is still away.
 - The main window offers **Start with GPU…** for a VM that needs a transfer and disables its ordinary **Start**. It opens the review; nothing moves before the confirmation.
 - The main **Start** refuses such a VM and names the GPUs window. A transfer always needs its own confirmation.

@@ -1,0 +1,1007 @@
+//! The `dynamicgpu` program, with a simulated copy of it.
+//!
+//! The simulated program answers with the fields of DynamicGPU's real answers,
+//! including the `dynamicgpu.switch.v1` response of its interface for
+//! programs, and its vendors can be chosen. These tests show that Veyron reads
+//! those answers and acts on them for every mix of vendors. They cannot show
+//! that DynamicGPU itself chooses correctly, or that any real GPU moves.
+
+use super::program::{Report as ProgramReport, Status, LAUNCHER as PROGRAM_LAUNCHER};
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::sync::atomic::{AtomicU32, Ordering};
+use veyron_core::gpu::device::Vendor;
+use veyron_core::gpu::journal::TransferJournal;
+use veyron_core::integration::{ObservedGpuOwner, SelectionStatus};
+use TransferDirection::{ToGuest, ToHost};
+
+/// A folder with a simulated DynamicGPU program in `target/release`.
+struct Fake {
+    folder: PathBuf,
+    client: DynamicGpuProgram,
+}
+
+impl Fake {
+    fn new(scenario: &str) -> Self {
+        Self::with(scenario, &[])
+    }
+
+    fn with(scenario: &str, vendors: &[(&str, &str)]) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let folder = std::env::temp_dir().join(format!(
+            "veyron-ipc-program-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let release = folder.join("target/release");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(folder.join(SIMULATED), "simulated\n").unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("simulation/bin")
+            .join(PROGRAM);
+        fs::copy(source, release.join(PROGRAM)).unwrap();
+        fs::set_permissions(release.join(PROGRAM), fs::Permissions::from_mode(0o755)).unwrap();
+        wait_until_runnable(&release.join(PROGRAM));
+        let mut environment = vec![
+            ("SIMULATION".to_string(), scenario.to_string()),
+            // Never follow the environment of the tests.
+            ("SIMULATION_FILE".into(), String::new()),
+            ("VEYRON_GPU_TEST_ROOT".into(), String::new()),
+            (
+                "SIMULATION_STATE".into(),
+                folder.join("state").display().to_string(),
+            ),
+            // So that it can tell whether it inherited Veyron's lock.
+            (
+                "SIMULATION_LOCK".into(),
+                folder.join("journal/lock").display().to_string(),
+            ),
+        ];
+        environment.extend(
+            vendors
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        Self {
+            client: DynamicGpuProgram {
+                location: Mutex::new(Some(folder.clone())),
+                environment,
+                ..DynamicGpuProgram::new()
+            },
+            folder,
+        }
+    }
+
+    /// What the simulated program wrote about its last run.
+    fn written(&self, name: &str) -> String {
+        fs::read_to_string(self.folder.join("state").join(name))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    fn journal(&self) -> TransferJournal {
+        TransferJournal::new(self.folder.join("journal"))
+    }
+
+    fn preflight(&self, direction: TransferDirection) -> TransferPreflight {
+        self.client.preflight(&request(direction)).unwrap()
+    }
+
+    fn run(&self, direction: TransferDirection) -> (TransferEnd, Vec<String>) {
+        assert!(self.client.probe().is_usable());
+        let preflight = self.preflight(direction);
+        let token = preflight
+            .token
+            .unwrap_or_else(|| panic!("refused: {:?}", preflight.checks));
+        let lock = self.journal().lock().unwrap();
+        let mut steps = Vec::new();
+        let end = self
+            .client
+            .transfer(&request(direction), &token, &lock, &mut |step| {
+                steps.push(step)
+            });
+        (end, steps)
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Another test may fork while this file is still open for writing. The child
+/// keeps a copy of that handle until it runs its own program, and until then
+/// Linux refuses to run this file ("text file busy").
+pub(super) fn wait_until_runnable(program: &Path) {
+    const TEXT_FILE_BUSY: i32 = 26;
+    for _ in 0..200 {
+        match Command::new(program).arg("--version").output() {
+            Err(error) if error.raw_os_error() == Some(TEXT_FILE_BUSY) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return,
+        }
+    }
+    panic!("{} stays busy", program.display());
+}
+
+fn request(direction: TransferDirection) -> TransferRequest {
+    TransferRequest {
+        operation: "test".into(),
+        direction,
+        devices: vec![
+            PciAddress::new(0, 0xe2, 0, 0),
+            PciAddress::new(0, 0xe2, 0, 1),
+        ],
+    }
+}
+
+fn failed(preflight: &TransferPreflight) -> Vec<&PreflightCheck> {
+    preflight
+        .checks
+        .iter()
+        .filter(|check| check.result == PreflightResult::Failed)
+        .collect()
+}
+
+#[test]
+fn what_dynamicgpu_detected_and_selected_is_known() {
+    let fake = Fake::new("");
+    let DynamicGpuAvailability::Connected(info) = fake.client.probe() else {
+        panic!("not usable");
+    };
+    assert!(info.simulated);
+    assert_eq!(info.engines, [TransferEngine::Program]);
+    assert_eq!(info.devices, request(ToGuest).devices);
+    assert_eq!(info.version, "0.1.0-simulated");
+    let selection = fake.client.selection().unwrap();
+    assert_eq!(selection.cpu, Vendor::Intel);
+    assert_eq!(selection.host.as_ref().unwrap().vendor, Vendor::Intel);
+    let primary = selection.primary.clone().unwrap();
+    assert_eq!(primary.vendor, Vendor::Nvidia);
+    assert_eq!(primary.name, "Simulated NVIDIA GPU");
+    assert_eq!(selection.combination(), "Intel + Intel + NVIDIA");
+    assert_eq!(selection.status, SelectionStatus::Verified);
+    assert!(selection.roles_confirmed && selection.can_switch);
+}
+
+/// Each part is chosen by its own vendor, and every mix but two NVIDIA GPUs
+/// can make a round trip.
+#[test]
+fn every_mix_of_vendors_is_handled() {
+    for cpu in ["intel", "amd"] {
+        for host in ["intel", "amd", "nvidia"] {
+            for primary in ["nvidia", "amd", "intel"] {
+                let fake = Fake::with(
+                    "",
+                    &[
+                        ("SIMULATION_CPU", cpu),
+                        ("SIMULATION_HOST", host),
+                        ("SIMULATION_PRIMARY", primary),
+                    ],
+                );
+                let mix = format!("{cpu} + {host} + {primary}");
+                assert!(fake.client.probe().is_usable(), "{mix}");
+                let selection = fake.client.selection().unwrap();
+                let label = |name: &str| match name {
+                    "intel" => "Intel",
+                    "amd" => "AMD",
+                    _ => "NVIDIA",
+                };
+                assert_eq!(
+                    selection.combination(),
+                    format!("{} + {} + {}", label(cpu), label(host), label(primary)),
+                );
+                if (host, primary) == ("nvidia", "nvidia") {
+                    let preflight = fake.preflight(ToGuest);
+                    assert_eq!(preflight.token, None, "{mix}");
+                    assert!(
+                        failed(&preflight)
+                            .iter()
+                            .any(|check| check.detail.contains("Two NVIDIA GPUs")),
+                        "{mix}: {:?}",
+                        preflight.checks
+                    );
+                    continue;
+                }
+                for direction in [ToGuest, ToHost] {
+                    let (end, steps) = fake.run(direction);
+                    assert!(
+                        matches!(end, TransferEnd::Completed { .. }),
+                        "{mix}: {end:?}"
+                    );
+                    assert!(steps
+                        .iter()
+                        .any(|step| step == "DynamicGPU is switching the GPU"));
+                    let command = match direction {
+                        ToGuest => "switch-to-vm",
+                        ToHost => "switch-to-host",
+                    };
+                    assert_eq!(
+                        fake.written("arguments"),
+                        format!("{command} --json --authorize {command}:0000:e2:00.0"),
+                        "{mix}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unverified_hardware_runs_only_as_a_trial() {
+    let fake = Fake::new("unverified");
+    fake.client.probe();
+    let preflight = fake.preflight(ToGuest);
+    let verification = preflight
+        .checks
+        .iter()
+        .find(|check| check.title == "Verification")
+        .unwrap();
+    assert_eq!(verification.result, PreflightResult::Warning);
+    assert!(verification.detail.contains("supervised trial"));
+    assert!(preflight
+        .token
+        .as_deref()
+        .unwrap()
+        .ends_with(":trial:0000:e2:00.0"));
+    let (end, _) = fake.run(ToGuest);
+    assert!(matches!(end, TransferEnd::Completed { .. }), "{end:?}");
+    assert_eq!(
+        fake.written("arguments"),
+        "switch-to-vm --json --authorize switch-to-vm:0000:e2:00.0 --trial"
+    );
+    // The return needs no trial, as in DynamicGPU.
+    fake.run(ToHost);
+    assert_eq!(
+        fake.written("arguments"),
+        "switch-to-host --json --authorize switch-to-host:0000:e2:00.0"
+    );
+
+    let fake = Fake::new("");
+    fake.run(ToGuest);
+    assert_eq!(
+        fake.written("arguments"),
+        "switch-to-vm --json --authorize switch-to-vm:0000:e2:00.0"
+    );
+}
+
+#[test]
+fn a_normal_build_only_checks() {
+    let fake = Fake::new("normal-build");
+    let found = fake.client.probe();
+    assert_eq!(found.label(), "cannot be used");
+    assert!(
+        found.describe().contains("hardware test build"),
+        "{}",
+        found.describe()
+    );
+    let selection = fake.client.selection().unwrap();
+    assert!(!selection.can_switch);
+    assert_eq!(selection.status, SelectionStatus::NotImplemented);
+    assert!(fake.client.preflight(&request(ToGuest)).is_err());
+    // It still says who has the GPU.
+    let owner = fake.client.ownership(&request(ToGuest).devices).unwrap();
+    assert_eq!(owner.owner, ObservedGpuOwner::Host);
+}
+
+#[test]
+fn anything_that_blocks_the_switch_is_shown_first() {
+    let fake = Fake::new("unconfirmed");
+    fake.client.probe();
+    let preflight = fake.preflight(ToGuest);
+    assert_eq!(preflight.token, None);
+    let roles = failed(&preflight)
+        .into_iter()
+        .find(|check| check.title == "GPU roles")
+        .unwrap();
+    // Veyron sends the user to DynamicGPU's own first launch, and never to the
+    // former `roles confirm` step.
+    assert!(
+        roles.detail.contains("sudo ./dynamicgpu"),
+        "{}",
+        roles.detail
+    );
+    assert!(!roles.detail.contains("roles confirm"), "{}", roles.detail);
+
+    // Another GPU than DynamicGPU's primary GPU.
+    let fake = Fake::new("");
+    fake.client.probe();
+    let mut other = request(ToGuest);
+    other.devices = vec![PciAddress::new(0, 3, 0, 0)];
+    let preflight = fake.client.preflight(&other).unwrap();
+    assert_eq!(preflight.token, None);
+    assert_eq!(failed(&preflight)[0].title, "Devices");
+
+    // Nothing to return.
+    assert_eq!(fake.preflight(ToHost).token, None);
+}
+
+/// Runs a switch in a scenario and returns how it ended, with the GPU first on
+/// Linux, or for a return first on the virtual machine side. The scenario
+/// starts after the review, as if something changed meanwhile.
+fn ending(scenario: &str, direction: TransferDirection) -> (Fake, TransferEnd) {
+    let mut fake = Fake::new("");
+    let file = fake.folder.join("scenario");
+    fs::write(&file, "").unwrap();
+    for (key, value) in &mut fake.client.environment {
+        if key == "SIMULATION_FILE" {
+            *value = file.display().to_string();
+        }
+    }
+    if direction == ToHost {
+        assert!(matches!(fake.run(ToGuest).0, TransferEnd::Completed { .. }));
+    }
+    assert!(fake.client.probe().is_usable());
+    let token = fake.preflight(direction).token.expect("allowed");
+    fs::write(&file, scenario).unwrap();
+    let lock = fake.journal().lock().unwrap();
+    let end = fake
+        .client
+        .transfer(&request(direction), &token, &lock, &mut |_| {});
+    drop(lock);
+    (fake, end)
+}
+
+#[track_caller]
+fn detail(end: &TransferEnd) -> &str {
+    match end {
+        TransferEnd::Completed { detail }
+        | TransferEnd::RolledBack { detail }
+        | TransferEnd::Unknown { detail }
+        | TransferEnd::NotStarted { detail }
+        | TransferEnd::StillRunning { detail } => detail,
+    }
+}
+
+#[test]
+fn every_end_of_a_switch_is_understood() {
+    type Expect = fn(&TransferEnd) -> bool;
+    let not_started: Expect = |end| matches!(end, TransferEnd::NotStarted { .. });
+    let unknown: Expect = |end| matches!(end, TransferEnd::Unknown { .. });
+    let rolled_back: Expect = |end| matches!(end, TransferEnd::RolledBack { .. });
+    let cases: [(&str, TransferDirection, Expect, &str); 15] = [
+        ("refused", ToGuest, not_started, "in use by game"),
+        ("refused", ToHost, not_started, "virtual machine is running"),
+        ("busy", ToGuest, not_started, "already running"),
+        ("ruled-out", ToGuest, not_started, "known defect"),
+        ("rolls-back", ToGuest, rolled_back, "did not attach"),
+        ("attention", ToGuest, unknown, "Rollback:"),
+        (
+            "verify-fails",
+            ToHost,
+            unknown,
+            "should be on snd_hda_intel",
+        ),
+        ("record-mismatch", ToGuest, unknown, "record does not agree"),
+        ("stuck", ToGuest, unknown, "Restart the computer"),
+        ("interrupted", ToGuest, unknown, "stopped part-way"),
+        // Success is never taken on trust.
+        (
+            "lies",
+            ToGuest,
+            unknown,
+            "record or the GPU's owner disagrees",
+        ),
+        // No usable answer: the saved record decides.
+        ("killed-early", ToGuest, not_started, "GPU was not changed"),
+        ("killed", ToGuest, unknown, "interrupted"),
+        ("killed", ToHost, unknown, "interrupted"),
+        ("malformed", ToHost, not_started, "not valid JSON"),
+    ];
+    for (scenario, direction, expected, text) in cases {
+        let (_fake, end) = ending(scenario, direction);
+        assert!(expected(&end), "{scenario} {direction:?}: {end:?}");
+        assert!(
+            detail(&end).contains(text),
+            "{scenario} {direction:?}: {end:?}"
+        );
+    }
+    // The error code and DynamicGPU's advice come with the details.
+    let (_fake, end) = ending("attention", ToGuest);
+    assert!(
+        detail(&end).contains("(DynamicGPU: switch_failed)"),
+        "{end:?}"
+    );
+    assert!(detail(&end).contains("restart the computer"), "{end:?}");
+}
+
+/// A format that this Veyron does not know is never read as success.
+#[test]
+fn an_unknown_answer_format_is_not_trusted() {
+    let (fake, end) = ending("schema", ToGuest);
+    assert!(matches!(end, TransferEnd::Unknown { .. }), "{end:?}");
+    assert!(detail(&end).contains("dynamicgpu.switch.v2"), "{end:?}");
+    // The record shows the GPU moved, but without a known answer that is not
+    // confirmed; the GPU stays blocked until it is returned.
+    assert!(detail(&end).contains("record shows vm"), "{end:?}");
+    assert_eq!(fake.written("position"), "vm");
+}
+
+/// The GPU that Veyron's review showed is the only one it authorizes.
+#[test]
+fn only_the_reviewed_gpu_is_authorized() {
+    let fake = Fake::new("");
+    fake.client.probe();
+    let preflight = fake.preflight(ToGuest);
+    let authorization = preflight
+        .checks
+        .iter()
+        .find(|check| check.title == "Authorization")
+        .unwrap();
+    assert!(authorization
+        .detail
+        .contains("switch-to-vm for 0000:e2:00.0 only"));
+    let token = preflight.token.unwrap();
+    // DynamicGPU's roles were confirmed again, for another GPU, after the review.
+    fs::create_dir_all(fake.folder.join("state")).unwrap();
+    fs::write(fake.folder.join("state/primary"), "0000:e3:00.0\n").unwrap();
+    let lock = fake.journal().lock().unwrap();
+    let end = fake
+        .client
+        .transfer(&request(ToGuest), &token, &lock, &mut |_| {});
+    match &end {
+        TransferEnd::NotStarted { detail } => {
+            assert!(detail.contains("no longer 0000:e2:00.0"), "{detail}");
+            assert!(detail.contains("Review the transfer again"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fake.written("position"), "");
+
+    // A review is never used for another GPU's transfer.
+    let mut other = request(ToGuest);
+    other.devices = vec![PciAddress::new(0, 0xe3, 0, 0)];
+    let end = fake.client.transfer(&other, &token, &lock, &mut |_| {});
+    assert!(
+        matches!(&end, TransferEnd::NotStarted { detail } if detail.contains("authorized 0000:e2:00.0")),
+        "{end:?}"
+    );
+    assert_eq!(fake.written("position"), "");
+
+    // Without confirmed roles there is nothing to authorize.
+    let fake = Fake::new("unconfirmed");
+    fake.client.probe();
+    assert_eq!(fake.preflight(ToGuest).token, None);
+}
+
+/// The review never authorizes a switch that DynamicGPU rules out.
+#[test]
+fn unsupported_hardware_is_never_authorized() {
+    let fake = Fake::with(
+        "",
+        &[
+            ("SIMULATION_HOST", "nvidia"),
+            ("SIMULATION_PRIMARY", "nvidia"),
+        ],
+    );
+    fake.client.probe();
+    let preflight = fake.preflight(ToGuest);
+    assert_eq!(preflight.token, None);
+    assert!(failed(&preflight)
+        .iter()
+        .any(|check| check.title == "Verification" && check.detail.contains("Two NVIDIA GPUs")));
+}
+
+/// After a switch that did not finish, nothing is retried: both directions
+/// stay blocked until the GPU is recovered. A clean rollback allows a new try.
+#[test]
+fn an_unfinished_switch_blocks_both_directions() {
+    for scenario in [
+        "attention",
+        "stuck",
+        "interrupted",
+        "killed",
+        "record-mismatch",
+    ] {
+        let (fake, end) = ending(scenario, ToGuest);
+        assert!(
+            matches!(end, TransferEnd::Unknown { .. }),
+            "{scenario}: {end:?}"
+        );
+        fs::write(fake.folder.join("scenario"), "").unwrap();
+        for direction in [ToGuest, ToHost] {
+            let preflight = fake.client.preflight(&request(direction)).unwrap();
+            assert_eq!(preflight.token, None, "{scenario} {direction:?}");
+            assert!(
+                failed(&preflight)
+                    .iter()
+                    .any(|check| check.title == "Last switch"),
+                "{scenario} {direction:?}: {:?}",
+                preflight.checks
+            );
+        }
+    }
+    let (fake, end) = ending("rolls-back", ToGuest);
+    assert!(matches!(end, TransferEnd::RolledBack { .. }), "{end:?}");
+    fs::write(fake.folder.join("scenario"), "").unwrap();
+    assert!(fake.preflight(ToGuest).token.is_some());
+    assert_eq!(fake.preflight(ToHost).token, None);
+}
+
+#[test]
+fn only_the_reviewed_program_runs() {
+    let fake = Fake::new("");
+    fake.client.probe();
+    let token = fake.preflight(ToGuest).token.unwrap();
+    let program = fake.folder.join("target/release").join(PROGRAM);
+    let mut text = fs::read_to_string(&program).unwrap();
+    text.push_str("# changed\n");
+    fs::write(&program, text).unwrap();
+    wait_until_runnable(&program);
+    let lock = fake.journal().lock().unwrap();
+    match fake
+        .client
+        .transfer(&request(ToGuest), &token, &lock, &mut |_| {})
+    {
+        TransferEnd::NotStarted { detail } => {
+            assert!(detail.contains("changed since the review"), "{detail}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fake.written("arguments"), "");
+}
+
+#[test]
+fn a_slow_switch_is_never_ended_and_keeps_the_lock() {
+    let mut fake = Fake::new("");
+    fake.client.transfer_timeout = Duration::from_millis(150);
+    fake.client
+        .environment
+        .push(("SIMULATION_DELAY".into(), "1.5".into()));
+    let (end, _) = fake.run(ToGuest);
+    assert!(matches!(end, TransferEnd::StillRunning { .. }), "{end:?}");
+    let journal = fake.journal();
+    assert!(journal.is_locked().unwrap());
+    assert_eq!(fake.written("lock"), "held");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while journal.is_locked().unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(fake.written("position"), "vm");
+}
+
+/// A value that DynamicGPU does not have means a DynamicGPU that Veyron does
+/// not know.
+#[test]
+fn unknown_answers_are_refused() {
+    let fake = Fake::new("garbled");
+    let found = fake.client.probe();
+    assert!(!found.is_usable());
+    assert!(
+        found.describe().contains("does not know"),
+        "{}",
+        found.describe()
+    );
+}
+
+/// The menu launcher of a source folder is a script that builds and opens a
+/// menu. It is never run.
+#[test]
+fn only_a_real_program_is_run_outside_a_test_copy() {
+    let fake = Fake::new("");
+    fs::remove_file(fake.folder.join(SIMULATED)).unwrap();
+    let found = fake.client.probe();
+    assert!(!found.is_usable());
+    assert!(
+        found.describe().contains("is not the dynamicgpu program"),
+        "{}",
+        found.describe()
+    );
+    assert_eq!(fake.written("arguments"), "");
+}
+
+#[test]
+fn the_owner_comes_from_dynamicgpu_status() {
+    let fake = Fake::new("");
+    fake.client.probe();
+    let devices = request(ToGuest).devices;
+    let before = fake.client.ownership(&devices).unwrap();
+    assert_eq!(before.owner, ObservedGpuOwner::Host);
+    assert!(
+        before.detail.starts_with("primary GPU, with Linux"),
+        "{}",
+        before.detail
+    );
+    fake.run(ToGuest);
+    let after = fake.client.ownership(&devices).unwrap();
+    assert_eq!(after.owner, ObservedGpuOwner::Guest);
+    assert!(
+        after.detail.contains("0000:e2:00.1 vfio-pci"),
+        "{}",
+        after.detail
+    );
+}
+
+/// The scripts move the GPU they name. A GPU returns with the engine that
+/// moved it: DynamicGPU's record shows whether that was the program.
+#[test]
+fn the_engine_follows_the_gpu() {
+    let fake = Fake::new("");
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("simulation");
+    fs::create_dir_all(fake.folder.join("reports/r0")).unwrap();
+    for name in [
+        "reports/r0/common.sh",
+        "reports/r0/_run_nvidia_to_vfio_once.sh",
+        "reports/r0/_run_vfio_to_nvidia_once.sh",
+    ] {
+        let text = fs::read_to_string(scripts.join(name)).unwrap();
+        let log = fake.folder.join("log").display().to_string();
+        fs::write(fake.folder.join(name), text.replace("@LOG_DIR@", &log)).unwrap();
+        fs::set_permissions(fake.folder.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let DynamicGpuAvailability::Connected(info) = fake.client.probe() else {
+        panic!("not usable");
+    };
+    assert_eq!(
+        info.engines,
+        [TransferEngine::Scripts, TransferEngine::Program]
+    );
+    let token = |direction| fake.preflight(direction).token.unwrap_or_default();
+    assert!(token(ToGuest).starts_with("scripts:"));
+    // The scripts moved it, as far as DynamicGPU's record knows.
+    assert!(token(ToHost).starts_with("scripts:"));
+    // The program moved it.
+    fs::create_dir_all(fake.folder.join("state")).unwrap();
+    fs::write(fake.folder.join("state/position"), "vm\n").unwrap();
+    assert!(token(ToHost).starts_with("program:"));
+    assert_eq!(token(ToGuest), "", "already on the VM side");
+    // A program switch that did not finish is never handed to the scripts,
+    // even for the GPU that they name: the program's state blocks both ways.
+    for position in ["moving", "needs_attention", "reboot_required"] {
+        fs::write(fake.folder.join("state/position"), format!("{position}\n")).unwrap();
+        for direction in [ToGuest, ToHost] {
+            let preflight = fake.preflight(direction);
+            assert_eq!(preflight.token, None, "{position} {direction:?}");
+            assert!(
+                failed(&preflight)
+                    .iter()
+                    .any(|check| check.title == "Last switch"),
+                "{position} {direction:?}: {:?}",
+                preflight.checks
+            );
+        }
+    }
+
+    // Scripts for another GPU leave this one to the program.
+    for name in [
+        "reports/r0/_run_nvidia_to_vfio_once.sh",
+        "reports/r0/_run_vfio_to_nvidia_once.sh",
+    ] {
+        let path = fake.folder.join(name);
+        let text = fs::read_to_string(&path).unwrap().replace("e2:00", "e3:00");
+        fs::write(&path, text).unwrap();
+    }
+    fs::remove_file(fake.folder.join("state/position")).unwrap();
+    fake.client.probe();
+    assert!(token(ToGuest).starts_with("program:"));
+}
+
+/// The parts of a response that decide, built by hand.
+fn response(result: &str, code: i32, changes: &[(&str, &str)]) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{
+          "schema": "dynamicgpu.switch.v1", "operation": "switch-to-vm",
+          "check_only": false, "trial": false,
+          "authorization": {{"state": "accepted", "accepted": true, "gpu": "0000:e2:00.0", "message": null}},
+          "result": "{result}", "started": true, "succeeded": {succeeded}, "exit_code": {code},
+          "error": null,
+          "verification": {{"performed": true, "passed": true, "problems": []}},
+          "rollback": {{"attempted": false, "succeeded": null, "problems": []}},
+          "hardware_status": "verified",
+          "assignment": {{"gpu": "0000:e2:00.0", "owner": "vfio", "drivers": []}},
+          "record": {{"position": "vm", "milestone": "GPU on VFIO", "switching_now": false}},
+          "status": null, "status_error": null, "log_file": null, "advice": []
+        }}"#,
+        succeeded = result == "completed",
+    ))
+    .unwrap();
+    for (path, json) in changes {
+        let mut target = &mut value;
+        for key in path.split('.') {
+            target = &mut target[key];
+        }
+        *target = serde_json::from_str(json).unwrap();
+    }
+    value.to_string()
+}
+
+fn status(recorded: &str, owner: &str) -> std::result::Result<Status, String> {
+    Ok(serde_json::from_str(&format!(
+        r#"{{"gpus": [{{"address": "0000:e2:00.0", "name": "GPU", "role": "primary",
+            "owner": "{owner}", "drivers": [["0000:e2:00.0", "GPU", null]],
+            "users": [], "usage_complete": true}}],
+           "switching_now": false, "recorded": {recorded}, "milestone": null,
+           "sleep": {{"blocked": false, "reason": null}}, "problem": false,
+           "advice": [], "last_log": null}}"#
+    ))
+    .unwrap())
+}
+
+fn judge(lines: &str, code: i32, after: std::result::Result<Status, String>) -> TransferEnd {
+    let mut report = ProgramReport::default();
+    for line in lines.lines() {
+        report.line(line, &mut |_| {});
+    }
+    let gpu = PciAddress::new(0, 0xe2, 0, 0);
+    report.judge(ExitStatus::from_raw(code << 8), ToGuest, &gpu, || after)
+}
+
+fn answered(json: &str, code: i32) -> TransferEnd {
+    judge(
+        &format!("VEYRON_STARTED\n{json}"),
+        code,
+        Err("not needed".into()),
+    )
+}
+
+/// Only an answer that agrees with itself and with the saved record succeeds.
+#[test]
+fn success_needs_verification_and_an_agreeing_record() {
+    assert!(matches!(
+        answered(&response("completed", 0, &[]), 0),
+        TransferEnd::Completed { .. }
+    ));
+    let doubtful: [&[(&str, &str)]; 7] = [
+        &[("verification.passed", "false")],
+        &[
+            ("verification.performed", "false"),
+            ("verification.passed", "null"),
+        ],
+        &[("record.position", "\"moving\"")],
+        &[("assignment.owner", "\"linux\"")],
+        &[("assignment.gpu", "\"0000:e3:00.0\"")],
+        &[
+            ("authorization.state", "\"not_checked\""),
+            ("authorization.accepted", "false"),
+        ],
+        &[
+            ("succeeded", "false"),
+            ("exit_code", "5"),
+            (
+                "error",
+                r#"{"code": "record_mismatch", "message": "not recorded", "details": []}"#,
+            ),
+        ],
+    ];
+    for changes in doubtful {
+        let code = if changes.iter().any(|(path, _)| *path == "exit_code") {
+            5
+        } else {
+            0
+        };
+        let end = answered(&response("completed", code, changes), code);
+        assert!(
+            matches!(end, TransferEnd::Unknown { .. }),
+            "{changes:?}: {end:?}"
+        );
+    }
+}
+
+/// An answer that is not one this Veyron knows is not read as one: the saved
+/// record decides, and never towards success.
+#[test]
+fn unusable_answers_fall_back_to_the_record() {
+    let good = response("completed", 0, &[]);
+    let unusable = [
+        (good.replace("switch.v1", "switch.v2"), 0, "format"),
+        (
+            good.replace("\"completed\"", "\"finished\""),
+            0,
+            "does not match",
+        ),
+        (
+            good.replace("switch-to-vm", "switch-to-host"),
+            0,
+            "instead of",
+        ),
+        (good.clone(), 4, "exit code 0"),
+        (good[..good.len() / 2].to_string(), 0, "not valid JSON"),
+        (
+            good.replace("\"schema\"", "\"scheme\""),
+            0,
+            "names no format",
+        ),
+    ];
+    for (text, code, why) in unusable {
+        // The record shows the GPU moved: that is not confirmed.
+        let end = judge(
+            &format!("VEYRON_STARTED\n{text}"),
+            code,
+            status(r#""vm""#, "vfio"),
+        );
+        assert!(matches!(end, TransferEnd::Unknown { .. }), "{why}: {end:?}");
+        assert!(detail(&end).contains(why), "{why}: {end:?}");
+        // The record and the drivers show the GPU unchanged.
+        let end = judge(
+            &format!("VEYRON_STARTED\n{text}"),
+            code,
+            status("null", "linux"),
+        );
+        assert!(
+            matches!(end, TransferEnd::NotStarted { .. }),
+            "{why}: {end:?}"
+        );
+    }
+    // Killed without an answer, and DynamicGPU's state unreadable.
+    let end = judge("VEYRON_STARTED", 137, Err("gone".into()));
+    assert!(matches!(end, TransferEnd::Unknown { .. }), "{end:?}");
+    assert!(detail(&end).contains("could not be read"), "{end:?}");
+    // Killed part-way: the record says so, and nothing is retried.
+    let end = judge("VEYRON_STARTED", 137, status(r#""moving""#, "nobody"));
+    assert!(detail(&end).contains("interrupted"), "{end:?}");
+    // Stray lines around the answer are kept for the user, the answer still counts.
+    let end = judge(
+        &format!("VEYRON_STARTED\nwarning: something\n{good}"),
+        0,
+        Err("".into()),
+    );
+    assert!(matches!(end, TransferEnd::Completed { .. }), "{end:?}");
+}
+
+#[test]
+fn refusals_and_failures_are_told_apart() {
+    let refusal = |code: &str, state: &str, result: &str, exit: i32| {
+        response(
+            result,
+            exit,
+            &[
+                ("started", "false"),
+                ("succeeded", "false"),
+                ("authorization.state", &format!("\"{state}\"")),
+                (
+                    "authorization.accepted",
+                    if state == "accepted" { "true" } else { "false" },
+                ),
+                ("authorization.message", "\"Why.\""),
+                ("verification.performed", "false"),
+                ("verification.passed", "null"),
+                ("record.position", "null"),
+                ("assignment.owner", "\"linux\""),
+                (
+                    "error",
+                    &format!(
+                        r#"{{"code": "{code}", "message": "Because.", "details": ["Because."]}}"#
+                    ),
+                ),
+            ],
+        )
+    };
+    for (code, state, result, exit, text) in [
+        (
+            "authorization",
+            "missing",
+            "unauthorized",
+            3,
+            "did not accept",
+        ),
+        (
+            "authorization",
+            "invalid",
+            "unauthorized",
+            3,
+            "did not accept",
+        ),
+        (
+            "authorization",
+            "mismatch",
+            "unauthorized",
+            3,
+            "no longer 0000:e2:00.0",
+        ),
+        (
+            "roles_unconfirmed",
+            "not_checked",
+            "refused",
+            1,
+            "roles_unconfirmed",
+        ),
+        ("not_allowed", "accepted", "refused", 1, "not_allowed"),
+        ("preflight", "accepted", "refused", 1, "preflight"),
+        ("busy", "not_checked", "refused", 1, "busy"),
+        ("usage", "not_checked", "usage", 2, "usage"),
+    ] {
+        let end = answered(&refusal(code, state, result, exit), exit);
+        assert!(
+            matches!(end, TransferEnd::NotStarted { .. }),
+            "{code}: {end:?}"
+        );
+        assert!(detail(&end).contains(text), "{code}: {end:?}");
+        assert!(detail(&end).contains("Because"), "{code}: {end:?}");
+    }
+    // A refusal that says it started is not believed.
+    let odd = response("refused", 1, &[("succeeded", "false")]);
+    assert!(matches!(answered(&odd, 1), TransferEnd::Unknown { .. }));
+
+    let failed = |result: &str, exit: i32, changes: &[(&str, &str)]| {
+        let mut all = vec![("succeeded", "false")];
+        all.extend_from_slice(changes);
+        answered(&response(result, exit, &all), exit)
+    };
+    let back = [
+        ("rollback.attempted", "true"),
+        ("rollback.succeeded", "true"),
+        ("record.position", "\"host\""),
+        ("assignment.owner", "\"linux\""),
+    ];
+    assert!(matches!(
+        failed("rolled_back", 4, &back),
+        TransferEnd::RolledBack { .. }
+    ));
+    // A rollback that the record does not confirm.
+    let mut unconfirmed = back.to_vec();
+    unconfirmed[2] = ("record.position", "\"needs_attention\"");
+    assert!(matches!(
+        failed("rolled_back", 4, &unconfirmed),
+        TransferEnd::Unknown { .. }
+    ));
+    for (result, exit, text) in [
+        ("needs_attention", 5, "needs attention"),
+        ("reboot_required", 6, "Restart the computer"),
+        ("interrupted", 7, "stopped part-way"),
+        ("ready", 0, "does not fit"),
+    ] {
+        let end = failed(result, exit, &[]);
+        assert!(
+            matches!(end, TransferEnd::Unknown { .. }),
+            "{result}: {end:?}"
+        );
+        assert!(detail(&end).contains(text), "{result}: {end:?}");
+    }
+}
+
+#[test]
+fn the_password_dialog_and_the_launcher_are_understood() {
+    // pkexec: the password dialog was cancelled, or the launcher refused.
+    assert!(matches!(
+        judge("", 126, Err("not asked".into())),
+        TransferEnd::NotStarted { detail } if detail.contains("cancelled")
+    ));
+    assert!(matches!(
+        judge("", 127, Err("not asked".into())),
+        TransferEnd::NotStarted { detail } if detail.contains("not given")
+    ));
+    assert!(matches!(
+        judge(
+            "VEYRON_REFUSED the dynamicgpu program changed since the review",
+            98,
+            Err("not asked".into())
+        ),
+        TransferEnd::NotStarted { .. }
+    ));
+}
+
+/// The launcher passes the authorization and the lock on, and never answers a
+/// question: standard input stays the lock.
+#[test]
+fn the_launcher_hands_over_the_lock_and_the_authorization() {
+    let fake = Fake::new("");
+    let program = fake.folder.join("target/release").join(PROGRAM);
+    let sum = fake.client.hash(&program).unwrap();
+    let lock = fake.journal().lock().unwrap();
+    let output = fake
+        .client
+        .command(Path::new("/usr/bin/bash"))
+        .args(["-c", PROGRAM_LAUNCHER, "veyron-transfer"])
+        .arg(&program)
+        .args([sum.as_str(), "switch-to-vm", "0000:e2:00.0", "0"])
+        .stdin(Stdio::from(lock.share().unwrap()))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let answer = text.strip_prefix("VEYRON_STARTED\n").expect("started");
+    let value: serde_json::Value = serde_json::from_str(answer).unwrap();
+    assert_eq!(value["schema"], "dynamicgpu.switch.v1");
+    assert_eq!(value["result"], "completed");
+    assert_eq!(fake.written("lock"), "held");
+    assert_eq!(
+        fake.written("arguments"),
+        "switch-to-vm --json --authorize switch-to-vm:0000:e2:00.0"
+    );
+    assert!(!PROGRAM_LAUNCHER.contains("<<<"), "no answer is fed to it");
+}

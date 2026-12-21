@@ -11,7 +11,9 @@ use veyron_core::gpu::passthrough::{
     check_gpu, overall, AssignmentMode, Check, GpuChange, GpuReview, PciAssignments, Support,
     VmPciAssignment,
 };
-use veyron_core::integration::{DynamicGpuAvailability, OwnershipReport, TransferDirection};
+use veyron_core::integration::{
+    DynamicGpuAvailability, DynamicGpuSelection, OwnershipReport, RoleGpu, TransferDirection,
+};
 use veyron_core::vm::{VmPowerState, VmSummary};
 use veyron_core::{AppRuntime, BackendReadiness};
 
@@ -34,6 +36,8 @@ struct Loaded {
     assignments: PciAssignments,
     machines: Vec<VmSummary>,
     dynamicgpu: DynamicGpuAvailability,
+    /// What DynamicGPU detected and selected on this computer.
+    selection: Option<DynamicGpuSelection>,
     /// What DynamicGPU says about each GPU, in the order of the inventory.
     owners: Vec<Option<OwnershipReport>>,
     open: OpenTransfer,
@@ -260,6 +264,7 @@ impl GpuManagerWindow {
                     Vec::new()
                 });
                 let dynamicgpu = runtime.dynamic_gpu().probe();
+                let selection = runtime.dynamic_gpu().selection();
                 let owners = inventory
                     .gpus
                     .iter()
@@ -276,6 +281,7 @@ impl GpuManagerWindow {
                     assignments,
                     machines,
                     dynamicgpu,
+                    selection,
                     owners,
                     open: runtime.open_transfer(),
                 })
@@ -754,6 +760,8 @@ impl GpuManagerWindow {
             window.set_gpu_details(entries(detail_entries(gpu)));
             window.set_runtime_details(entries(runtime_entries(
                 &loaded.dynamicgpu,
+                loaded.selection.as_ref(),
+                gpu,
                 selected.and_then(|index| loaded.owners[index].as_ref()),
                 &loaded.open,
             )));
@@ -923,6 +931,8 @@ fn transfer_texts(review: &HandoffReview) -> ReviewTexts {
 /// What is known about runtime switching, and from whom.
 fn runtime_entries(
     dynamicgpu: &DynamicGpuAvailability,
+    selection: Option<&DynamicGpuSelection>,
+    gpu: &GpuDevice,
     owner: Option<&OwnershipReport>,
     open: &OpenTransfer,
 ) -> Vec<(String, String)> {
@@ -931,6 +941,9 @@ fn runtime_entries(
         if dynamicgpu.is_usable() { "Yes" } else { "No" }.into(),
     )];
     entries.push(("DynamicGPU".into(), dynamicgpu.describe()));
+    if let Some(selection) = selection {
+        entries.extend(selection_entries(selection, gpu));
+    }
     if let Some(owner) = owner {
         entries.push((
             "Owner it reports".into(),
@@ -957,6 +970,74 @@ fn runtime_entries(
             OpenTransfer::Unreadable(reason) => reason.clone(),
         },
     ));
+    entries
+}
+
+/// What DynamicGPU detected, chose, and found in the way: its own words, shown
+/// in Veyron's window. Its terminal interface is never used.
+fn selection_entries(selection: &DynamicGpuSelection, gpu: &GpuDevice) -> Vec<(String, String)> {
+    let role = |found: Option<&RoleGpu>| {
+        found.map_or_else(
+            || "undecided".to_string(),
+            |found| {
+                format!(
+                    "{} at {} ({})",
+                    found.name,
+                    found.address,
+                    found.vendor.label()
+                )
+            },
+        )
+    };
+    let this = match (&selection.host, &selection.primary) {
+        (_, Some(primary)) if primary.address == gpu.pci_address => "Moves to the virtual machine",
+        (Some(host), _) if host.address == gpu.pci_address => "Keeps the Linux desktop",
+        _ => "Not used by DynamicGPU",
+    };
+    let mut entries = vec![
+        ("This GPU".into(), this.into()),
+        ("Processor".into(), selection.cpu.label().into()),
+        ("Host GPU".into(), role(selection.host.as_ref())),
+        ("Primary GPU".into(), role(selection.primary.as_ref())),
+        (
+            "GPU roles".into(),
+            if selection.roles_confirmed {
+                "Confirmed".into()
+            } else {
+                format!("Not confirmed. {}", veyron_core::integration::ROLE_SETUP)
+            },
+        ),
+    ];
+    entries.extend(selection.implementations.iter().map(|item| {
+        (
+            format!("{} implementation", item.part.label()),
+            item.describe(),
+        )
+    }));
+    entries.push((
+        "DynamicGPU status".into(),
+        format!(
+            "{}{}",
+            selection.status.label(),
+            if selection.status.needs_trial() {
+                "; a switch runs as a supervised trial"
+            } else {
+                ""
+            }
+        ),
+    ));
+    entries.extend(
+        selection
+            .reasons
+            .iter()
+            .map(|reason| ("Reason".to_string(), reason.clone())),
+    );
+    entries.extend(
+        selection
+            .changes
+            .iter()
+            .map(|change| ("Changed since verification".to_string(), change.clone())),
+    );
     entries
 }
 

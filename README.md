@@ -4,7 +4,7 @@ Veyron is an open-source Linux desktop virtualization manager. It uses QEMU/KVM 
 
 The desktop experience follows familiar VirtualBox manager workflows. The UI is implemented independently and does not copy VirtualBox source, artwork, or branding.
 
-Veyron remains usable without DynamicGPU. DynamicGPU is a separate proprietary project and repository; Veyron does not vendor, copy, or require it.
+Veyron remains usable without DynamicGPU. DynamicGPU is a separate project and repository (MIT); Veyron does not vendor, copy, or require it.
 
 ## Current implementation status
 
@@ -133,7 +133,7 @@ The console of a VM opens in its own window after a successful start. **Preferen
 
 1. **Emulated display** — default; no host GPU assignment.
 2. **Permanent passthrough** — a host GPU belongs to one VM and is bound to `vfio-pci`. This path does not use DynamicGPU.
-3. **Runtime switching** — the host keeps the GPU while the VM is off, and DynamicGPU transfers it for each start. It needs a DynamicGPU whose scripts are made for this computer.
+3. **Runtime switching** — the host keeps the GPU while the VM is off, and DynamicGPU transfers it for each start. It needs a computer with two GPUs, and either DynamicGPU's transfer scripts made for this computer or a hardware test build of its `dynamicgpu` program that allows this hardware.
 
 ### Assign a GPU permanently
 
@@ -152,9 +152,9 @@ Requirements:
 
 ### Runtime switching with DynamicGPU
 
-DynamicGPU has moved the GPU of the computer that it is made for to a Windows 11 guest and back several times without a restart. Veyron runs the same scripts with `pkexec`, which asks for an administrator password in each direction. **No physical GPU has been transferred from within Veyron yet.** See [docs/DYNAMICGPU_INTEGRATION.md](docs/DYNAMICGPU_INTEGRATION.md) for the evidence and the open points.
+DynamicGPU's transfer scripts have moved the GPU of one computer (Intel processor, Intel integrated GPU, NVIDIA GPU) to a Windows 11 guest and back several times without a restart. Veyron runs the same scripts with `pkexec`, which asks for an administrator password in each direction. For other hardware, Veyron can run DynamicGPU's `dynamicgpu` program, which selects implementations for Intel and AMD processors and Intel, AMD, and NVIDIA GPUs; those have passed simulated tests only, so DynamicGPU runs them as a supervised trial. **No physical GPU has been transferred from within Veyron yet.** See [docs/DYNAMICGPU_INTEGRATION.md](docs/DYNAMICGPU_INTEGRATION.md) for the evidence and the open points.
 
-Veyron looks for DynamicGPU each time it starts; no environment variable is needed, and nothing of DynamicGPU has to run. The status bar shows the result. Click it, or open **Preferences > GPU**, to see the reason, to search again, or to choose another folder, which is then remembered. Use `qemu:///system`.
+Veyron looks for DynamicGPU each time it starts; no environment variable is needed. The status bar shows the result. To use the `dynamicgpu` program, first start DynamicGPU once yourself (`sudo ./dynamicgpu` in its folder): its first launch asks which GPU stays with Linux and which moves to the VM. Veyron only reads these roles and refuses to switch until they are confirmed. Click it, or open **Preferences > GPU**, to see the reason, to search again, or to choose another folder, which is then remembered. Use `qemu:///system`.
 
 1. Open **GPUs** and select the GPU. **Runtime switching** shows whether DynamicGPU can transfer it, and why not.
 2. Select a powered-off VM and choose **Assign for runtime switching…**. This saves the definition and transfers nothing. Skip this step for a VM that already contains the GPU.
@@ -167,4 +167,4 @@ If a transfer fails, **GPUs** shows what is known. While the state is not verifi
 
 Veyron is licensed under the GNU General Public License, version 3 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE) and [docs/LICENSING.md](docs/LICENSING.md).
 
-Slint is used under GNU GPLv3. DynamicGPU remains outside this repository and under its own proprietary license.
+Slint is used under GNU GPLv3. DynamicGPU remains outside this repository and under its own MIT license.

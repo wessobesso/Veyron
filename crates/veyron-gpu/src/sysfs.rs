@@ -195,6 +195,11 @@ impl SysfsGpuManager {
             .filter(|name| name.starts_with("card") || name.starts_with("renderD"))
             .map(|name| format!("/dev/dri/{name}"))
             .collect();
+        // Compute programs reach every AMD GPU through this one file, so its
+        // users count against each GPU on amdgpu.
+        if link_name(&path.join("driver")).as_deref() == Some("amdgpu") {
+            nodes.push("/dev/kfd".into());
+        }
         // The NVIDIA driver has its own device files.
         let information = self.path(&format!("proc/driver/nvidia/gpus/{address}/information"));
         if let Some(minor) = read(&information).and_then(|text| {
@@ -299,14 +304,18 @@ fn root_port(path: &Path) -> Option<String> {
 fn is_integrated(path: &Path, gpu: &PciFunction) -> bool {
     const INTEL: u16 = 0x8086;
     const AMD: u16 = 0x1002;
+    const AMD_PROCESSOR: u16 = 0x1022;
     match gpu.vendor_id {
         INTEL => gpu.address.domain == 0 && gpu.address.bus == 0,
-        // Processor graphics share their slot with encryption and USB devices.
+        // Processor graphics share their slot with encryption and USB devices,
+        // and with functions that carry the processor's own vendor ID.
         AMD => names_in(path.parent().unwrap_or(path)).iter().any(|name| {
+            let sibling = path.with_file_name(name);
             PciAddress::parse(name).is_ok_and(|other| {
-                same_slot(&other, &gpu.address)
-                    && read_hex(&path.with_file_name(name).join("class"))
-                        .is_some_and(|class| class >> 16 == 0x10)
+                other != gpu.address
+                    && same_slot(&other, &gpu.address)
+                    && (read_hex(&sibling.join("class")).is_some_and(|class| class >> 16 == 0x10)
+                        || read_hex(&sibling.join("vendor")) == Some(u32::from(AMD_PROCESSOR)))
             })
         }),
         _ => false,
@@ -442,7 +451,7 @@ fn open_device_nodes(root: &Path) -> (Vec<OpenNodes>, u32) {
             .filter_map(|entry| fs::read_link(entry.path()).ok())
             .map(|target| target.to_string_lossy().into_owned())
             .filter(|target| {
-                ["/dev/dri/", "/dev/nvidia", "/dev/snd/"]
+                ["/dev/dri/", "/dev/nvidia", "/dev/snd/", "/dev/kfd"]
                     .iter()
                     .any(|prefix| target.starts_with(prefix))
             })
@@ -818,6 +827,47 @@ mod tests {
             .map(|process| process.pid)
             .collect();
         assert_eq!(users, [11, 15]);
+    }
+
+    /// AMD processor graphics and an AMD card, both on amdgpu.
+    #[test]
+    fn two_amd_gpus_are_told_apart() {
+        let host = Host::new();
+        let internal = "pci0000:00/0000:00:08.1";
+        host.device(internal, (0x1022, 0x14eb), 0x060400, 3, "pcieport");
+        host.device(
+            &format!("{internal}/0000:c5:00.0"),
+            (0x1002, 0x15bf),
+            0x030000,
+            20,
+            "amdgpu",
+        );
+        // Not an encryption device: only the processor's vendor ID tells.
+        host.device(
+            &format!("{internal}/0000:c5:00.5"),
+            (0x1022, 0x15e2),
+            0x048000,
+            21,
+            "",
+        );
+        let card = "pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0";
+        host.device(card, (0x1002, 0x744c), 0x030000, 14, "amdgpu");
+        let compute = 30;
+        host.write(&format!("proc/{compute}/comm"), "rocm-app");
+        host.write(&format!("proc/{compute}/cmdline"), "rocm-app");
+        fs::create_dir_all(host.0.join(format!("proc/{compute}/fd"))).unwrap();
+        symlink("/dev/kfd", host.0.join(format!("proc/{compute}/fd/3"))).unwrap();
+
+        let found = host.inventory();
+        let (card, processor) = (&found.gpus[0], &found.gpus[1]);
+        assert_eq!(card.pci_address.to_string(), "0000:02:00.0");
+        assert!(!card.integrated);
+        assert!(processor.integrated);
+        assert_eq!(card.maker(), veyron_core::gpu::Vendor::Amd);
+        // One compute file serves both GPUs, so both count as used.
+        for gpu in [card, processor] {
+            assert_eq!(gpu.processes[0].device_nodes, ["/dev/kfd"]);
+        }
     }
 
     #[test]

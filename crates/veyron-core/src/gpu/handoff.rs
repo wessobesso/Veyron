@@ -4,7 +4,7 @@
 //! result itself, and never reports a transfer that it could not verify.
 
 use crate::error::{Error, Result};
-use crate::gpu::device::{GpuDevice, GpuInventory};
+use crate::gpu::device::{GpuDevice, GpuInventory, Vendor};
 use crate::gpu::journal::{
     RecordedFunction, TransferJournal, TransferLock, TransferRecord, TransferStage,
 };
@@ -169,11 +169,7 @@ impl AppRuntime {
         };
         let mut checks = vec![self.check_dynamicgpu(&inventory, &gpu.passthrough_addresses())];
         if machine.devices.iter().any(|device| device.managed) {
-            checks.push(Check::new(
-                "Definition",
-                Support::Supported,
-                "It was not made by Veyron and lets libvirt manage the GPU. That changes nothing, because the GPU is transferred before the start.",
-            ));
+            checks.push(check_managed_definition(gpu));
         }
         match open {
             OpenTransfer::None => {}
@@ -314,7 +310,12 @@ impl AppRuntime {
                 Check::blocking(
                     TITLE,
                     Support::Unsupported,
-                    "Its transfer scripts are made for another GPU.",
+                    format!(
+                        "It moves only {}, which is not this GPU. Its confirmed primary GPU decides which GPU moves.",
+                        info.devices
+                            .first()
+                            .map_or_else(|| "no GPU".to_string(), ToString::to_string)
+                    ),
                 )
             }
             DynamicGpuAvailability::Connected(info) => Check::new(
@@ -594,6 +595,28 @@ impl AppRuntime {
             "{problem}. The state of the GPU is not verified"
         )))
     }
+}
+
+/// A definition that Veyron did not write and that lets libvirt manage the GPU.
+///
+/// Once the GPU is on `vfio-pci`, libvirt leaves it there and the setting
+/// changes nothing. Intel is the exception: many Intel cards also match Intel's
+/// own VFIO driver, so libvirt would replace `vfio-pci` and, when the machine
+/// stops, give the GPU back to Linux by itself. DynamicGPU's libvirt check
+/// refuses that as well.
+fn check_managed_definition(gpu: &GpuDevice) -> Check {
+    if gpu.maker() == Vendor::Intel {
+        return Check::blocking(
+            "Definition",
+            Support::NeedsConfiguration,
+            "It lets libvirt manage this Intel GPU (managed='yes'). libvirt would replace vfio-pci with Intel's own VFIO driver and give the GPU back to Linux by itself when the machine stops. Set managed='no' for each GPU function in the definition.",
+        );
+    }
+    Check::new(
+        "Definition",
+        Support::Supported,
+        "It was not made by Veyron and lets libvirt manage the GPU. That changes nothing, because the GPU is transferred before the start.",
+    )
 }
 
 fn outdated() -> Error {

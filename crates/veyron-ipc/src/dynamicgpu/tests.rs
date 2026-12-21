@@ -1,3 +1,6 @@
+//! The transfer scripts, with simulated copies of them.
+
+use super::scripts::{contract, Report, LAUNCHER, PROXY_UNIT};
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use veyron_core::gpu::journal::TransferJournal;
@@ -34,6 +37,10 @@ impl Simulation {
                     // Never follow the environment of the tests.
                     ("SIMULATION_FILE".into(), String::new()),
                     ("VEYRON_GPU_TEST_ROOT".into(), String::new()),
+                    (
+                        "SIMULATION_STATE".into(),
+                        folder.join("state").display().to_string(),
+                    ),
                 ],
                 ..DynamicGpuProgram::new()
             },
@@ -100,7 +107,7 @@ fn a_wrong_folder_is_explained() {
     for (place, expected) in [
         (PathBuf::from("/nonexistent/DynamicGPU"), "cannot be opened"),
         (PathBuf::from("DynamicGPU"), "not an absolute path"),
-        (empty.folder.clone(), "is missing"),
+        (empty.folder.clone(), "does not contain DynamicGPU"),
     ] {
         program.set_location(Some(place));
         let found = program.probe();
@@ -112,23 +119,43 @@ fn a_wrong_folder_is_explained() {
     }
 }
 
-/// Neither the program nor the GPUs window is needed for a transfer.
+/// The scripts need neither the program nor the GPUs window.
 #[test]
 fn the_folder_or_a_program_in_it_can_be_chosen() {
     let simulation = Simulation::new("");
     let tool = simulation.folder.join("target/release").join(PROGRAM);
     assert_eq!(simulation.program.probe().label(), "ready (simulated)");
-    assert_eq!(simulation.program.state().inspector, None);
+    assert_eq!(simulation.program.state().program, None);
     fs::create_dir_all(tool.parent().unwrap()).unwrap();
-    fs::copy(simulation.folder.join(contract(ToGuest).file), &tool).unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("simulation/bin")
+        .join(PROGRAM);
+    fs::copy(fake, &tool).unwrap();
+    super::program_tests::wait_until_runnable(&tool);
     simulation.program.set_location(Some(tool.clone()));
-    assert!(simulation.program.probe().is_usable());
-    assert_eq!(simulation.program.state().inspector, Some(tool));
+    let DynamicGpuAvailability::Connected(info) = simulation.program.probe() else {
+        panic!("not usable");
+    };
+    // The scripts are found above the program, and the scripts move their GPU.
+    assert_eq!(
+        info.engines,
+        [TransferEngine::Scripts, TransferEngine::Program]
+    );
+    assert_eq!(
+        simulation.program.state().program.as_ref().unwrap().path,
+        tool
+    );
 }
 
-/// Finds the DynamicGPU of this computer, if it has one. Only reads files.
+/// Finds the DynamicGPU of this computer, if it has one. This runs its
+/// read-only commands, so it is skipped unless VEYRON_TEST_INSTALLED_DYNAMICGPU
+/// is set.
 #[test]
 fn an_installed_dynamicgpu_is_found_without_configuration() {
+    if std::env::var_os("VEYRON_TEST_INSTALLED_DYNAMICGPU").is_none() {
+        eprintln!("skipped: set VEYRON_TEST_INSTALLED_DYNAMICGPU to ask the real DynamicGPU");
+        return;
+    }
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return;
     };
@@ -140,8 +167,18 @@ fn an_installed_dynamicgpu_is_found_without_configuration() {
         eprintln!("skipped: DynamicGPU is not installed");
         return;
     }
-    let found = DynamicGpuProgram::new().probe();
+    let client = DynamicGpuProgram::new();
+    let found = client.probe();
     assert!(found.is_usable(), "{}", found.describe());
+    eprintln!("{}", found.describe());
+    if let Some(selection) = client.selection() {
+        eprintln!(
+            "{}: {}; {:?}",
+            selection.combination(),
+            selection.status.label(),
+            selection.reasons
+        );
+    }
 }
 
 #[test]
@@ -392,7 +429,7 @@ fn the_proxy_counts_only_when_it_is_ready() {
     ] {
         let simulation = Simulation::new("");
         simulation.program.probe();
-        let script = simulation.program.scripts().unwrap().to_guest;
+        let script = simulation.program.state().scripts.clone().unwrap().to_guest;
         let tools = simulation.folder.join("tools");
         fs::create_dir(&tools).unwrap();
         let program = tools.join("systemctl");

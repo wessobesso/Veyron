@@ -1,0 +1,383 @@
+#!/bin/bash
+# Simulates the dynamicgpu program of DynamicGPU: the same commands, JSON
+# fields, results, and exit codes, including the interface for programs
+# (switch-to-vm|switch-to-host --json --authorize <command>:<primary GPU>).
+# It never touches hardware. It only moves driver links in the folder that
+# VEYRON_GPU_TEST_ROOT names, if it is set, and keeps its record in the folder
+# that SIMULATION_STATE names. Veyron runs a private copy of the program, so
+# the record cannot be kept next to it.
+#
+# SIMULATION_CPU (intel, amd), SIMULATION_HOST and SIMULATION_PRIMARY (intel,
+# amd, nvidia) choose the hardware; the default is Intel + Intel + NVIDIA. The
+# file "primary" in the state folder overrides the primary GPU's address, as
+# if the roles had been confirmed again.
+# SIMULATION chooses what happens:
+#   (empty)         verified hardware; every switch works
+#   unverified      never verified here, so a switch needs --trial
+#   normal-build    the normal build, which cannot switch
+#   unconfirmed     the GPU roles are not confirmed
+#   busy            another DynamicGPU command holds the lock
+#   ruled-out       the switch finds the hardware ruled out
+#   refused         a check stops the switch before any change
+#   rolls-back      the switch to the VM fails and is undone
+#   attention       the switch to the VM fails, and so does the rollback
+#   verify-fails    the return ends, but its verification finds a problem
+#   record-mismatch the switch is verified, but the record is not saved
+#   stuck           a driver write never returns
+#   interrupted     an internal error stops it part-way
+#   killed-early    killed before it changes anything; prints nothing
+#   killed          killed part-way; prints nothing
+#   malformed       prints a cut-off answer
+#   schema          answers in an unknown, newer format
+#   lies            says it succeeded, and moves nothing
+#   garbled         answers check with a value that DynamicGPU does not have
+set -u
+state=${SIMULATION_STATE:-${TMPDIR:-/tmp}/veyron-simulated-dynamicgpu-$(id -u)}
+scenario=${SIMULATION:-}
+if [ -n "${SIMULATION_FILE:-}" ]; then scenario=$(cat "$SIMULATION_FILE"); fi
+root=${VEYRON_GPU_TEST_ROOT:-}
+case $root in
+    /sys*|/proc*|/) echo "refusing to use a real system folder" >&2; exit 2 ;;
+esac
+
+cpu=${SIMULATION_CPU:-intel}
+host=${SIMULATION_HOST:-intel}
+primary=${SIMULATION_PRIMARY:-nvidia}
+GPU=$(cat "$state/primary" 2>/dev/null || echo 0000:e2:00.0)
+AUD=${GPU%.0}.1
+HOSTGPU=0000:00:02.0
+driver_of() {
+    case $1 in nvidia) echo nvidia ;; amd) echo amdgpu ;; intel) echo xe ;; esac
+}
+name_of() {
+    case $1 in nvidia) echo "NVIDIA GPU" ;; amd) echo "AMD GPU" ;; intel) echo "Intel GPU" ;; esac
+}
+
+build="hardware test build"
+status=verified
+confirmed=true
+reasons='[]'
+case $scenario in
+    unverified)
+        status=unverified
+        reasons='["The Rust implementation has not been verified on this hardware combination."]' ;;
+    normal-build)
+        build="normal build" status=not_implemented
+        reasons='["The switching implementation has passed simulated tests only, so it is switched off."]' ;;
+    unconfirmed)
+        confirmed=false status=roles_unconfirmed
+        reasons='["The suggested GPU roles have not been confirmed."]' ;;
+    garbled) status=maybe ;;
+esac
+if [ "$host" = nvidia ] && [ "$primary" = nvidia ]; then
+    status=unsupported
+    reasons='["Two NVIDIA GPUs are not supported: their driver shares its control device between both, so DynamicGPU cannot tell whether the desktop is using the primary GPU."]'
+fi
+available=true
+[ "$build" = "normal build" ] && available=false
+role=primary hostrole=host
+[ "$confirmed" = true ] || role=unconfirmed hostrole=unconfirmed
+
+bind() { # address driver
+    [ -n "$root" ] || return 0
+    mkdir -p "$root/sys/bus/pci/drivers/$2"
+    ln -sfn "$root/sys/bus/pci/drivers/$2" "$root/sys/bus/pci/devices/$1/driver"
+}
+record() { mkdir -p "$state" && echo "$1" >"$state/position"; }
+milestone() { mkdir -p "$state" && echo "$1" >"$state/milestone"; }
+str() { [ -z "$1" ] && echo null || echo "\"$1\""; }
+
+# Who has the GPU, from the record. Read again after every change.
+load() {
+    position=$(cat "$state/position" 2>/dev/null)
+    milestone=$(cat "$state/milestone" 2>/dev/null)
+    gpu_driver=$(driver_of "$primary") audio_driver=snd_hda_intel owner=linux
+    case $position in
+        vm) gpu_driver=vfio-pci audio_driver=vfio-pci owner=vfio ;;
+        needs_attention) gpu_driver=vfio-pci owner=mixed ;;
+        moving|reboot_required) gpu_driver= owner=nobody ;;
+    esac
+    switching_now=false
+    [ "$scenario" = busy ] && switching_now=true
+    advice='[]'
+    case $position in
+        needs_attention) advice='["The last switch did not finish cleanly. Read the log, then restart the computer."]' ;;
+        moving) advice='["An earlier switch was interrupted. Check the log, then restart the computer."]' ;;
+        reboot_required) advice='["A GPU driver is stuck. Restart the computer."]' ;;
+    esac
+}
+drivers() {
+    echo "[[\"$GPU\", \"GPU\", $(str "$gpu_driver")], [\"$AUD\", \"audio\", $(str "$audio_driver")]]"
+}
+status_json() {
+    cat <<EOF
+{
+  "gpus": [
+    {"address": "$HOSTGPU", "name": "Simulated $(name_of "$host")", "role": "$hostrole", "owner": "linux",
+     "drivers": [["$HOSTGPU", "GPU", "$(driver_of "$host")"]], "users": [], "usage_complete": false},
+    {"address": "$GPU", "name": "Simulated $(name_of "$primary")", "role": "$role", "owner": "$owner",
+     "drivers": $(drivers), "users": [], "usage_complete": false}
+  ],
+  "switching_now": $switching_now,
+  "recorded": $(str "$position"),
+  "milestone": $(str "$milestone"),
+  "sleep": {"blocked": false, "reason": null},
+  "problem": false,
+  "advice": $advice,
+  "last_log": null
+}
+EOF
+}
+
+# The one JSON object of a switch command. Set the R_ variables first.
+R_AUTH=accepted R_AUTH_MESSAGE= R_STARTED=false R_ERROR= R_MESSAGE=
+R_VERIFIED= R_PROBLEMS='[]' R_ROLLBACK= R_ROLLBACK_PROBLEMS='[]' R_HARDWARE=
+R_LOOKED=true R_SCHEMA=dynamicgpu.switch.v1
+respond() { # result exit-code [succeeded]
+    local result=$1 code=$2 succeeded=${3:-false}
+    load
+    local error=null verification rollback assignment=null record=null status=null advice_out='[]'
+    if [ -n "$R_ERROR" ]; then
+        error="{\"code\": \"$R_ERROR\", \"message\": \"$R_MESSAGE\", \"details\": [\"$R_MESSAGE\"]}"
+    fi
+    case $R_VERIFIED in
+        "") verification='{"performed": false, "passed": null, "problems": []}' ;;
+        *) verification="{\"performed\": true, \"passed\": $R_VERIFIED, \"problems\": $R_PROBLEMS}" ;;
+    esac
+    case $R_ROLLBACK in
+        "") rollback='{"attempted": false, "succeeded": null, "problems": []}' ;;
+        *) rollback="{\"attempted\": true, \"succeeded\": $R_ROLLBACK, \"problems\": $R_ROLLBACK_PROBLEMS}" ;;
+    esac
+    if [ "$R_LOOKED" = true ]; then
+        if [ "$confirmed" = true ]; then
+            assignment="{\"gpu\": \"$GPU\", \"owner\": \"$owner\", \"drivers\": $(drivers)}"
+        else
+            assignment='{"gpu": null, "owner": null, "drivers": []}'
+        fi
+        record="{\"position\": $(str "$position"), \"milestone\": $(str "$milestone"), \"switching_now\": $switching_now}"
+        status=$(status_json)
+        advice_out=$advice
+    fi
+    local accepted=false
+    [ "$R_AUTH" = accepted ] && accepted=true
+    cat <<EOF
+{
+  "schema": "$R_SCHEMA",
+  "operation": "$command",
+  "check_only": false,
+  "trial": $trial,
+  "authorization": {"state": "$R_AUTH", "accepted": $accepted, "gpu": $(str "$authorized"), "message": $(str "$R_AUTH_MESSAGE")},
+  "result": "$result",
+  "started": $R_STARTED,
+  "succeeded": $succeeded,
+  "exit_code": $code,
+  "error": $error,
+  "verification": $verification,
+  "rollback": $rollback,
+  "hardware_status": $(str "$R_HARDWARE"),
+  "assignment": $assignment,
+  "record": $record,
+  "status": $status,
+  "status_error": null,
+  "log_file": null,
+  "advice": $advice_out
+}
+EOF
+    exit "$code"
+}
+refuse() { # error-code message
+    R_ERROR=$1 R_MESSAGE=$2
+    respond refused 1
+}
+
+switch() {
+    command=$1
+    shift
+    local json=false authorize= given=false
+    trial=false
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --json) json=true ;;
+            --trial) trial=true ;;
+            --authorize) given=true authorize=${2:-}; shift ;;
+            *) echo "error: unexpected argument '$1'" >&2; exit 2 ;;
+        esac
+        shift
+    done
+    if [ "$json" != true ]; then
+        echo "error: this simulation answers only the interface for programs (--json)" >&2
+        exit 2
+    fi
+    mkdir -p "$state"
+    echo "$command --json --authorize $authorize$([ "$trial" = true ] && echo " --trial")" >"$state/arguments"
+    # Veyron's lock arrives as standard input, which is never read.
+    if [ "$(readlink /proc/self/fd/0)" = "$(readlink -f "${SIMULATION_LOCK:-/nonexistent}")" ]; then
+        echo held >"$state/lock"
+    else
+        echo missing >"$state/lock"
+    fi
+
+    # The authorization is read before anything else is looked at.
+    authorized=
+    R_LOOKED=false
+    if [ "$given" = false ]; then
+        R_AUTH=missing R_AUTH_MESSAGE="A switch without a terminal needs --authorize $command:<primary GPU address>."
+        R_ERROR=authorization R_MESSAGE=$R_AUTH_MESSAGE
+        respond unauthorized 3
+    fi
+    case $authorize in
+        "$command":[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-1][0-9a-f].[0-7])
+            authorized=${authorize#"$command":} ;;
+        *)
+            R_AUTH=invalid R_AUTH_MESSAGE="The authorization must look like $command:0000:01:00.0."
+            R_ERROR=authorization R_MESSAGE=$R_AUTH_MESSAGE
+            respond unauthorized 3 ;;
+    esac
+    R_AUTH=not_checked R_AUTH_MESSAGE="DynamicGPU stopped before the GPU could be compared."
+    if [ "$build" != "hardware test build" ]; then
+        R_ERROR=not_available R_MESSAGE="This build cannot change devices: switching has only been tested in simulation."
+        respond refused 1
+    fi
+    R_LOOKED=true
+    [ "$scenario" = busy ] && refuse busy "Another DynamicGPU command is already running."
+    [ "$confirmed" = true ] || refuse roles_unconfirmed "The GPU roles have not been confirmed."
+    if [ "$authorized" != "$GPU" ]; then
+        R_AUTH=mismatch R_AUTH_MESSAGE="It names another GPU than the confirmed primary GPU."
+        R_ERROR=authorization R_MESSAGE="The authorization is for $authorized, but the confirmed primary GPU is $GPU."
+        respond unauthorized 3
+    fi
+    R_AUTH=accepted R_AUTH_MESSAGE=
+    load
+
+    case $scenario in
+        killed-early) kill -9 $$ ;;
+        malformed) printf '{\n  "schema": "dynamicgpu.switch.v1",\n  "operation": "%s",\n' "$command"; exit 0 ;;
+        schema) R_SCHEMA=dynamicgpu.switch.v2 ;;
+    esac
+
+    if [ "$command" = switch-to-vm ]; then
+        case $position in
+            vm) refuse wrong_position "The GPU is already with the VM side." ;;
+            moving|needs_attention|reboot_required)
+                refuse unfinished "An earlier switch was interrupted. Check the log, then restart the computer." ;;
+        esac
+        R_HARDWARE=$status
+        if [ "$scenario" = ruled-out ]; then
+            R_HARDWARE=unsupported
+            refuse not_allowed "This GPU's firmware has a known defect that can hang the host."
+        fi
+        [ "$status" = verified ] || [ "$trial" = true ] \
+            || refuse not_allowed "$(echo "$reasons" | tr -d '[]"')"
+        [ "$scenario" = refused ] && refuse preflight "The GPU is in use by game (PID 42, /dev/dri/renderD129)."
+        [ -n "${SIMULATION_DELAY:-}" ] && sleep "$SIMULATION_DELAY"
+        milestone "ready to move"
+        record moving
+        R_STARTED=true
+        case $scenario in
+        killed) kill -9 $$ ;;
+        rolls-back)
+            bind "$AUD" vfio-pci
+            bind "$AUD" snd_hda_intel
+            milestone "original settings restored"
+            record host
+            R_ROLLBACK=true R_ERROR=switch_failed R_MESSAGE="$GPU did not attach to vfio-pci."
+            respond rolled_back 4 ;;
+        attention)
+            bind "$GPU" vfio-pci
+            record needs_attention
+            R_ROLLBACK=false R_ROLLBACK_PROBLEMS="[\"$GPU should be on $(driver_of "$primary") but has vfio-pci.\"]"
+            R_ERROR=switch_failed R_MESSAGE="$AUD did not attach to vfio-pci."
+            respond needs_attention 5 ;;
+        stuck)
+            record reboot_required
+            R_ERROR=driver_stuck R_MESSAGE="Unbinding $GPU from $(driver_of "$primary") did not return."
+            respond reboot_required 6 ;;
+        interrupted)
+            R_ERROR=interrupted R_MESSAGE="DynamicGPU stopped part-way. The record shows where; see status."
+            respond interrupted 7 ;;
+        lies)
+            record host
+            R_VERIFIED=true
+            respond completed 0 true ;;
+        esac
+        bind "$AUD" vfio-pci
+        bind "$GPU" vfio-pci
+        R_VERIFIED=true
+        if [ "$scenario" = record-mismatch ]; then
+            R_ERROR=record_mismatch R_MESSAGE="The GPU was moved and verified, but DynamicGPU's record shows Some(Moving). Check: dynamicgpu status"
+            respond completed 5 false
+        fi
+        milestone "GPU on VFIO"
+        record vm
+        respond completed 0 true
+    else
+        case $position in
+            vm) ;;
+            host) refuse wrong_position "The GPU is already on Linux." ;;
+            "") refuse wrong_position "DynamicGPU has not moved this GPU since the last start." ;;
+            *) refuse unfinished "An earlier switch did not finish cleanly. Check the log, then restart the computer." ;;
+        esac
+        [ "$scenario" = refused ] && refuse preflight "A virtual machine is running."
+        [ -n "${SIMULATION_DELAY:-}" ] && sleep "$SIMULATION_DELAY"
+        milestone "ready to return"
+        record moving
+        R_STARTED=true
+        [ "$scenario" = killed ] && kill -9 $$
+        bind "$GPU" "$(driver_of "$primary")"
+        if [ "$scenario" = verify-fails ]; then
+            record needs_attention
+            R_VERIFIED=false R_PROBLEMS="[\"$AUD should be on snd_hda_intel but has no driver.\"]"
+            R_ERROR=switch_failed R_MESSAGE="$AUD should be on snd_hda_intel but has no driver."
+            respond needs_attention 5
+        fi
+        bind "$AUD" snd_hda_intel
+        R_VERIFIED=true
+        milestone "GPU back on Linux"
+        record host
+        respond completed 0 true
+    fi
+}
+
+load
+case ${1:-} in
+--version)
+    echo "dynamicgpu 0.1.0-simulated ($build)" ;;
+check)
+    cat <<EOF
+{
+  "status": "$status",
+  "host": "$HOSTGPU",
+  "primary": "$GPU",
+  "roles_confirmed": $confirmed,
+  "matches": [
+    {"part": "platform", "implementation": "$cpu", "available": $available, "simulated": true, "roadmap_step": 2},
+    {"part": "host", "implementation": "$host", "available": $available, "simulated": true, "roadmap_step": 2},
+    {"part": "switching", "implementation": "$primary", "available": $available, "simulated": true, "roadmap_step": 2}
+  ],
+  "reasons": $reasons,
+  "changes": [],
+  "verified_with_scripts": false
+}
+EOF
+    ;;
+status)
+    status_json ;;
+discover)
+    cat <<EOF
+{
+  "physical": true,
+  "cpu": {"vendor": "$cpu", "model": "Simulated processor"},
+  "gpus": [
+    {"pci": {"address": "$HOSTGPU", "vendor_id": 1, "device_id": 2}, "vendor": "$host", "kind": "integrated"},
+    {"pci": {"address": "$GPU", "vendor_id": 1, "device_id": 3}, "vendor": "$primary", "kind": "discrete"}
+  ],
+  "notes": []
+}
+EOF
+    ;;
+switch-to-vm|switch-to-host)
+    switch "$@" ;;
+*)
+    echo "error: unrecognized command" >&2
+    exit 2 ;;
+esac

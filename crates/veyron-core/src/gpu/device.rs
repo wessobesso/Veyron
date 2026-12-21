@@ -11,6 +11,39 @@ pub enum GpuRole {
     DynamicHandoff,
 }
 
+/// Maker of a processor or GPU.
+///
+/// Runtime switching treats the processor, the host GPU, and the moving GPU
+/// as three independent facts. None of them is inferred from another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Vendor {
+    Intel,
+    Amd,
+    Nvidia,
+    Other,
+}
+
+impl Vendor {
+    /// From a PCI vendor ID.
+    pub fn from_pci_id(id: u16) -> Self {
+        match id {
+            0x8086 => Self::Intel,
+            0x1002 => Self::Amd,
+            0x10de => Self::Nvidia,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Intel => "Intel",
+            Self::Amd => "AMD",
+            Self::Nvidia => "NVIDIA",
+            Self::Other => "another vendor",
+        }
+    }
+}
+
 /// What a PCI function does, from its class code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionKind {
@@ -127,6 +160,11 @@ pub struct GpuDevice {
 impl GpuDevice {
     pub fn title(&self) -> String {
         format!("{} {}", self.vendor, self.product)
+    }
+
+    /// The maker, from the PCI vendor ID rather than the display name.
+    pub fn maker(&self) -> Vendor {
+        Vendor::from_pci_id(self.vendor_id)
     }
 
     /// The functions a virtual machine has to receive together.

@@ -6,5 +6,5 @@ pub mod passthrough;
 pub mod port;
 
 pub use assignment::{EmulatedVideoAdapter, GpuAssignment};
-pub use device::{GpuDevice, GpuInventory, GpuRole};
+pub use device::{GpuDevice, GpuInventory, GpuRole, Vendor};
 pub use port::GpuManager;
