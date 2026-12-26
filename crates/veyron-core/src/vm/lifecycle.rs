@@ -31,11 +31,9 @@ impl VmPowerState {
                 matches!(self, Self::ShutOff | Self::Saved | Self::Crashed)
             }
             LifecycleOp::Pause => matches!(self, Self::Running),
-            LifecycleOp::Resume => matches!(self, Self::Paused),
+            LifecycleOp::Resume => matches!(self, Self::Paused | Self::Asleep),
             LifecycleOp::Shutdown => matches!(self, Self::Running),
-            LifecycleOp::ForceStop => {
-                matches!(self, Self::Running | Self::Paused | Self::Crashed)
-            }
+            LifecycleOp::ForceStop => self.is_active() || self == Self::Crashed,
         }
     }
 }
@@ -66,6 +64,7 @@ fn state_phrase(state: VmPowerState) -> &'static str {
         VmPowerState::ShutOff => "powered off",
         VmPowerState::Running => "running",
         VmPowerState::Paused => "paused",
+        VmPowerState::Asleep => "asleep",
         VmPowerState::Saved => "saved",
         VmPowerState::Crashed => "crashed",
     }
@@ -117,5 +116,16 @@ mod tests {
             Err(Error::ForceStopConfirmationRequired)
         ));
         require_force_stop_confirmation(true).unwrap();
+    }
+
+    #[test]
+    fn a_sleeping_guest_can_only_be_woken_or_forced_off() {
+        let asleep = VmPowerState::Asleep;
+        assert!(asleep.is_active());
+        assert!(asleep.allows(LifecycleOp::Resume));
+        assert!(asleep.allows(LifecycleOp::ForceStop));
+        assert!(!asleep.allows(LifecycleOp::Start));
+        assert!(!asleep.allows(LifecycleOp::Pause));
+        assert!(!asleep.allows(LifecycleOp::Shutdown));
     }
 }

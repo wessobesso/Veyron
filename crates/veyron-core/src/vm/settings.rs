@@ -6,12 +6,13 @@ use crate::hardware::{
     ClockTimerSettings, CpuPin, InputSettings, NumaCell, TpmSettings, WatchdogSettings,
 };
 use crate::ids::VmId;
+use crate::secure_boot::SecureBootKeys;
 use crate::usb::{validate_usb_assignment, AssignedUsbDevice};
 use crate::vm::config::{
     BootDevice, Chipset, DiskFormat, DisplayChannel, FirmwareKind, NetworkAttachment, NetworkModel,
     StorageControllerKind, UsbController,
 };
-use crate::vm::create::{validate_iso_path, validate_machine_name};
+use crate::vm::create::validate_machine_name;
 use crate::vm::display::validate_display_settings;
 use crate::vm::state::VmPowerState;
 
@@ -66,6 +67,10 @@ pub struct SystemSettings {
     pub ballooning: bool,
     pub chipset: Chipset,
     pub firmware: FirmwareKind,
+    /// What the UEFI variables contain at present. A fact, not a setting.
+    pub secure_boot_keys: SecureBootKeys,
+    /// Add Microsoft's keys to a copy of the UEFI variables when saving.
+    pub enroll_secure_boot_keys: bool,
     pub boot_order: Vec<BootDevice>,
     pub scsi_controller: bool,
     pub sata_controller: bool,
@@ -113,6 +118,35 @@ pub struct DiskSettings {
 pub struct StorageSettings {
     pub disks: Vec<DiskSettings>,
     pub iso_path: String,
+    /// The drive with the VirtIO drivers for Windows. Empty without one.
+    pub driver_iso_path: String,
+}
+
+impl StorageSettings {
+    /// Files that are attached now must exist. One that was attached before
+    /// and got lost must not keep other settings from being saved.
+    pub fn validate_new_media(&self, edited: &Self) -> Result<()> {
+        for (before, after, label) in [
+            (&self.iso_path, &edited.iso_path, "installation media path"),
+            (
+                &self.driver_iso_path,
+                &edited.driver_iso_path,
+                "driver disc path",
+            ),
+        ] {
+            if before.trim() != after.trim() && !after.trim().is_empty() {
+                crate::validate::validate_existing_file(after, label)?;
+            }
+        }
+        if !edited.iso_path.trim().is_empty()
+            && edited.iso_path.trim() == edited.driver_iso_path.trim()
+        {
+            return Err(Error::InvalidConfig(
+                "the same disc is selected as installation media and as driver disc".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +187,8 @@ pub struct AdvancedSettings {
     pub parallel_ports: u32,
     pub watchdog: WatchdogSettings,
     pub rng: bool,
+    /// Whether the guest may put itself to sleep or hibernate.
+    pub guest_sleep: bool,
 }
 
 /// Typed offline configuration loaded from a libvirt domain definition.
@@ -259,9 +295,6 @@ impl VmSettings {
                     "virtual NVMe disks require a Q35 guest chipset".into(),
                 ));
             }
-        }
-        if !self.storage.iso_path.trim().is_empty() {
-            validate_iso_path(&self.storage.iso_path)?;
         }
         if self.audio.enabled && self.audio.backend.trim().eq_ignore_ascii_case("none") {
             return Err(Error::InvalidConfig(
@@ -398,6 +431,18 @@ impl VmSettings {
             firmware_label(self.system.firmware),
             firmware_label(edited.system.firmware),
         );
+        if edited.system.enroll_secure_boot_keys {
+            push_change(
+                &mut changes,
+                "System",
+                "Secure Boot keys",
+                match self.system.secure_boot_keys {
+                    SecureBootKeys::Missing => "None",
+                    _ => "Unknown",
+                },
+                "Microsoft's keys, in a new copy of the UEFI variables",
+            );
+        }
         push_change(
             &mut changes,
             "System",
@@ -486,6 +531,13 @@ impl VmSettings {
             "ISO",
             empty_as_none(&self.storage.iso_path),
             empty_as_none(&edited.storage.iso_path),
+        );
+        push_change(
+            &mut changes,
+            "Storage",
+            "Windows driver disc",
+            empty_as_none(&self.storage.driver_iso_path),
+            empty_as_none(&edited.storage.driver_iso_path),
         );
         push_change(
             &mut changes,
@@ -626,6 +678,13 @@ impl VmSettings {
         push_change(
             &mut changes,
             "Advanced",
+            "Guest sleep and hibernation",
+            enabled_label(self.advanced.guest_sleep),
+            enabled_label(edited.advanced.guest_sleep),
+        );
+        push_change(
+            &mut changes,
+            "Advanced",
             "Random number generator",
             enabled_label(self.advanced.rng),
             enabled_label(edited.advanced.rng),
@@ -645,6 +704,9 @@ impl VmSettingsUpdate {
             ));
         }
         self.edited.validate()?;
+        self.original
+            .storage
+            .validate_new_media(&self.edited.storage)?;
         preserve_locked_fields(&self.original, &self.edited)?;
         let review = self.original.review_against(&self.edited);
         if review.is_empty() {
@@ -657,6 +719,23 @@ impl VmSettingsUpdate {
 }
 
 fn preserve_locked_fields(original: &VmSettings, edited: &VmSettings) -> Result<()> {
+    if original.system.secure_boot_keys != edited.system.secure_boot_keys {
+        return Err(Error::InvalidConfig(
+            "the state of the Secure Boot keys cannot be edited".into(),
+        ));
+    }
+    if edited.system.enroll_secure_boot_keys {
+        if edited.system.firmware != FirmwareKind::UefiSecureBoot {
+            return Err(Error::InvalidConfig(
+                "Secure Boot keys can only be enrolled together with Secure Boot".into(),
+            ));
+        }
+        if !original.system.secure_boot_keys.can_be_added() {
+            return Err(Error::InvalidConfig(
+                "the machine already has Secure Boot keys, which are never replaced".into(),
+            ));
+        }
+    }
     if original.storage.disks.len() != edited.storage.disks.len() {
         return Err(Error::InvalidConfig(
             "adding or removing virtual disks is reserved for a later phase".into(),
@@ -956,6 +1035,8 @@ mod tests {
                 ballooning: true,
                 chipset: Chipset::Q35,
                 firmware: FirmwareKind::Bios,
+                secure_boot_keys: SecureBootKeys::Unknown,
+                enroll_secure_boot_keys: false,
                 boot_order: vec![BootDevice::Disk, BootDevice::Optical],
                 scsi_controller: false,
                 sata_controller: true,
@@ -974,6 +1055,7 @@ mod tests {
                     readonly: false,
                 }],
                 iso_path: String::new(),
+                driver_iso_path: String::new(),
             },
             audio: AudioSettings {
                 enabled: true,
@@ -1004,6 +1086,7 @@ mod tests {
                 parallel_ports: 0,
                 watchdog: WatchdogSettings::default(),
                 rng: false,
+                guest_sleep: true,
             },
             unsupported: vec![UnsupportedSetting {
                 section: "Display".into(),

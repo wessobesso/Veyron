@@ -4046,6 +4046,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4947,7 +4958,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veyron"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "i-slint-backend-testing",
  "libc",
@@ -4964,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "veyron-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4974,14 +4985,14 @@ dependencies = [
 
 [[package]]
 name = "veyron-gpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "veyron-core",
 ]
 
 [[package]]
 name = "veyron-ipc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4990,7 +5001,7 @@ dependencies = [
 
 [[package]]
 name = "veyron-virt"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "rand",
@@ -4998,6 +5009,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "veyron-core",
  "virt",
 ]

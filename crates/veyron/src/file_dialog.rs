@@ -16,6 +16,7 @@ pub enum Pick {
     Folder,
     ImportSource,
     Iso,
+    DriverIso,
 }
 
 impl Pick {
@@ -24,6 +25,7 @@ impl Pick {
             Self::Folder => "Choose a folder",
             Self::ImportSource => "Choose an import source",
             Self::Iso => "Choose installation media",
+            Self::DriverIso => "Choose the disc with VirtIO drivers",
         }
     }
 
@@ -31,10 +33,21 @@ impl Pick {
         match self {
             Self::Folder => None,
             Self::ImportSource => Some((
-                "Definitions and disk images",
-                &["*.xml", "*.qcow2", "*.img", "*.raw", "*.vmdk"],
+                "Packed exports, definitions, and disk images",
+                &[
+                    "*.tar.gz",
+                    "*.tgz",
+                    "*.tar.zst",
+                    "*.tar.xz",
+                    "*.tar",
+                    "*.xml",
+                    "*.qcow2",
+                    "*.img",
+                    "*.raw",
+                    "*.vmdk",
+                ],
             )),
-            Self::Iso => Some(("ISO images", &["*.iso", "*.ISO"])),
+            Self::Iso | Self::DriverIso => Some(("ISO images", &["*.iso", "*.ISO"])),
         }
     }
 }
@@ -52,6 +65,34 @@ pub fn browse(pick: Pick, done: impl FnOnce(Picked) + Send + 'static) {
         let picked = choose(pick);
         OPEN.store(false, Ordering::SeqCst);
         let _ = slint::invoke_from_event_loop(move || done(picked));
+    });
+}
+
+/// Open a web page in the browser. `done` gets the reason if that failed.
+pub fn open_page(url: &'static str, done: impl FnOnce(String) + Send + 'static) {
+    std::thread::spawn(move || {
+        let portal = || -> zbus::Result<()> {
+            let connection = Connection::session()?;
+            let opener = Proxy::new(
+                &connection,
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.OpenURI",
+            )?;
+            let options: HashMap<&str, Value<'_>> = HashMap::new();
+            let _: OwnedObjectPath = opener.call("OpenURI", &("", url, options))?;
+            Ok(())
+        };
+        let opened = portal().is_ok()
+            || Command::new("xdg-open")
+                .arg(url)
+                .status()
+                .is_ok_and(|status| status.success());
+        if !opened {
+            let _ = slint::invoke_from_event_loop(move || {
+                done(format!("No browser could be opened. The page is {url}"))
+            });
+        }
     });
 }
 

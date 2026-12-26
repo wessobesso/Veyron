@@ -56,6 +56,10 @@ pub struct VncClient {
     extended_keys: bool,
     cursor: GuestCursor,
     cursor_changes: u64,
+    /// The server has said that it accepts other sizes.
+    resizable: bool,
+    /// Asked for before the server said so.
+    wanted_size: Option<(u32, u32)>,
 }
 
 impl VncClient {
@@ -96,6 +100,8 @@ impl VncClient {
             extended_keys: false,
             cursor: GuestCursor::InPicture,
             cursor_changes: 0,
+            resizable: false,
+            wanted_size: None,
         })
     }
 
@@ -221,11 +227,13 @@ impl VncClient {
         write_all(&mut self.stream, &msg)
     }
 
-    pub fn request_resize(&mut self, width: u16, height: u16) -> Result<()> {
-        self.request_desktop_size(u32::from(width), u32::from(height))
-    }
-
+    /// Ask for another desktop size. Servers that do not know this message may
+    /// close the connection, so it is held until the server offers it.
     pub fn request_desktop_size(&mut self, width: u32, height: u32) -> Result<()> {
+        if !self.resizable {
+            self.wanted_size = Some((width, height));
+            return Ok(());
+        }
         let width = width.clamp(640, 7680) as u16;
         let height = height.clamp(480, 4320) as u16;
         let mut msg = Vec::with_capacity(16);
@@ -262,6 +270,7 @@ impl VncClient {
                 ENC_DESKTOP_SIZE | ENC_EXTENDED_DESKTOP_SIZE => {
                     if encoding == ENC_EXTENDED_DESKTOP_SIZE {
                         self.skip_extended_desktop_size()?;
+                        self.resizable = true;
                     }
                     // QEMU repeats this rectangle in every full update. Asking
                     // for another full update without a change never settles.
@@ -270,6 +279,11 @@ impl VncClient {
                         self.frame.resize(size.0, size.1);
                         self.dirty = true;
                         request_update(&mut self.stream, false, 0, 0, width, height)?;
+                    }
+                    if self.resizable {
+                        if let Some((width, height)) = self.wanted_size.take() {
+                            self.request_desktop_size(width, height)?;
+                        }
                     }
                 }
                 ENC_CURSOR => self.read_cursor(x, y, width, height)?,
@@ -1001,6 +1015,8 @@ mod tests {
             extended_keys: false,
             cursor: GuestCursor::InPicture,
             cursor_changes: 0,
+            resizable: false,
+            wanted_size: None,
         }
     }
 

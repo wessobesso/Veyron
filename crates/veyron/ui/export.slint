@@ -4,10 +4,11 @@ import {
     ComboBox,
     LineEdit,
     Palette,
+    ProgressIndicator,
     ScrollView,
 } from "std-widgets.slint";
-import { DetailEntry } from "types.slint";
-import { DetailRow, MutedText, Panel, SectionTitle } from "widgets.slint";
+import { ExportDiskItem } from "types.slint";
+import { MutedText, Panel, SectionTitle } from "widgets.slint";
 
 export component ExportWindow inherits Window {
     title: "Export Virtual Machine";
@@ -23,9 +24,10 @@ export component ExportWindow inherits Window {
     in-out property <int> kind-index: 0;
     in-out property <string> destination: "";
     in-out property <int> convert-index: 0;
-    in property <[DetailEntry]> disk-entries: [];
-    in-out property <string> selected-disks: "";
-    in-out property <bool> confirmed: false;
+    in property <[ExportDiskItem]> disks: [];
+    // An earlier attempt finished some disks.
+    in property <bool> resumable: false;
+    in-out property <bool> asking-discard: false;
     in property <bool> busy: false;
     in property <int> progress: 0;
     in property <string> status-text: "";
@@ -33,7 +35,9 @@ export component ExportWindow inherits Window {
     in property <string> warning-text: "";
 
     callback browse-destination();
+    callback disk-toggled(int, bool);
     callback export-requested();
+    callback discard-requested();
     callback cancel-requested();
     callback close-requested();
 
@@ -61,7 +65,9 @@ export component ExportWindow inherits Window {
         }
 
         MutedText {
-            text: "A complete export is a package that works on another computer. A domain definition contains no disks and still refers to the disk files on this one. The source virtual machine stays unchanged. TPM secrets, credentials, and NVRAM contents are omitted.";
+            text: root.kind-index == 0
+                ? "Writes a folder with the virtual disks, the configuration, and the firmware variables, and checks it. It is all another computer needs. The virtual machine must be off and stays unchanged. TPM contents and passwords are never exported."
+                : "Writes only the configuration, for reference. It contains no disks and cannot bring the machine to another computer.";
         }
 
         MutedText { text: root.connection-uri; }
@@ -78,13 +84,13 @@ export component ExportWindow inherits Window {
                     VerticalLayout {
                         padding: 12px;
                         spacing: 8px;
-                        Text { text: "Export type"; color: Palette.foreground; }
+                        Text { text: "What to export"; color: Palette.foreground; }
                         ComboBox {
-                            model: ["Domain definition", "Complete virtual machine"];
+                            model: ["Complete virtual machine", "Configuration only, without disks"];
                             current-index <=> root.kind-index;
                             enabled: !root.busy;
                         }
-                        Text { text: "Destination directory"; color: Palette.foreground; }
+                        Text { text: "Folder"; color: Palette.foreground; }
                         HorizontalLayout {
                             spacing: 8px;
                             LineEdit {
@@ -98,44 +104,69 @@ export component ExportWindow inherits Window {
                                 clicked => { root.browse-destination(); }
                             }
                         }
-                        Text { text: "Disk conversion"; color: Palette.foreground; }
-                        ComboBox {
-                            model: ["Keep original format", "Convert to qcow2", "Convert to raw"];
-                            current-index <=> root.convert-index;
-                            enabled: !root.busy && root.kind-index == 1;
-                        }
-                        MutedText { text: "Paths of the disks to include, separated by commas. Leave empty to include every disk. Disks you leave out are removed from the exported definition. The disk the machine boots from is always required."; }
-                        LineEdit {
-                            text <=> root.selected-disks;
-                            enabled: !root.busy && root.kind-index == 1;
-                        }
-                        for entry in root.disk-entries: DetailRow {
-                            label: entry.label;
-                            value: entry.value;
+                        if root.kind-index == 0: VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Disks"; color: Palette.foreground; }
+                            for disk[index] in root.disks: VerticalLayout {
+                                CheckBox {
+                                    text: disk.label;
+                                    checked: disk.included;
+                                    enabled: !root.busy;
+                                    toggled => { root.disk-toggled(index, self.checked); }
+                                }
+                                MutedText { text: disk.path; }
+                            }
+                            MutedText { text: "Installation media are left out unless you select them. A disk that you leave out is removed from the exported configuration. The disk that the machine starts from is always needed."; }
+                            Text { text: "Disk format"; color: Palette.foreground; }
+                            ComboBox {
+                                model: ["Keep the original format (fastest)", "Convert to qcow2", "Convert to raw"];
+                                current-index <=> root.convert-index;
+                                enabled: !root.busy;
+                            }
                         }
                     }
                 }
             }
         }
 
-        CheckBox {
-            text: "I confirm this export writes new files and does not modify the source virtual machine.";
-            checked <=> root.confirmed;
-            enabled: !root.busy;
-        }
-
-        MutedText {
-            text: root.busy
-                ? ("Progress: " + root.progress + "% — " + root.status-text)
-                : root.status-text;
-        }
-
         if root.warning-text != "": Text {
             text: root.warning-text;
             color: Palette.foreground;
-            font-weight: 600;
             wrap: word-wrap;
         }
+
+        if root.asking-discard: Panel {
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Text {
+                    text: "Delete the files that the unfinished export copied? The original stays unchanged.";
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Keep";
+                    clicked => { root.asking-discard = false; }
+                }
+                Button {
+                    text: "Delete";
+                    clicked => {
+                        root.asking-discard = false;
+                        root.discard-requested();
+                    }
+                }
+            }
+        }
+
+        if root.busy: VerticalLayout {
+            spacing: 6px;
+            ProgressIndicator { progress: root.progress / 100; }
+            MutedText { text: root.status-text + (root.progress > 0 ? "  ·  " + root.progress + "%" : ""); }
+        }
+
+        if !root.busy && root.status-text != "": MutedText { text: root.status-text; }
 
         if root.error-text != "": Text {
             text: root.error-text;
@@ -145,20 +176,23 @@ export component ExportWindow inherits Window {
 
         HorizontalLayout {
             spacing: 8px;
+            if root.resumable && !root.busy: Button {
+                text: "Discard unfinished export…";
+                clicked => { root.asking-discard = true; }
+            }
             Rectangle { horizontal-stretch: 1; }
-            Button {
+            if root.busy: Button {
+                text: "Cancel";
+                clicked => { root.cancel-requested(); }
+            }
+            if !root.busy: Button {
                 text: "Close";
-                enabled: !root.busy;
                 clicked => { root.close-requested(); }
             }
             Button {
-                text: "Cancel";
-                enabled: root.busy;
-                clicked => { root.cancel-requested(); }
-            }
-            Button {
-                text: "Export";
-                enabled: !root.busy && root.confirmed;
+                primary: true;
+                text: root.resumable && root.kind-index == 0 ? "Continue export" : "Export";
+                enabled: !root.busy;
                 clicked => { root.export-requested(); }
             }
         }

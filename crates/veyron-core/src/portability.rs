@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
+use crate::gpu::restore::PassthroughRecord;
 use crate::ids::VmId;
 use crate::vm::config::DiskFormat;
 use crate::vm::create::validate_machine_name;
@@ -59,6 +60,8 @@ pub enum ImportSourceKind {
     DomainXml,
     DiskImage,
     Package,
+    /// A packed export package. It is unpacked before it can be reviewed.
+    Archive,
 }
 
 impl ImportSourceKind {
@@ -67,6 +70,7 @@ impl ImportSourceKind {
             Self::DomainXml => "domain XML",
             Self::DiskImage => "disk image",
             Self::Package => "export package",
+            Self::Archive => "packed export package",
         }
     }
 }
@@ -81,6 +85,8 @@ pub struct ImportDiskReview {
     pub dest_format: DiskFormat,
     pub convert: bool,
     pub capacity_bytes: u64,
+    /// An earlier attempt already put it in place.
+    pub done: bool,
 }
 
 /// A duplicate or destination conflict found before import.
@@ -104,15 +110,26 @@ pub struct ImportReview {
     pub memory_mib: u32,
     pub disks: Vec<ImportDiskReview>,
     pub mac_addresses: Vec<String>,
-    pub gpu_metadata: String,
+    /// Folder that receives the disks. Empty when they stay in place.
+    pub destination: String,
+    /// Steps that an earlier attempt finished. They are not done again.
+    pub completed: Vec<String>,
+    /// What is different or created anew on this computer.
+    pub changes: Vec<String>,
     pub warnings: Vec<String>,
     pub conflicts: Vec<ImportConflict>,
+    /// Why the import cannot work, apart from conflicts.
+    pub problems: Vec<String>,
+    /// PCI devices of the original machine. They are not in `sanitized_xml`.
+    pub passthrough: Vec<PassthroughRecord>,
+    /// What happens about the GPU.
+    pub gpu_plan: String,
     pub sanitized_xml: String,
 }
 
 impl ImportReview {
     pub fn can_import(&self) -> bool {
-        self.conflicts.is_empty()
+        self.conflicts.is_empty() && self.problems.is_empty()
     }
 
     pub fn review_entries(&self) -> Vec<(String, String)> {
@@ -135,8 +152,13 @@ impl ImportReview {
                     self.mac_addresses.join(", ")
                 },
             ),
-            ("GPU metadata".into(), self.gpu_metadata.clone()),
         ];
+        if !self.passthrough.is_empty() {
+            entries.push(("GPU".into(), self.gpu_plan.clone()));
+        }
+        if !self.destination.is_empty() {
+            entries.push(("Destination".into(), self.destination.clone()));
+        }
         for (index, disk) in self.disks.iter().enumerate() {
             entries.push((
                 format!("Disk {}", index + 1),
@@ -150,16 +172,29 @@ impl ImportReview {
                         DiskFormat::Raw => "raw",
                         DiskFormat::Iso => "iso",
                     },
-                    if disk.convert {
+                    if disk.done {
+                        " · already done"
+                    } else if disk.convert {
                         " · convert"
+                    } else if disk.source_path == disk.dest_path {
+                        " · used in place"
                     } else {
                         " · copy"
                     }
                 ),
             ));
         }
+        for step in &self.completed {
+            entries.push(("Already done".into(), step.clone()));
+        }
+        for change in &self.changes {
+            entries.push(("Adjusted".into(), change.clone()));
+        }
         for warning in &self.warnings {
-            entries.push(("Warning".into(), warning.clone()));
+            entries.push(("Note".into(), warning.clone()));
+        }
+        for problem in &self.problems {
+            entries.push(("Problem".into(), problem.clone()));
         }
         for conflict in &self.conflicts {
             entries.push((
@@ -183,6 +218,8 @@ pub struct ImportInspectRequest {
     pub destination_dir: String,
     pub dest_format: DiskFormat,
     pub copy_disks: bool,
+    /// Always assign a new UUID and MAC addresses. Otherwise the original ones
+    /// are kept unless another machine already uses them.
     pub generate_new_identity: bool,
 }
 
@@ -232,6 +269,8 @@ impl ImportRequest {
 pub struct ImportOutcome {
     pub summary: VmSummary,
     pub disk_paths: Vec<String>,
+    /// What the import checked, changed, and left for the user.
+    pub notes: Vec<String>,
 }
 
 /// What to export from a virtual machine.
@@ -265,6 +304,8 @@ pub struct ExportRequest {
     pub kind: ExportKind,
     pub disks: Vec<ExportDiskChoice>,
     pub convert_format: Option<DiskFormat>,
+    /// Assigned PCI devices, filled in from the host's hardware.
+    pub passthrough: Vec<PassthroughRecord>,
     pub confirmed: bool,
 }
 
@@ -298,6 +339,8 @@ pub struct ExportOutcome {
     pub files: Vec<String>,
     /// What the export leaves out or still expects from the target host.
     pub warnings: Vec<String>,
+    /// What was checked before the export counted as complete.
+    pub checked: String,
 }
 
 /// Progress reported by a long-running import or export.
@@ -458,11 +501,22 @@ pub fn validate_new_file(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// The path of a packed export without its archive extension.
+pub fn archive_stem(path: &str) -> Option<&str> {
+    [".tar.gz", ".tgz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tar"]
+        .iter()
+        .find_map(|extension| path.strip_suffix(extension))
+        .filter(|stem| !stem.is_empty() && !stem.ends_with('/'))
+}
+
 pub fn detect_source_kind(path: &str) -> Result<ImportSourceKind> {
     validate_import_source(path)?;
     let source = Path::new(path);
     if source.is_dir() {
         return Ok(ImportSourceKind::Package);
+    }
+    if archive_stem(path).is_some() {
+        return Ok(ImportSourceKind::Archive);
     }
     let name = source
         .file_name()
@@ -512,6 +566,7 @@ mod tests {
                 include: false,
             }],
             convert_format: None,
+            passthrough: Vec::new(),
             confirmed: true,
         };
         assert!(matches!(request.validate(), Err(Error::InvalidConfig(_))));
@@ -528,6 +583,14 @@ mod tests {
     fn relative_paths_are_rejected() {
         assert!(validate_import_source("guest.xml").is_err());
         assert!(validate_destination_dir("exports").is_err());
+    }
+
+    #[test]
+    fn packed_exports_are_recognized_by_their_name() {
+        assert_eq!(archive_stem("/a/vm-export.tar.gz"), Some("/a/vm-export"));
+        assert_eq!(archive_stem("/a/vm.tgz"), Some("/a/vm"));
+        assert_eq!(archive_stem("/a/.tar"), None);
+        assert_eq!(archive_stem("/a/vm.qcow2"), None);
     }
 
     #[test]

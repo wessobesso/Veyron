@@ -201,6 +201,10 @@ impl VmManager for DisconnectedHypervisor {
         self.not_ready("get_network")
     }
 
+    fn repair_network(&self, _name: &str) -> Result<veyron_core::network::VirtualNetworkSummary> {
+        self.not_ready("repair_network")
+    }
+
     fn list_host_bridges(&self) -> Result<Vec<veyron_core::network::HostBridge>> {
         self.not_ready("list_host_bridges")
     }
@@ -330,6 +334,18 @@ impl VmManager for DisconnectedHypervisor {
         _control: &dyn veyron_core::portability::OperationControl,
     ) -> Result<veyron_core::portability::ExportOutcome> {
         self.not_ready("export_vm")
+    }
+
+    fn unpack_import(
+        &self,
+        _archive: &str,
+        _control: &dyn veyron_core::portability::OperationControl,
+    ) -> Result<String> {
+        self.not_ready("unpack_import")
+    }
+
+    fn discard_unfinished(&self, _folder: &str) -> Result<()> {
+        self.not_ready("discard_unfinished")
     }
 
     fn read_domain_xml(&self, _id: &VmId) -> Result<String> {

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -7,7 +8,7 @@ use veyron_core::automation::{vm_automation, AutomationStore, VmAutomation};
 use veyron_core::error::Error;
 use veyron_core::ids::VmId;
 use veyron_core::portability::{
-    ExportDiskChoice, ExportKind, ExportRequest, ImportInspectRequest, ImportRequest,
+    ExportDiskChoice, ExportKind, ExportRequest, ImportInspectRequest, ImportRequest, ImportReview,
     OperationControl, SharedControl,
 };
 use veyron_core::template::{
@@ -21,8 +22,8 @@ use crate::file_dialog::{browse, Pick};
 use crate::session::error_message;
 use crate::state_lock::StateGuard;
 use crate::{
-    AppWindow, DetailEntry, ExportWindow, ImportWindow, PreferencesWindow, SettingsWindow,
-    TemplatesWindow,
+    AppWindow, DetailEntry, ExportDiskItem, ExportWindow, ImportWindow, PreferencesWindow,
+    SettingsWindow, TemplatesWindow,
 };
 
 pub struct PortabilityState {
@@ -37,7 +38,8 @@ pub struct PortabilityState {
     pub import_new_identity: bool,
     pub import_review: Vec<(String, String)>,
     pub import_can_import: bool,
-    pub import_confirmed: bool,
+    /// Folder of an earlier attempt that finished some disks.
+    pub import_unfinished: Option<String>,
     pub import_busy: bool,
     pub import_progress: i32,
     pub import_status: String,
@@ -48,10 +50,7 @@ pub struct PortabilityState {
     pub export_kind_index: i32,
     pub export_destination: String,
     pub export_convert_index: i32,
-    pub export_disks: Vec<(String, String)>,
-    pub export_disk_paths: Vec<String>,
-    pub export_selected_disks: String,
-    pub export_confirmed: bool,
+    pub export_disks: Vec<ExportDiskItem>,
     pub export_busy: bool,
     pub export_progress: i32,
     pub export_status: String,
@@ -94,10 +93,10 @@ impl Default for PortabilityState {
             import_destination: String::new(),
             import_format_index: 0,
             import_copy_disks: true,
-            import_new_identity: true,
+            import_new_identity: false,
             import_review: Vec::new(),
             import_can_import: false,
-            import_confirmed: false,
+            import_unfinished: None,
             import_busy: false,
             import_progress: 0,
             import_status: String::new(),
@@ -108,9 +107,6 @@ impl Default for PortabilityState {
             export_destination: String::new(),
             export_convert_index: 0,
             export_disks: Vec::new(),
-            export_disk_paths: Vec::new(),
-            export_selected_disks: String::new(),
-            export_confirmed: false,
             export_busy: false,
             export_progress: 0,
             export_status: String::new(),
@@ -176,7 +172,7 @@ pub fn refresh_import(window: &ImportWindow, state: &PortabilityState, theme: i3
     window.set_generate_new_identity(state.import_new_identity);
     window.set_review_entries(detail_model(state.import_review.clone()));
     window.set_can_import(state.import_can_import);
-    window.set_confirmed(state.import_confirmed);
+    window.set_resumable(state.import_unfinished.is_some());
     window.set_busy(state.import_busy);
     window.set_progress(state.import_progress);
     window.set_status_text(state.import_status.as_str().into());
@@ -193,9 +189,8 @@ pub fn refresh_export(window: &ExportWindow, state: &PortabilityState, theme: i3
     window.set_kind_index(state.export_kind_index);
     window.set_destination(state.export_destination.as_str().into());
     window.set_convert_index(state.export_convert_index);
-    window.set_disk_entries(detail_model(state.export_disks.clone()));
-    window.set_selected_disks(state.export_selected_disks.as_str().into());
-    window.set_confirmed(state.export_confirmed);
+    window.set_disks(ModelRc::new(VecModel::from(state.export_disks.clone())));
+    window.set_resumable(unfinished_export(state).is_some());
     window.set_busy(state.export_busy);
     window.set_progress(state.export_progress);
     window.set_status_text(state.export_status.as_str().into());
@@ -424,7 +419,10 @@ fn poll_import(window: slint::Weak<ImportWindow>, control: SharedControl) {
             move || {
                 if let Some(window) = window.upgrade() {
                     window.set_progress(i32::from(snapshot.percent));
-                    window.set_status_text(snapshot.message.as_str().into());
+                    // Nothing is reported until the first step begins.
+                    if !snapshot.message.is_empty() {
+                        window.set_status_text(snapshot.message.as_str().into());
+                    }
                 }
             }
         });
@@ -445,7 +443,10 @@ fn poll_export(window: slint::Weak<ExportWindow>, control: SharedControl) {
             move || {
                 if let Some(window) = window.upgrade() {
                     window.set_progress(i32::from(snapshot.percent));
-                    window.set_status_text(snapshot.message.as_str().into());
+                    // Nothing is reported until the first step begins.
+                    if !snapshot.message.is_empty() {
+                        window.set_status_text(snapshot.message.as_str().into());
+                    }
                 }
             }
         });
@@ -603,6 +604,25 @@ pub fn bind_portability_windows(
             });
         }
     });
+    import.on_browse_package({
+        let import_weak = import_weak.clone();
+        move || {
+            let import_weak = import_weak.clone();
+            browse(Pick::Folder, move |picked| {
+                let Some(window) = import_weak.upgrade() else {
+                    return;
+                };
+                match picked {
+                    Ok(Some(path)) => {
+                        window.set_source_path(path.into());
+                        window.set_error_text("".into());
+                    }
+                    Ok(None) => {}
+                    Err(error) => window.set_error_text(error.into()),
+                }
+            });
+        }
+    });
     import.on_browse_destination({
         let import_weak = import_weak.clone();
         move || {
@@ -614,6 +634,7 @@ pub fn bind_portability_windows(
                 match picked {
                     Ok(Some(path)) => {
                         window.set_destination_dir(path.into());
+                        window.set_outdated(true);
                         window.set_error_text("".into());
                     }
                     Ok(None) => {}
@@ -631,109 +652,87 @@ pub fn bind_portability_windows(
             let Some(window) = import_weak.upgrade() else {
                 return;
             };
-            {
+            let (_, _, uri, theme) = selection();
+            let control = SharedControl::new();
+            let (source, first) = {
                 let mut ui = lock_portability(&state);
-                ui.import_source = window.get_source_path().to_string();
-                ui.import_name = window.get_vm_name().to_string();
-                ui.import_pool_index = window.get_pool_index();
-                ui.import_destination = window.get_destination_dir().to_string();
-                ui.import_format_index = window.get_dest_format_index();
-                ui.import_copy_disks = window.get_copy_disks();
-                ui.import_new_identity = window.get_generate_new_identity();
-                ui.import_error.clear();
-                if ui.import_step == 0 {
-                    if ui.import_source.trim().is_empty() {
-                        ui.import_error = "Choose an import source path.".into();
-                    } else {
-                        ui.import_busy = true;
-                        ui.import_status = "Loading storage pools…".into();
-                    }
-                    let (_, _, uri, theme) = selection();
-                    refresh_import(&window, &ui, theme, &uri);
-                    if ui.import_error.is_empty() {
-                        let state = Arc::clone(&state);
-                        let runtime = Arc::clone(&runtime);
-                        let import_weak = import_weak.clone();
-                        let selection = Arc::clone(&selection);
-                        thread::spawn(move || {
-                            let (_, _, uri, _) = selection();
-                            let result = runtime
-                                .connect_hypervisor(&uri)
-                                .and_then(|_| runtime.list_storage_pools());
-                            let _ = slint::invoke_from_event_loop(move || {
-                                let mut ui = lock_portability(&state);
-                                ui.import_busy = false;
-                                match result {
-                                    Ok(pools) => {
-                                        ui.import_pools =
-                                            pools.into_iter().map(|pool| pool.name).collect();
-                                        ui.import_step = 1;
-                                        ui.import_status =
-                                            "Choose storage and review the imported configuration."
-                                                .into();
-                                    }
-                                    Err(error) => ui.import_error = error_message(&error),
-                                }
-                                if let Some(window) = import_weak.upgrade() {
-                                    let (_, _, uri, theme) = selection();
-                                    refresh_import(&window, &ui, theme, &uri);
-                                }
-                            });
-                        });
-                    }
+                if ui.import_busy {
                     return;
                 }
-            }
-            {
-                let mut ui = lock_portability(&state);
+                ui.import_error.clear();
+                let source = window.get_source_path().trim().to_string();
+                let first = ui.import_step == 0;
+                if first && ui.import_source != source {
+                    // The options belong to the source they were chosen for.
+                    ui.import_name.clear();
+                    ui.import_destination.clear();
+                }
+                ui.import_source.clone_from(&source);
+                if !first {
+                    read_import_options(&window, &mut ui);
+                }
+                if source.is_empty() {
+                    ui.import_error = "Choose what to import first.".into();
+                    refresh_import(&window, &ui, theme, &uri);
+                    return;
+                }
                 ui.import_busy = true;
-                ui.import_status = "Validating the import source…".into();
-                let (_, _, uri, theme) = selection();
+                ui.import_progress = 0;
+                ui.import_status = "Checking the import source…".into();
+                ui.import_control = Some(control.clone());
                 refresh_import(&window, &ui, theme, &uri);
-            }
+                (source, first)
+            };
+            poll_import(import_weak.clone(), control.clone());
             let state = Arc::clone(&state);
             let runtime = Arc::clone(&runtime);
             let import_weak = import_weak.clone();
-            let selection = Arc::clone(&selection);
             thread::spawn(move || {
-                let request = inspect_request(&lock_portability(&state));
-                let (_, _, uri, _) = selection();
-                let result = runtime
-                    .connect_hypervisor(&uri)
-                    .and_then(|_| runtime.inspect_import(request));
+                let result = runtime.connect_hypervisor(&uri).and_then(|_| {
+                    // A packed export becomes the folder it was made from.
+                    let source = if veyron_core::portability::archive_stem(&source).is_some() {
+                        runtime.unpack_import(&source, &control)?
+                    } else {
+                        source
+                    };
+                    let pools: Vec<String> = runtime
+                        .list_storage_pools()?
+                        .into_iter()
+                        .map(|pool| pool.name)
+                        .collect();
+                    let request = {
+                        let mut ui = lock_portability(&state);
+                        ui.import_source = source;
+                        if first {
+                            ui.import_pool_index = default_pool(&pools);
+                        }
+                        ui.import_pools = pools;
+                        inspect_request(&ui)
+                    };
+                    runtime.inspect_import(request)
+                });
+                finish_progress(&control, result.as_ref().err());
                 let _ = slint::invoke_from_event_loop(move || {
                     let mut ui = lock_portability(&state);
                     ui.import_busy = false;
+                    ui.import_control = None;
                     match result {
                         Ok(review) => {
-                            ui.import_name = review.name.clone();
-                            ui.import_can_import = review.can_import();
-                            ui.import_review = review.review_entries();
-                            ui.import_step = 2;
-                            ui.import_status = if review.can_import() {
-                                "Review the imported configuration, then confirm.".into()
-                            } else {
-                                "Go back to resolve the conflicts before importing.".into()
-                            };
-                            ui.import_error = review
-                                .conflicts
-                                .iter()
-                                .map(|conflict| {
-                                    format!(
-                                        "Conflict: {} {} is already used by {}.",
-                                        conflict.kind, conflict.value, conflict.existing
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
+                            show_review(&mut ui, &review);
+                            if let Some(window) = import_weak.upgrade() {
+                                window.set_outdated(false);
+                                // The options are where a problem is solved.
+                                if !review.can_import() {
+                                    window.set_show_options(true);
+                                }
+                            }
                         }
                         Err(error) => {
-                            ui.import_status.clear();
-                            ui.import_error = error_message(&error);
+                            (ui.import_status, ui.import_error) =
+                                failure_texts(&error, "The source cannot be imported.");
                         }
                     }
                     if let Some(window) = import_weak.upgrade() {
-                        let (_, _, uri, theme) = selection();
                         refresh_import(&window, &ui, theme, &uri);
                     }
                 });
@@ -751,15 +750,11 @@ pub fn bind_portability_windows(
             let Some(window) = import_weak.upgrade() else {
                 return;
             };
+            let (_, _, uri, theme) = selection();
             let control = SharedControl::new();
-            {
+            let inspect = {
                 let mut ui = lock_portability(&state);
-                ui.import_confirmed = window.get_confirmed();
-                if !ui.import_confirmed {
-                    ui.import_error =
-                        "Confirm the import before defining the virtual machine.".into();
-                    let (_, _, uri, theme) = selection();
-                    refresh_import(&window, &ui, theme, &uri);
+                if ui.import_busy {
                     return;
                 }
                 ui.import_busy = true;
@@ -767,9 +762,9 @@ pub fn bind_portability_windows(
                 ui.import_status = "Importing…".into();
                 ui.import_error.clear();
                 ui.import_control = Some(control.clone());
-                let (_, _, uri, theme) = selection();
                 refresh_import(&window, &ui, theme, &uri);
-            }
+                inspect_request(&ui)
+            };
             poll_import(import_weak.clone(), control.clone());
             let operation = activity.begin("Import", window.get_source_path().as_str());
             operation.cancel_with({
@@ -779,60 +774,114 @@ pub fn bind_portability_windows(
             let state = Arc::clone(&state);
             let runtime = Arc::clone(&runtime);
             let import_weak = import_weak.clone();
-            let selection = Arc::clone(&selection);
             let refresh_inventory = Arc::clone(&refresh_inventory);
             thread::spawn(move || {
+                // The button below the reviewed plan is the confirmation.
                 let request = ImportRequest {
-                    inspect: inspect_request(&lock_portability(&state)),
+                    inspect: inspect.clone(),
                     confirmed: true,
                 };
-                let (_, _, uri, _) = selection();
                 let result = runtime
                     .connect_hypervisor(&uri)
                     .and_then(|_| runtime.import_vm(request, &control));
                 match &result {
-                    Ok(outcome) => {
-                        operation.succeed(&format!("{} was imported.", outcome.summary.name));
-                    }
+                    Ok(outcome) => operation.succeed(&format!(
+                        "{} was imported and checked. {}",
+                        outcome.summary.name,
+                        outcome.notes.join(" ")
+                    )),
                     Err(error) => operation.record_error(error),
                 }
-                control.report(veyron_core::portability::OperationProgress {
-                    stage: "done".into(),
-                    message: match &result {
-                        Ok(_) => "Import completed.".into(),
-                        Err(error) => error_message(error),
-                    },
-                    percent: if result.is_ok() { 100 } else { 0 },
-                    finished: true,
-                    error: result.as_ref().err().map(error_message),
-                });
+                finish_progress(&control, result.as_ref().err());
+                // Show what is already done, so that the next attempt is clear.
+                let review = result
+                    .is_err()
+                    .then(|| runtime.inspect_import(inspect).ok())
+                    .flatten();
                 let _ = slint::invoke_from_event_loop(move || {
                     let mut ui = lock_portability(&state);
                     ui.import_busy = false;
                     ui.import_control = None;
                     match result {
                         Ok(outcome) => {
+                            ui.import_step = 2;
+                            ui.import_progress = 100;
+                            ui.import_unfinished = None;
+                            ui.import_can_import = false;
                             ui.import_status = format!(
-                                "Imported {} as a powered-off virtual machine.",
+                                "{} is ready. It is powered off; start it from the main window.",
                                 outcome.summary.name
                             );
-                            ui.import_progress = 100;
-                            ui.import_error.clear();
-                            ui.import_confirmed = false;
-                            ui.import_can_import = false;
+                            ui.import_review = outcome
+                                .disk_paths
+                                .iter()
+                                .map(|path| ("Disk".into(), path.clone()))
+                                .chain(outcome.notes.into_iter().map(|note| ("Note".into(), note)))
+                                .collect();
                         }
                         Err(error) => {
+                            if let Some(review) = review {
+                                show_review(&mut ui, &review);
+                            }
                             (ui.import_status, ui.import_error) =
                                 failure_texts(&error, "The import did not complete.");
                         }
                     }
                     if let Some(window) = import_weak.upgrade() {
-                        let (_, _, uri, theme) = selection();
                         refresh_import(&window, &ui, theme, &uri);
                     }
                     // Refreshing reads this state again.
                     drop(ui);
                     refresh_inventory();
+                });
+            });
+        }
+    });
+    import.on_discard_requested({
+        let import_weak = import_weak.clone();
+        let state = Arc::clone(&state);
+        let runtime = Arc::clone(&runtime);
+        let selection = Arc::clone(&selection);
+        move || {
+            let Some(window) = import_weak.upgrade() else {
+                return;
+            };
+            let (_, _, uri, theme) = selection();
+            let (folder, inspect) = {
+                let mut ui = lock_portability(&state);
+                let Some(folder) = ui.import_unfinished.clone().filter(|_| !ui.import_busy) else {
+                    return;
+                };
+                ui.import_busy = true;
+                ui.import_progress = 0;
+                ui.import_status = "Deleting the copied files…".into();
+                refresh_import(&window, &ui, theme, &uri);
+                (folder, inspect_request(&ui))
+            };
+            let state = Arc::clone(&state);
+            let runtime = Arc::clone(&runtime);
+            let import_weak = import_weak.clone();
+            thread::spawn(move || {
+                let result = runtime
+                    .connect_hypervisor(&uri)
+                    .and_then(|_| runtime.discard_unfinished(&folder))
+                    .and_then(|()| runtime.inspect_import(inspect));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let mut ui = lock_portability(&state);
+                    ui.import_busy = false;
+                    match result {
+                        Ok(review) => {
+                            show_review(&mut ui, &review);
+                            ui.import_status = "The copied files were deleted.".into();
+                        }
+                        Err(error) => {
+                            ui.import_status.clear();
+                            ui.import_error = error_message(&error);
+                        }
+                    }
+                    if let Some(window) = import_weak.upgrade() {
+                        refresh_import(&window, &ui, theme, &uri);
+                    }
                 });
             });
         }
@@ -847,16 +896,8 @@ pub fn bind_portability_windows(
                 return;
             }
             if let Some(window) = import_weak.upgrade() {
-                if ui.import_step == 1 {
-                    ui.import_name = window.get_vm_name().to_string();
-                    ui.import_pool_index = window.get_pool_index();
-                    ui.import_destination = window.get_destination_dir().to_string();
-                    ui.import_format_index = window.get_dest_format_index();
-                    ui.import_copy_disks = window.get_copy_disks();
-                    ui.import_new_identity = window.get_generate_new_identity();
-                }
-                ui.import_step -= 1;
-                ui.import_confirmed = false;
+                read_import_options(&window, &mut ui);
+                ui.import_step = 0;
                 ui.import_can_import = false;
                 ui.import_error.clear();
                 ui.import_status.clear();
@@ -922,13 +963,6 @@ pub fn bind_portability_windows(
                 ui.export_kind_index = window.get_kind_index();
                 ui.export_destination = window.get_destination().to_string();
                 ui.export_convert_index = window.get_convert_index();
-                ui.export_selected_disks = window.get_selected_disks().to_string();
-                ui.export_confirmed = window.get_confirmed();
-                if !ui.export_confirmed {
-                    ui.export_error = "Confirm the export before writing files.".into();
-                    refresh_export(&window, &ui, theme);
-                    return;
-                }
                 ui.export_busy = true;
                 ui.export_progress = 0;
                 ui.export_status = "Exporting…".into();
@@ -948,53 +982,33 @@ pub fn bind_portability_windows(
             let export_weak = export_weak.clone();
             let selection = Arc::clone(&selection);
             thread::spawn(move || {
-                let (kind_index, destination, convert_index, selected, paths) = {
+                let request = {
                     let ui = lock_portability(&state);
-                    (
-                        ui.export_kind_index,
-                        ui.export_destination.clone(),
-                        ui.export_convert_index,
-                        ui.export_selected_disks.clone(),
-                        ui.export_disk_paths.clone(),
-                    )
+                    ExportRequest {
+                        vm_id: VmId::new(id),
+                        destination: ui.export_destination.clone(),
+                        kind: export_kind(ui.export_kind_index),
+                        disks: ui
+                            .export_disks
+                            .iter()
+                            .map(|disk| ExportDiskChoice {
+                                path: disk.path.to_string(),
+                                include: disk.included,
+                            })
+                            .collect(),
+                        convert_format: match ui.export_convert_index {
+                            1 => Some(DiskFormat::Qcow2),
+                            2 => Some(DiskFormat::Raw),
+                            _ => None,
+                        },
+                        passthrough: Vec::new(),
+                        // The window explains the export, and the button starts it.
+                        confirmed: true,
+                    }
                 };
-                let selected_paths = export_paths(&selected);
-                let unknown = selected_paths
-                    .iter()
-                    .find(|path| !paths.contains(path))
-                    .cloned();
-                let disks = paths
-                    .into_iter()
-                    .map(|path| ExportDiskChoice {
-                        include: selected_paths.is_empty()
-                            || selected_paths.iter().any(|item| item == &path),
-                        path,
-                    })
-                    .collect();
-                let request = ExportRequest {
-                    vm_id: VmId::new(id),
-                    destination,
-                    kind: if kind_index == 1 {
-                        ExportKind::Complete
-                    } else {
-                        ExportKind::Definition
-                    },
-                    disks,
-                    convert_format: match convert_index {
-                        1 => Some(DiskFormat::Qcow2),
-                        2 => Some(DiskFormat::Raw),
-                        _ => None,
-                    },
-                    confirmed: true,
-                };
-                let result = match unknown {
-                    Some(path) if kind_index == 1 => Err(Error::InvalidConfig(format!(
-                        "{path} is not a disk of this virtual machine"
-                    ))),
-                    _ => runtime
-                        .connect_hypervisor(&uri)
-                        .and_then(|_| runtime.export_vm(request, &control)),
-                };
+                let result = runtime
+                    .connect_hypervisor(&uri)
+                    .and_then(|_| runtime.export_vm(request, &control));
                 match &result {
                     Ok(outcome) if outcome.warnings.is_empty() => {
                         operation.succeed(&format!("Exported {name} to {}.", outcome.package_path));
@@ -1006,27 +1020,20 @@ pub fn bind_portability_windows(
                     )),
                     Err(error) => operation.record_error(error),
                 }
-                control.report(veyron_core::portability::OperationProgress {
-                    stage: "done".into(),
-                    message: match &result {
-                        Ok(outcome) => format!("Exported to {}.", outcome.package_path),
-                        Err(error) => error_message(error),
-                    },
-                    percent: if result.is_ok() { 100 } else { 0 },
-                    finished: true,
-                    error: result.as_ref().err().map(error_message),
-                });
+                finish_progress(&control, result.as_ref().err());
                 let _ = slint::invoke_from_event_loop(move || {
                     let mut ui = lock_portability(&state);
                     ui.export_busy = false;
                     ui.export_control = None;
                     match result {
                         Ok(outcome) => {
-                            ui.export_status = format!("Exported to {}.", outcome.package_path);
+                            ui.export_status = format!(
+                                "Exported to {}. {}",
+                                outcome.package_path, outcome.checked
+                            );
                             ui.export_progress = 100;
                             ui.export_error.clear();
                             ui.export_warning = outcome.warnings.join("\n");
-                            ui.export_confirmed = false;
                         }
                         Err(error) => {
                             (ui.export_status, ui.export_error) =
@@ -1035,6 +1042,64 @@ pub fn bind_portability_windows(
                     }
                     if let Some(window) = export_weak.upgrade() {
                         refresh_export(&window, &ui, selection().3);
+                    }
+                });
+            });
+        }
+    });
+    export.on_disk_toggled({
+        let state = Arc::clone(&state);
+        move |index, included| {
+            if let Some(disk) = lock_portability(&state)
+                .export_disks
+                .get_mut(index.max(0) as usize)
+            {
+                disk.included = included;
+            }
+        }
+    });
+    export.on_discard_requested({
+        let export_weak = export_weak.clone();
+        let state = Arc::clone(&state);
+        let runtime = Arc::clone(&runtime);
+        let selection = Arc::clone(&selection);
+        move || {
+            let Some(window) = export_weak.upgrade() else {
+                return;
+            };
+            let theme = selection().3;
+            let (folder, uri) = {
+                let mut ui = lock_portability(&state);
+                let (Some(folder), Some((_, _, uri)), false) = (
+                    unfinished_export(&ui),
+                    ui.export_source.clone(),
+                    ui.export_busy,
+                ) else {
+                    return;
+                };
+                ui.export_busy = true;
+                ui.export_progress = 0;
+                ui.export_status = "Deleting the unfinished export…".into();
+                refresh_export(&window, &ui, theme);
+                (folder, uri)
+            };
+            let state = Arc::clone(&state);
+            let runtime = Arc::clone(&runtime);
+            let export_weak = export_weak.clone();
+            thread::spawn(move || {
+                let result = runtime
+                    .connect_hypervisor(&uri)
+                    .and_then(|_| runtime.discard_unfinished(&folder));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let mut ui = lock_portability(&state);
+                    ui.export_busy = false;
+                    ui.export_error = result.as_ref().err().map(error_message).unwrap_or_default();
+                    ui.export_status = match result {
+                        Ok(()) => "The unfinished export was deleted.".into(),
+                        Err(_) => String::new(),
+                    };
+                    if let Some(window) = export_weak.upgrade() {
+                        refresh_export(&window, &ui, theme);
                     }
                 });
             });
@@ -1496,11 +1561,13 @@ pub fn open_import(
         if !ui.import_busy {
             ui.import_step = 0;
             ui.import_progress = 0;
-            ui.import_confirmed = false;
             ui.import_review.clear();
             ui.import_can_import = false;
+            ui.import_unfinished = None;
             ui.import_error.clear();
-            ui.import_status = "Choose a domain XML file, disk image, or export package.".into();
+            ui.import_status.clear();
+            window.set_show_options(false);
+            window.set_asking_discard(false);
         }
     }
     refresh_import(window, &lock_portability(state), theme, uri);
@@ -1521,12 +1588,13 @@ pub fn open_export(
         let mut ui = lock_portability(state);
         if !ui.export_busy {
             ui.export_source = Some(source.clone());
-            ui.export_confirmed = false;
             ui.export_error.clear();
             ui.export_warning.clear();
             ui.export_disks.clear();
-            ui.export_disk_paths.clear();
-            ui.export_selected_disks.clear();
+            if ui.export_destination.trim().is_empty() {
+                ui.export_destination = default_export_folder();
+            }
+            window.set_asking_discard(false);
             ui.export_busy = true;
             ui.export_progress = 0;
             ui.export_status = "Loading virtual disks…".into();
@@ -1555,25 +1623,21 @@ fn load_export_disks(
         let _ = slint::invoke_from_event_loop(move || {
             let mut ui = lock_portability(&state);
             ui.export_busy = false;
-            ui.export_status =
-                "Choose a destination. Existing export files are never overwritten.".into();
+            ui.export_status = "Existing exports are never overwritten.".into();
             match disks {
                 Ok(inventory) => {
-                    let disks = || {
-                        inventory
-                            .disks
-                            .iter()
-                            .chain(inventory.optical.iter())
-                            .filter(|disk| !disk.path.is_empty())
-                    };
-                    ui.export_disk_paths = disks().map(|disk| disk.path.clone()).collect();
-                    ui.export_disks = disks()
-                        .map(|disk| {
-                            (
-                                format!("{} · {}", disk.device, disk.target),
-                                disk.path.clone(),
-                            )
-                        })
+                    let row =
+                        |disk: &veyron_core::storage::VmDiskInfo, media: bool| ExportDiskItem {
+                            label: disk_label(disk, media).into(),
+                            path: disk.path.as_str().into(),
+                            included: !media,
+                        };
+                    ui.export_disks = inventory
+                        .disks
+                        .iter()
+                        .map(|disk| row(disk, false))
+                        .chain(inventory.optical.iter().map(|disk| row(disk, true)))
+                        .filter(|disk| !disk.path.is_empty() && disk.path != "unspecified")
                         .collect();
                 }
                 Err(error) => ui.export_error = error_message(&error),
@@ -1585,13 +1649,100 @@ fn load_export_disks(
     });
 }
 
-/// Split the disk filter of the export dialog into paths.
-fn export_paths(text: &str) -> Vec<String> {
-    text.split([',', '\n'])
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+fn disk_label(disk: &veyron_core::storage::VmDiskInfo, media: bool) -> String {
+    let mut label = if media {
+        format!("Installation medium in drive {} (not needed)", disk.target)
+    } else {
+        format!("Disk {}", disk.target)
+    };
+    if disk.allocation_bytes > 0 && !media {
+        label.push_str(&format!(
+            ", {} of data",
+            veyron_core::storage::format_bytes(disk.allocation_bytes)
+        ));
+    }
+    label
+}
+
+fn export_kind(index: i32) -> ExportKind {
+    if index == 1 {
+        ExportKind::Definition
+    } else {
+        ExportKind::Complete
+    }
+}
+
+/// A suggestion that the user can change. The export creates the folder.
+fn default_export_folder() -> String {
+    std::env::var("HOME")
+        .map(|home| format!("{home}/Veyron Exports"))
+        .unwrap_or_default()
+}
+
+/// The folder of an export of this machine that was interrupted.
+fn unfinished_export(state: &PortabilityState) -> Option<String> {
+    let (_, name, _) = state.export_source.as_ref()?;
+    let folder = Path::new(state.export_destination.trim()).join(format!("{name}-export.partial"));
+    folder.is_dir().then(|| folder.display().to_string())
+}
+
+/// The pool that new machines of this connection use as well.
+fn default_pool(pools: &[String]) -> i32 {
+    ["default", "veyron"]
+        .iter()
+        .find_map(|wanted| pools.iter().position(|pool| pool == wanted))
+        .unwrap_or(0) as i32
+}
+
+fn read_import_options(window: &ImportWindow, ui: &mut PortabilityState) {
+    ui.import_name = window.get_vm_name().trim().to_string();
+    ui.import_pool_index = window.get_pool_index();
+    ui.import_destination = window.get_destination_dir().trim().to_string();
+    ui.import_format_index = window.get_dest_format_index();
+    ui.import_copy_disks = window.get_copy_disks();
+    ui.import_new_identity = window.get_generate_new_identity();
+}
+
+fn show_review(ui: &mut PortabilityState, review: &ImportReview) {
+    ui.import_step = 1;
+    ui.import_name.clone_from(&review.name);
+    ui.import_can_import = review.can_import();
+    ui.import_review = review.review_entries();
+    ui.import_unfinished = (!review.completed.is_empty()).then(|| review.destination.clone());
+    ui.import_status = if !review.can_import() {
+        "Something has to be solved before the import can start.".into()
+    } else if review.completed.is_empty() {
+        "Ready to import. Nothing has been changed yet.".into()
+    } else {
+        format!(
+            "Ready to continue. {} of {} disks are already done.",
+            review.completed.len(),
+            review.disks.len()
+        )
+    };
+    ui.import_error = review
+        .conflicts
+        .iter()
+        .map(|conflict| {
+            format!(
+                "The {} {} is already used by {}.",
+                conflict.kind, conflict.value, conflict.existing
+            )
+        })
+        .chain(review.problems.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n");
+}
+
+/// Stops the thread that shows the progress. The worker shows the result.
+fn finish_progress(control: &SharedControl, error: Option<&Error>) {
+    control.report(veyron_core::portability::OperationProgress {
+        stage: "done".into(),
+        message: String::new(),
+        percent: if error.is_none() { 100 } else { 0 },
+        finished: true,
+        error: error.map(error_message),
+    });
 }
 
 pub fn open_templates(
@@ -1665,4 +1816,41 @@ fn load_template_disk_size(
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_complete_export_is_what_the_window_offers_first() {
+        let state = PortabilityState::default();
+        assert_eq!(export_kind(state.export_kind_index), ExportKind::Complete);
+        assert!(state.import_copy_disks);
+        assert!(!state.import_new_identity);
+    }
+
+    #[test]
+    fn the_usual_pool_is_the_default() {
+        let pools = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(default_pool(&pools(&["iso", "veyron", "default"])), 2);
+        assert_eq!(default_pool(&pools(&["iso", "veyron"])), 1);
+        assert_eq!(default_pool(&pools(&["iso"])), 0);
+        assert_eq!(default_pool(&[]), 0);
+    }
+
+    #[test]
+    fn only_an_interrupted_export_of_this_machine_can_continue() {
+        let folder = std::env::temp_dir().join(format!("veyron-export-ui-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("vm-export.partial")).unwrap();
+        let mut state = PortabilityState {
+            export_destination: folder.display().to_string(),
+            export_source: Some(("id".into(), "vm".into(), "test:///default".into())),
+            ..PortabilityState::default()
+        };
+        assert!(unfinished_export(&state).is_some());
+        state.export_source = Some(("id".into(), "other".into(), "test:///default".into()));
+        assert!(unfinished_export(&state).is_none());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

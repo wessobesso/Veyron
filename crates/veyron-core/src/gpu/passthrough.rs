@@ -8,6 +8,9 @@ use crate::gpu::device::{
     FunctionKind, GpuDevice, GpuInventory, GpuRole, IommuState, VfioState, VFIO_DRIVER,
 };
 use crate::ids::{PciAddress, VmId};
+use crate::integration::{
+    DynamicGpuAvailability, DynamicGpuSelection, SelectionStatus, TransferEngine,
+};
 use crate::vm::config::{Chipset, FirmwareKind};
 use crate::vm::state::VmPowerState;
 
@@ -97,12 +100,31 @@ pub struct VmPciAssignment {
 }
 
 impl VmPciAssignment {
-    /// Whether the machine can start with a GPU that DynamicGPU transfers.
-    /// Permanent passthrough of Veyron never uses DynamicGPU.
+    /// Whether the machine is meant to start with a GPU that DynamicGPU
+    /// transfers. One that Veyron saved for permanent passthrough is not, but
+    /// may still do so; see `starts_with_transfer`.
     pub fn is_switchable(&self) -> bool {
         (self.role == GpuRole::DynamicHandoff || !self.saved_by_veyron)
-            && !self.devices.is_empty()
-            && self.devices.iter().all(|device| device.in_definition)
+            && self.has_whole_definition()
+    }
+
+    /// Every device is really in the definition. A GPU for permanent
+    /// passthrough and one for runtime switching are defined in the same way;
+    /// only Veyron's note about them differs.
+    fn has_whole_definition(&self) -> bool {
+        !self.devices.is_empty() && self.devices.iter().all(|device| device.in_definition)
+    }
+
+    /// The definition has exactly the functions of this GPU, each once.
+    pub fn is_exactly(&self, gpu: &GpuDevice) -> bool {
+        let functions = gpu.passthrough_addresses();
+        self.has_whole_definition()
+            && self.devices.len() == functions.len()
+            && functions.iter().all(|function| {
+                self.devices
+                    .iter()
+                    .any(|device| device.address == *function)
+            })
     }
 
     pub fn uses(&self, gpu: &GpuDevice) -> bool {
@@ -184,20 +206,112 @@ pub struct GpuReview {
     pub host_steps: Vec<String>,
 }
 
+impl GpuReview {
+    /// The machine has the GPU already, and only Veyron's note changes.
+    pub fn adopts(&self) -> bool {
+        self.preview.is_some()
+            && self
+                .checks
+                .iter()
+                .any(|check| check.title == ALREADY_ASSIGNED)
+    }
+
+    /// Refused because there is nothing left to assign.
+    pub fn is_pointless(&self) -> bool {
+        first_blocker(&self.checks).is_some_and(|check| check.title == ALREADY_ASSIGNED)
+    }
+}
+
+const ALREADY_ASSIGNED: &str = "Already assigned";
+
+/// Whether DynamicGPU can move exactly this GPU. Its own preflight still
+/// decides about each transfer.
+pub fn can_be_switched(
+    inventory: &GpuInventory,
+    gpu: &GpuDevice,
+    dynamicgpu: &DynamicGpuAvailability,
+    selection: Option<&DynamicGpuSelection>,
+) -> bool {
+    let DynamicGpuAvailability::Connected(info) = dynamicgpu else {
+        return false;
+    };
+    let refused = selection.is_some_and(|selection| {
+        matches!(
+            selection.status,
+            SelectionStatus::Unsupported
+                | SelectionStatus::NotImplemented
+                | SelectionStatus::Experimental
+        )
+    });
+    info.simulated == inventory.simulated
+        && gpu
+            .passthrough_addresses()
+            .iter()
+            .all(|function| info.devices.contains(function))
+        && (!refused || info.engines.contains(&TransferEngine::Scripts))
+}
+
+/// Whether DynamicGPU has to bring this machine its GPU before it can start.
+///
+/// That also holds for a GPU that was saved for permanent passthrough, while
+/// the host has it: the ordinary start could only refuse. If it is bound to the
+/// passthrough driver, as permanent passthrough intends, DynamicGPU has no part
+/// in the start.
+pub fn starts_with_transfer(
+    inventory: &GpuInventory,
+    machine: &VmPciAssignment,
+    dynamicgpu: &DynamicGpuAvailability,
+    selection: Option<&DynamicGpuSelection>,
+) -> bool {
+    machine.is_switchable()
+        || inventory.gpus.iter().any(|gpu| {
+            machine.is_exactly(gpu)
+                && host_has(gpu)
+                && can_be_switched(inventory, gpu, dynamicgpu, selection)
+        })
+}
+
+/// Every function is on a driver of the host.
+fn host_has(gpu: &GpuDevice) -> bool {
+    gpu.passthrough_functions()
+        .iter()
+        .all(|function| function.driver.is_some() && !function.is_ready_for_passthrough())
+}
+
+/// How a GPU would leave the host, which decides what is in the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Departure<'a> {
+    /// Bound to the passthrough driver at boot.
+    AtBoot,
+    /// DynamicGPU moves it, and makes these processes let go of it.
+    Switched { releases: &'a [u32] },
+}
+
 /// Judge the GPU itself, independent of any virtual machine.
 pub fn check_gpu(
     inventory: &GpuInventory,
     gpu: &GpuDevice,
     assignments: &PciAssignments,
+    departure: Departure,
 ) -> Vec<Check> {
     let ready = gpu.is_ready_for_passthrough();
     let mut checks = vec![check_iommu(inventory), check_isolation(inventory, gpu)];
     checks.extend(check_functions(gpu));
     checks.push(check_display(inventory, gpu, ready));
-    checks.push(check_driver(gpu, ready));
+    checks.push(match departure {
+        Departure::Switched { .. } if host_has(gpu) => check_switched_driver(gpu),
+        _ => check_driver(gpu, ready),
+    });
     checks.push(check_vfio(inventory));
     if !ready {
-        checks.push(check_processes(inventory, gpu));
+        checks.push(check_processes(
+            inventory,
+            gpu,
+            match departure {
+                Departure::AtBoot => &[],
+                Departure::Switched { releases } => releases,
+            },
+        ));
     }
     checks.push(check_reset(gpu));
     if gpu.integrated {
@@ -251,8 +365,13 @@ pub(crate) fn check_transfer_target(
     checks
 }
 
-/// Judge whether the host can give up a GPU while it runs.
-pub(crate) fn check_transfer_source(inventory: &GpuInventory, gpu: &GpuDevice) -> Vec<Check> {
+/// Judge whether the host can give up a GPU while it runs. `releases` are the
+/// processes that DynamicGPU makes let go of it.
+pub(crate) fn check_transfer_source(
+    inventory: &GpuInventory,
+    gpu: &GpuDevice,
+    releases: &[u32],
+) -> Vec<Check> {
     let mut checks = check_runtime_gpu(inventory, gpu);
     let taken: Vec<String> = gpu
         .passthrough_functions()
@@ -278,8 +397,11 @@ pub(crate) fn check_transfer_source(inventory: &GpuInventory, gpu: &GpuDevice) -
             ),
         )
     });
-    let mut processes = check_processes(inventory, gpu);
-    processes.blocks = !gpu.processes.is_empty();
+    let mut processes = check_processes(inventory, gpu, releases);
+    processes.blocks = gpu
+        .processes
+        .iter()
+        .any(|process| !releases.contains(&process.pid));
     checks.push(processes);
     checks.push(check_started_programs(inventory, gpu));
     checks
@@ -345,12 +467,14 @@ pub fn check_target(
         machine.role == GpuRole::DynamicHandoff
             || machine.devices.iter().any(|device| device.in_definition)
     });
-    if occupied.is_some() {
+    if let Some(machine) = occupied.filter(|machine| machine.is_exactly(gpu)) {
+        checks.push(check_existing(machine, mode));
+    } else if occupied.is_some() {
         checks.push(Check::blocking(
             "Existing devices",
             Support::Unsupported,
             format!(
-                "{} already has host PCI devices or a dynamic GPU. Remove them first.",
+                "{} already has other host PCI devices, or only a part of this GPU. Remove them first.",
                 target.vm_name
             ),
         ));
@@ -378,6 +502,32 @@ pub fn check_target(
         ));
     }
     checks
+}
+
+/// The machine has this GPU already. It is never added a second time.
+fn check_existing(machine: &VmPciAssignment, mode: AssignmentMode) -> Check {
+    let name = &machine.vm_name;
+    let blocking = |detail| Check::blocking(ALREADY_ASSIGNED, Support::Supported, detail);
+    match mode {
+        AssignmentMode::Permanent => blocking(format!(
+            "{name} already has every function of this GPU, so there is nothing to assign. To let DynamicGPU move the GPU, use Start with GPU."
+        )),
+        AssignmentMode::Runtime if machine.role == GpuRole::DynamicHandoff => {
+            blocking(format!("{name} is already set up for runtime switching."))
+        }
+        AssignmentMode::Runtime if machine.devices.iter().any(|device| device.managed) => {
+            blocking(format!(
+                "{name} already has this GPU, managed by libvirt (managed='yes'). Veyron does not take over such a definition."
+            ))
+        }
+        AssignmentMode::Runtime => Check::new(
+            ALREADY_ASSIGNED,
+            Support::Supported,
+            format!(
+                "{name} already has every function of this GPU with managed='no'. The devices stay exactly as they are; only Veyron's note about them changes."
+            ),
+        ),
+    }
 }
 
 fn check_conflict(gpu: &GpuDevice, target: &GpuTarget, assignments: &PciAssignments) -> Check {
@@ -687,19 +837,68 @@ fn check_driver(gpu: &GpuDevice, ready: bool) -> Check {
     Check::new(TITLE, Support::NeedsConfiguration, detail)
 }
 
-fn check_processes(inventory: &GpuInventory, gpu: &GpuDevice) -> Check {
+/// The host has the GPU, which is where runtime switching begins.
+fn check_switched_driver(gpu: &GpuDevice) -> Check {
+    let bound = gpu
+        .passthrough_functions()
+        .iter()
+        .map(|function| {
+            format!(
+                "{} uses {}",
+                function.address,
+                function.driver.as_deref().unwrap_or("no driver")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Check::new(
+        "Host driver",
+        Support::Supported,
+        format!(
+            "{bound}. The host has the GPU, and DynamicGPU moves it to {VFIO_DRIVER} with Start with GPU. Only permanent passthrough without DynamicGPU needs {VFIO_DRIVER} from the boot on."
+        ),
+    )
+}
+
+fn check_processes(inventory: &GpuInventory, gpu: &GpuDevice, releases: &[u32]) -> Check {
     const TITLE: &str = "Host programs";
-    if !gpu.processes.is_empty() {
-        let names = gpu
-            .processes
+    let (released, kept): (Vec<_>, Vec<_>) = gpu
+        .processes
+        .iter()
+        .partition(|process| releases.contains(&process.pid));
+    let names = |processes: &[&crate::gpu::device::GpuProcess]| {
+        processes
             .iter()
             .map(|process| format!("{} ({})", process.name, process.pid))
             .collect::<Vec<_>>()
-            .join(", ");
+            .join(", ")
+    };
+    if !kept.is_empty() {
         return Check::new(
             TITLE,
             Support::NeedsConfiguration,
-            format!("The GPU is open in {names}."),
+            format!("The GPU is open in {}.", names(&kept)),
+        );
+    }
+    if !released.is_empty() {
+        let mut detail = format!(
+            "DynamicGPU makes {} let go of the GPU during a switch. Nothing has to be closed for that.",
+            names(&released)
+        );
+        if inventory.hidden_processes > 0 {
+            detail.push_str(&format!(
+                " {} processes of other users could not be checked; DynamicGPU checks them as root.",
+                inventory.hidden_processes
+            ));
+        }
+        return Check::new(
+            TITLE,
+            if inventory.hidden_processes > 0 {
+                Support::Unverified
+            } else {
+                Support::Supported
+            },
+            detail,
         );
     }
     if inventory.hidden_processes > 0 {
@@ -849,14 +1048,14 @@ pub(crate) fn require_ready(
             .find(|function| !function.is_ready_for_passthrough())
         {
             return refuse(format!(
-                "{} still belongs to the host ({}); bind it to {VFIO_DRIVER} first, because Veyron does not detach host drivers",
+                "{} still belongs to the host ({}); Veyron does not detach host drivers. With DynamicGPU, use Start with GPU in the GPUs window; otherwise bind it to {VFIO_DRIVER} first",
                 function.address,
                 function.driver.as_deref().unwrap_or("no driver")
             ));
         }
         if let Some(other) = assignments.machines.iter().find(|other| {
             (&other.vm_id, &other.connection) != (&machine.vm_id, &machine.connection)
-                && matches!(other.state, VmPowerState::Running | VmPowerState::Paused)
+                && other.state.is_active()
                 && other.uses(gpu)
         }) {
             return refuse(format!(
@@ -877,9 +1076,10 @@ pub(crate) fn require_ready(
 ///
 /// A definition that Veyron did not write is allowed here, also if libvirt
 /// manages the device: the GPU is on the passthrough driver before the start,
-/// so libvirt finds nothing to take from the host.
+/// so libvirt finds nothing to take from the host. So is a GPU that was saved
+/// for permanent passthrough: its devices are defined in the same way.
 pub fn require_switchable(machine: &VmPciAssignment) -> Result<()> {
-    if machine.is_switchable() {
+    if machine.has_whole_definition() {
         return Ok(());
     }
     require_startable_definition(machine)?;
@@ -1019,7 +1219,12 @@ mod tests {
     #[test]
     fn detection_alone_is_never_reported_as_supported() {
         let host = inventory(vec![gpu("02", 12, "vfio-pci"), gpu("03", 13, "amdgpu")]);
-        let checks = check_gpu(&host, &host.gpus[0], &PciAssignments::default());
+        let checks = check_gpu(
+            &host,
+            &host.gpus[0],
+            &PciAssignments::default(),
+            Departure::AtBoot,
+        );
         assert!(first_blocker(&checks).is_none());
         // The reset stays unproven even for a GPU that is fully prepared.
         assert_eq!(overall(&checks), Support::Unverified);
@@ -1035,7 +1240,12 @@ mod tests {
             name: "kwin_wayland".into(),
             device_nodes: vec!["card0".into()],
         }];
-        let checks = check_gpu(&host, &host.gpus[0], &PciAssignments::default());
+        let checks = check_gpu(
+            &host,
+            &host.gpus[0],
+            &PciAssignments::default(),
+            Departure::AtBoot,
+        );
         assert!(first_blocker(&checks).is_none());
         assert_eq!(overall(&checks), Support::NeedsConfiguration);
         assert!(find(&checks, "Host driver").detail.contains("pins"));
@@ -1043,6 +1253,49 @@ mod tests {
         let steps = host_steps(&host, &host.gpus[0]);
         assert!(steps[0].contains("pins this GPU to nvidia"));
         assert!(steps[1].contains("ids=10de:2d20,10de:2d21"));
+    }
+
+    #[test]
+    fn a_switched_gpu_may_be_with_the_host() {
+        let mut host = inventory(vec![gpu("02", 12, "nvidia"), gpu("03", 13, "amdgpu")]);
+        let process = |pid, name: &str| GpuProcess {
+            pid,
+            name: name.into(),
+            device_nodes: Vec::new(),
+        };
+        host.gpus[0].processes = vec![process(1654, "wireplumber")];
+        let judge = |host: &GpuInventory, departure| {
+            check_gpu(host, &host.gpus[0], &PciAssignments::default(), departure)
+        };
+        let checks = judge(&host, Departure::AtBoot);
+        for title in ["Host driver", "Host programs"] {
+            assert_eq!(find(&checks, title).support, Support::NeedsConfiguration);
+        }
+        let switched = Departure::Switched { releases: &[1654] };
+        let checks = judge(&host, switched);
+        for title in ["Host driver", "Host programs"] {
+            assert_eq!(find(&checks, title).support, Support::Supported);
+        }
+        assert!(find(&checks, "Host driver")
+            .detail
+            .contains("Start with GPU"));
+        // What could not be read is not called free.
+        host.hidden_processes = 3;
+        let checks = judge(&host, switched);
+        assert_eq!(find(&checks, "Host programs").support, Support::Unverified);
+        // Another program has to be closed.
+        host.gpus[0].processes.push(process(7, "game"));
+        let checks = judge(&host, switched);
+        let programs = find(&checks, "Host programs");
+        assert_eq!(programs.support, Support::NeedsConfiguration);
+        assert!(programs.detail.contains("game (7)"));
+        // A GPU that is only partly with the host is not a normal start.
+        host.gpus[0].functions[1].driver = Some(VFIO_DRIVER.into());
+        let checks = judge(&host, switched);
+        assert_eq!(
+            find(&checks, "Host driver").support,
+            Support::NeedsConfiguration
+        );
     }
 
     #[test]
@@ -1062,14 +1315,24 @@ mod tests {
     fn the_host_display_is_protected() {
         let mut host = inventory(vec![gpu("02", 12, "nvidia"), gpu("03", 13, "amdgpu")]);
         host.gpus[0].outputs[0].enabled = true;
-        let checks = check_gpu(&host, &host.gpus[0], &PciAssignments::default());
+        let checks = check_gpu(
+            &host,
+            &host.gpus[0],
+            &PciAssignments::default(),
+            Departure::AtBoot,
+        );
         assert_eq!(first_blocker(&checks).unwrap().title, "Host display");
         assert_eq!(overall(&checks), Support::Unsupported);
 
         // Also when nothing is known about its outputs, if it is the only one.
         let mut single = inventory(vec![gpu("02", 12, "nvidia")]);
         single.gpus[0].outputs.clear();
-        let checks = check_gpu(&single, &single.gpus[0], &PciAssignments::default());
+        let checks = check_gpu(
+            &single,
+            &single.gpus[0],
+            &PciAssignments::default(),
+            Departure::AtBoot,
+        );
         assert_eq!(first_blocker(&checks).unwrap().title, "Host display");
     }
 
@@ -1079,10 +1342,12 @@ mod tests {
         let bridge = function("0000:00:01.0", FunctionKind::Bridge, 12, "pcieport");
         host.gpus[0].group_neighbours = vec![bridge];
         let none = PciAssignments::default();
-        assert!(first_blocker(&check_gpu(&host, &host.gpus[0], &none)).is_none());
+        assert!(
+            first_blocker(&check_gpu(&host, &host.gpus[0], &none, Departure::AtBoot)).is_none()
+        );
         let disk = function("0000:04:00.0", FunctionKind::Other, 12, "nvme");
         host.gpus[0].group_neighbours.push(disk);
-        let checks = check_gpu(&host, &host.gpus[0], &none);
+        let checks = check_gpu(&host, &host.gpus[0], &none, Departure::AtBoot);
         let blocker = first_blocker(&checks).unwrap();
         assert_eq!(blocker.title, "IOMMU group");
         assert!(blocker.detail.contains("0000:04:00.0"));
@@ -1093,13 +1358,23 @@ mod tests {
         let mut host = inventory(vec![gpu("02", 12, "nvidia"), gpu("03", 13, "amdgpu")]);
         host.iommu = IommuState::Inactive;
         host.gpus[0].iommu_group = None;
-        let checks = check_gpu(&host, &host.gpus[0], &PciAssignments::default());
+        let checks = check_gpu(
+            &host,
+            &host.gpus[0],
+            &PciAssignments::default(),
+            Departure::AtBoot,
+        );
         assert_eq!(overall(&checks), Support::NeedsConfiguration);
         assert!(find(&checks, "IOMMU").blocks);
         assert!(find(&checks, "IOMMU group").blocks);
         host.iommu = IommuState::Active;
         host.vfio = VfioState::Missing;
-        let checks = check_gpu(&host, &host.gpus[0], &PciAssignments::default());
+        let checks = check_gpu(
+            &host,
+            &host.gpus[0],
+            &PciAssignments::default(),
+            Departure::AtBoot,
+        );
         assert_eq!(find(&checks, "IOMMU group").support, Support::Unsupported);
         assert!(find(&checks, "Passthrough driver").blocks);
     }

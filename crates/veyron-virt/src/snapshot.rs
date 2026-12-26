@@ -47,8 +47,7 @@ pub fn create_snapshot(
     let capabilities = capabilities_for(conn, &parsed, state);
     refuse_unsupported_create(request, state, &capabilities)?;
 
-    let include_memory =
-        request.include_memory && matches!(state, VmPowerState::Running | VmPowerState::Paused);
+    let include_memory = request.include_memory && state.is_active();
     let snapshot_mode = request.kind.label();
     let disks = parsed
         .disks
@@ -67,7 +66,7 @@ pub fn create_snapshot(
         &disks,
     );
     let mut flags = sys::VIR_DOMAIN_SNAPSHOT_CREATE_ATOMIC;
-    if !include_memory && matches!(state, VmPowerState::Running | VmPowerState::Paused) {
+    if !include_memory && state.is_active() {
         flags |= sys::VIR_DOMAIN_SNAPSHOT_CREATE_DISK_ONLY;
     }
     create_snapshot_with_fallback(&domain, &snapshot_xml, flags)?;
@@ -118,7 +117,7 @@ pub fn restore_snapshot(
         .map_err(|err| map_virt_error(err, "lookup snapshot"))?;
     let summary = summarize_snapshot(conn, &snapshot)?;
     let mut flags = 0;
-    if !summary.memory.included() && matches!(state, VmPowerState::Running | VmPowerState::Paused) {
+    if !summary.memory.included() && state.is_active() {
         flags |= sys::VIR_DOMAIN_SNAPSHOT_REVERT_FORCE;
     }
     snapshot
@@ -266,7 +265,7 @@ pub fn capabilities_for(
     let external = formats
         .iter()
         .all(|format| matches!(format, DiskFormat::Qcow2 | DiskFormat::Raw));
-    let memory = matches!(state, VmPowerState::Running | VmPowerState::Paused);
+    let memory = state.is_active();
     let reason = if internal || external {
         String::new()
     } else {
@@ -304,7 +303,7 @@ fn refuse_unsupported_create(
         _ => {}
     }
     if request.include_memory {
-        if !matches!(state, VmPowerState::Running | VmPowerState::Paused) {
+        if !state.is_active() {
             return Err(Error::InvalidState(
                 "memory snapshots can be taken only while the virtual machine is running or paused"
                     .into(),

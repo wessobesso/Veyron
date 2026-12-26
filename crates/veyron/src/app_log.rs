@@ -193,6 +193,57 @@ mod tests {
         assert!(read("CHANGELOG.md").contains(&format!("## {}", env!("CARGO_PKG_VERSION"))));
     }
 
+    /// The package contains DynamicGPU's release where DynamicGPU's own
+    /// package puts it, replaces that package instead of adding a second
+    /// copy, and carries its license.
+    #[test]
+    fn the_package_contains_dynamicgpu() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        let pkgbuild = read("packaging/arch/PKGBUILD");
+        let value = |name: &str| {
+            pkgbuild
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("{name} in the PKGBUILD"))
+                .to_string()
+        };
+        let tag = value("_dynamicgpu_tag");
+        for line in [
+            "install -Dm755 target/release/dynamicgpu \"$pkgdir/usr/bin/dynamicgpu\"",
+            "provides=(\"dynamicgpu=$_dynamicgpu_version\")",
+            "conflicts=('dynamicgpu')",
+            "install -Dm644 LICENSE \"$pkgdir/usr/share/licenses/$pkgname/DynamicGPU-LICENSE\"",
+            "https://codeload.github.com/wessobesso/Dynamic_GPU/tar.gz/refs/tags/v$_dynamicgpu_tag",
+            "license=('GPL-3.0-or-later' 'MIT' 'BSD-2-Clause-Patent')",
+            "$pkgdir/usr/share/licenses/$pkgname/secure-boot-certificates-LICENSE",
+        ] {
+            assert!(pkgbuild.contains(line), "{line}");
+        }
+        // DynamicGPU stays able to stop a removal while a VM has the GPU.
+        assert!(pkgbuild.contains("s/^Target = dynamicgpu$/Target = $pkgname/"));
+        assert!(read("packaging/arch/veyron.install").contains("dynamicgpu setup remove"));
+        // Built as released, and never with the one-laptop scripts.
+        assert!(!pkgbuild.contains("--features"));
+        assert!(!pkgbuild.contains("reports/r0/_run"));
+        // DynamicGPU's checksum is pinned; only Veyron's own may be SKIP.
+        let sums = pkgbuild.split("sha256sums=(").nth(1).unwrap();
+        let second = sums.split('\'').nth(3).unwrap();
+        assert_eq!(second.len(), 64, "DynamicGPU's checksum: {second}");
+        // The documentation names the DynamicGPU release that is packaged.
+        for document in [
+            "README.md",
+            "docs/INSTALL.md",
+            "docs/DYNAMICGPU_INTEGRATION.md",
+            "CHANGELOG.md",
+        ] {
+            assert!(
+                read(document).contains(&format!("DynamicGPU {tag}")),
+                "{document}"
+            );
+        }
+    }
+
     #[test]
     fn help_names_the_data_folders() {
         let text = help();

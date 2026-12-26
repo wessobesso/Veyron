@@ -81,12 +81,31 @@ pub fn assigned_devices(xml: &str) -> Vec<AssignedPciDevice> {
     devices
 }
 
-/// Add every function of a GPU.
+/// The definition has exactly these devices, each once, and libvirt never
+/// detaches them.
+fn has_exactly(xml: &str, functions: &[PciAddress]) -> bool {
+    pci_hostdevs(xml).len() == functions.len() && verify(xml, functions).is_ok()
+}
+
+/// Add every function of a GPU. If the definition has exactly these already, only
+/// the note changes, and only from another kind of assignment to runtime
+/// switching. Nothing is ever added a second time.
 pub fn assign(xml: &str, functions: &[PciAddress], mode: AssignmentMode) -> Result<GpuEdit> {
     if functions.is_empty() {
         return Err(Error::InvalidConfig(
             "a GPU assignment needs at least one PCI function".into(),
         ));
+    }
+    if mode == AssignmentMode::Runtime
+        && role(xml) != GpuRole::DynamicHandoff
+        && has_exactly(xml, functions)
+    {
+        let (updated, old_note, new_note) = set_note(xml, RUNTIME, functions)?;
+        return Ok(GpuEdit {
+            xml: updated,
+            added: new_note,
+            removed: old_note,
+        });
     }
     if !pci_hostdevs(xml).is_empty() || role(xml) == GpuRole::DynamicHandoff {
         return Err(Error::AlreadyExists(
@@ -420,6 +439,75 @@ mod tests {
             .0;
         assert!(!saved_by_veyron(&mixed));
         assert!(remove(&mixed).is_err());
+    }
+
+    fn hostdevs(xml: &str) -> Vec<String> {
+        pci_hostdevs(xml).into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn an_existing_gpu_is_adopted_by_its_note_alone() {
+        let permanent = assign(Q35, &gpu(), AssignmentMode::Permanent).unwrap().xml;
+        // As libvirt writes it, and as another tool would.
+        let quoted = permanent.replace(
+            "<gpu mode='permanent-passthrough' adapter='virtio' binding='never'>",
+            "<gpu mode=\"permanent-passthrough\" adapter=\"virtio\" binding=\"never\">",
+        );
+        assert_ne!(quoted, permanent);
+        let note = first_element(&permanent, "metadata").unwrap();
+        let unmarked = permanent.replace(note, "");
+        assert!(!saved_by_veyron(&unmarked));
+        for xml in [&permanent, &quoted, &unmarked] {
+            let edit = assign(xml, &gpu(), AssignmentMode::Runtime).unwrap();
+            assert_eq!(role(&edit.xml), GpuRole::DynamicHandoff);
+            assert!(saved_by_veyron(&edit.xml));
+            verify(&edit.xml, &gpu()).unwrap();
+            assert_eq!(hostdevs(&edit.xml), hostdevs(xml));
+            // Everything outside the metadata is the same, byte for byte.
+            let outside = |xml: &str| match first_element(xml, "metadata") {
+                Some(block) => cut(xml, block),
+                None => xml.to_string(),
+            };
+            assert_eq!(
+                outside(&edit.xml).split_whitespace().collect::<Vec<_>>(),
+                outside(xml).split_whitespace().collect::<Vec<_>>()
+            );
+            assert!(!edit.added.contains("hostdev") && !edit.removed.contains("hostdev"));
+            // Once is enough, and it does not go back this way.
+            for mode in [AssignmentMode::Runtime, AssignmentMode::Permanent] {
+                assert!(assign(&edit.xml, &gpu(), mode).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_assigned_twice_or_adopted_in_part() {
+        let assigned = assign(Q35, &gpu(), AssignmentMode::Permanent).unwrap().xml;
+        let refused = |xml: &str, functions: &[PciAddress]| {
+            assert!(assign(xml, functions, AssignmentMode::Runtime).is_err());
+        };
+        assert!(assign(&assigned, &gpu(), AssignmentMode::Permanent).is_err());
+        // Half of the GPU, more than the GPU, and another GPU.
+        refused(&assigned, &gpu()[..1]);
+        refused(
+            &assigned,
+            &[gpu(), vec![PciAddress::new(0, 9, 0, 0)]].concat(),
+        );
+        refused(
+            &assigned,
+            &[PciAddress::new(0, 9, 0, 0), PciAddress::new(0, 9, 0, 1)],
+        );
+        // One function twice.
+        let first = pci_hostdevs(&assigned)[0].to_string();
+        refused(
+            &assigned.replacen(&first, &format!("{first}\n    {first}"), 1),
+            &gpu(),
+        );
+        // libvirt would take these from the host.
+        refused(
+            &assigned.replace("type='pci' managed='no'", "type='pci' managed='yes'"),
+            &gpu(),
+        );
     }
 
     #[test]

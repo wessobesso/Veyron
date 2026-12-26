@@ -237,7 +237,7 @@ export component PreferencesWindow inherits Window {
                         }
 
                         MutedText {
-                            text: "GPUs are listed and assigned in the GPUs window. Veyron looks for DynamicGPU when it starts. DynamicGPU runs only while it moves a GPU.";
+                            text: "GPUs are listed and assigned in the GPUs window. Veyron looks for DynamicGPU when it starts: the copy that comes with the package (/usr/bin/dynamicgpu), unless you choose another folder below. DynamicGPU runs only while Veyron asks it something, moves a GPU, or starts a program.";
                         }
 
                         Panel {
@@ -350,7 +350,7 @@ export component PreferencesWindow inherits Window {
                         }
 
                         MutedText {
-                            text: "The graphical interface uses Slint under the GNU GPLv3. DynamicGPU is a separate project under the MIT license and is not part of Veyron.";
+                            text: "The graphical interface uses Slint under the GNU GPLv3. The package also contains DynamicGPU (/usr/bin/dynamicgpu), an independent program under the MIT license (see /usr/share/licenses/veyron/DynamicGPU-LICENSE); it is not part of Veyron's source code.";
                         }
                     }
 

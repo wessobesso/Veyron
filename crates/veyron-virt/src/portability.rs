@@ -1,347 +1,31 @@
+//! Helpers that imports, exports, and clones share: rewriting definitions,
+//! looking at images, and running copy tools.
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde::{Deserialize, Serialize};
 use veyron_core::error::{Error, Result};
 use veyron_core::ids::VmId;
-use veyron_core::portability::{
-    detect_source_kind, validate_new_file, ExportDiskChoice, ExportKind, ExportOutcome,
-    ExportRequest, ImageFormat, ImportConflict, ImportDiskReview, ImportInspectRequest,
-    ImportOutcome, ImportReview, ImportSourceKind, OperationControl, OperationProgress,
-};
-use veyron_core::vm::config::{DiskFormat, FirmwareKind, VmConfig};
-use veyron_core::vm::create::{fresh_vm_id, validate_machine_name};
-use veyron_core::vm::state::{VmPowerState, VmSummary};
+use veyron_core::portability::{ImageFormat, OperationControl, OperationProgress};
+use veyron_core::vm::config::{DiskFormat, FirmwareKind};
+use veyron_core::vm::state::VmSummary;
 use virt::connect::Connect;
 use virt::domain::Domain;
 use virt::sys;
 
-use crate::domain_xml::{escape, render_domain_xml};
+use crate::domain_xml::escape;
 use crate::error::map_virt_error;
-use crate::firmware::{existing_nvram_path, resolve_firmware};
+use crate::firmware::existing_nvram_path;
 use crate::report::if_absent;
 use crate::state::map_domain_state;
-use crate::storage::{
-    activate_storage_pool, pool_directory, refresh_storage_pool, resolve_pool_by_name,
-    volume_file_name_for, volume_used_by_any_domain,
-};
-use crate::xml::{parse_disk, ParsedDomain};
+use crate::storage::{pool_directory, resolve_pool_by_name};
+use crate::xml::ParsedDomain;
 
 const LIST_FLAGS: sys::virConnectListAllDomainsFlags =
     sys::VIR_CONNECT_LIST_DOMAINS_ACTIVE | sys::VIR_CONNECT_LIST_DOMAINS_INACTIVE;
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PackageMetadata {
-    name: String,
-    uuid: String,
-    firmware: String,
-    chipset: String,
-    vcpus: u32,
-    memory_mib: u32,
-    disks: Vec<PackageDisk>,
-    /// Disks left out of the package and removed from its definition.
-    #[serde(default)]
-    omitted_disks: Vec<OmittedDisk>,
-    gpu_metadata: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct OmittedDisk {
-    target: String,
-    file: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PackageDisk {
-    file: String,
-    format: String,
-    source_path: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct FirmwareMetadata {
-    firmware: String,
-    chipset: String,
-    loader: String,
-    nvram_template: String,
-    nvram_exported: bool,
-    note: String,
-}
-
-struct CreatedFile {
-    path: String,
-    pool: Option<String>,
-    volume: Option<String>,
-}
-
-struct Rollback {
-    files: Vec<CreatedFile>,
-    defined: Option<String>,
-    package_dir: Option<PathBuf>,
-}
-
-impl Rollback {
-    fn new() -> Self {
-        Self {
-            files: Vec::new(),
-            defined: None,
-            package_dir: None,
-        }
-    }
-
-    fn rollback(&mut self, conn: Option<&Connect>) {
-        if let (Some(conn), Some(name)) = (conn, self.defined.take()) {
-            if let Ok(domain) = if_absent(|| conn.lookup_domain_by_name(&name)) {
-                if domain.is_active().unwrap_or(false) {
-                    let _ = domain.destroy();
-                }
-                let _ = domain.undefine_flags(sys::VIR_DOMAIN_UNDEFINE_NVRAM);
-                let _ = domain.undefine();
-            }
-        }
-        for file in self.files.drain(..) {
-            if let (Some(conn), Some(pool), Some(volume)) =
-                (conn, file.pool.as_deref(), file.volume.as_deref())
-            {
-                if let Ok(found) = if_absent(|| conn.lookup_storage_pool_by_name(pool)) {
-                    if let Ok(vol) = if_absent(|| found.lookup_storage_vol_by_name(volume)) {
-                        let _ = vol.delete(0);
-                        continue;
-                    }
-                }
-            }
-            let _ = fs::remove_file(&file.path);
-        }
-        if let Some(dir) = self.package_dir.take() {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
-}
-
-pub fn inspect_import(conn: &Connect, request: &ImportInspectRequest) -> Result<ImportReview> {
-    request.validate()?;
-    build_review(conn, request)
-}
-
-pub fn import_vm(
-    conn: &Connect,
-    request: &veyron_core::portability::ImportRequest,
-    control: &dyn OperationControl,
-) -> Result<ImportOutcome> {
-    request.validate()?;
-    report(control, "inspect", "Validating the import source…", 5);
-    check_cancelled(control, "import cancelled before validation")?;
-    let review = build_review(conn, &request.inspect)?;
-    if !review.can_import() {
-        let detail = review
-            .conflicts
-            .iter()
-            .map(|item| {
-                format!(
-                    "{} {} is already used by {}",
-                    item.kind, item.value, item.existing
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(Error::AlreadyExists(format!(
-            "import is blocked by conflicts: {detail}"
-        )));
-    }
-    if review.sanitized_xml.trim().is_empty() {
-        return Err(Error::InvalidConfig(
-            "imported configuration did not produce a domain definition".into(),
-        ));
-    }
-
-    let mut rollback = Rollback::new();
-    let result = (|| {
-        let mut xml = review.sanitized_xml.clone();
-        let mut disk_paths = Vec::new();
-        let total = review.disks.len().max(1);
-        for (index, disk) in review.disks.iter().enumerate() {
-            check_cancelled(control, "import cancelled while copying disks")?;
-            report(
-                control,
-                "copy",
-                &format!("Preparing disk {} of {}", index + 1, review.disks.len()),
-                10 + ((index as u8) * 60 / total as u8),
-            );
-            if request.inspect.copy_disks {
-                if disk.source_path.is_empty() || disk.source_path == "unspecified" {
-                    continue;
-                }
-                let created =
-                    copy_or_convert_disk(conn, &request.inspect, disk, control, &mut rollback)?;
-                xml = replace_disk_path(
-                    &xml,
-                    &disk.source_path,
-                    &created,
-                    driver_type(disk.dest_format),
-                )?;
-                disk_paths.push(created);
-            } else if !disk.source_path.is_empty() && disk.source_path != "unspecified" {
-                if !Path::new(&disk.source_path).is_file() {
-                    return Err(Error::NotFound(format!(
-                        "imported disk was not found: {}",
-                        disk.source_path
-                    )));
-                }
-                disk_paths.push(disk.source_path.clone());
-            }
-        }
-
-        xml = prepare_import_firmware(&xml, disk_paths.first().map(String::as_str), &mut rollback)?;
-        check_cancelled(
-            control,
-            "import cancelled before defining the virtual machine",
-        )?;
-        report(
-            control,
-            "define",
-            "Defining the imported virtual machine…",
-            85,
-        );
-        if if_absent(|| conn.lookup_domain_by_name(&review.name)).is_ok() {
-            return Err(Error::AlreadyExists(format!(
-                "virtual machine {} already exists",
-                review.name
-            )));
-        }
-        if !review.uuid.is_empty()
-            && if_absent(|| conn.lookup_domain_by_uuid_string(&review.uuid)).is_ok()
-        {
-            return Err(Error::AlreadyExists(format!(
-                "virtual machine UUID {} already exists",
-                review.uuid
-            )));
-        }
-        let defined = conn
-            .define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
-            .or_else(|_| conn.define_domain_xml(&xml))
-            .map_err(|err| map_virt_error(err, "define imported virtual machine"))?;
-        rollback.defined = Some(review.name.clone());
-        if defined.is_active().unwrap_or(false) {
-            return Err(Error::Hypervisor(
-                "imported virtual machine was defined in an active state".into(),
-            ));
-        }
-        let summary = summary_from_domain(&defined)?;
-        rollback.defined = None;
-        rollback.files.clear();
-        report(control, "done", "Import completed.", 100);
-        Ok(ImportOutcome {
-            summary,
-            disk_paths,
-        })
-    })();
-
-    match result {
-        Ok(outcome) => Ok(outcome),
-        Err(error) => {
-            rollback.rollback(Some(conn));
-            Err(error)
-        }
-    }
-}
-
-pub fn export_vm(
-    conn: &Connect,
-    request: &ExportRequest,
-    control: &dyn OperationControl,
-) -> Result<ExportOutcome> {
-    request.validate()?;
-    let domain = lookup_domain(conn, &request.vm_id)?;
-    let source_xml = inactive_xml(&domain)?;
-    let parsed = ParsedDomain::parse(&source_xml);
-    let name = if parsed.name.trim().is_empty() {
-        domain
-            .name()
-            .map_err(|err| map_virt_error(err, "read domain name"))?
-    } else {
-        parsed.name.clone()
-    };
-    validate_machine_name(&name)?;
-
-    let dest_root = PathBuf::from(request.destination.trim());
-    if dest_root.exists() && !dest_root.is_dir() {
-        return Err(Error::InvalidConfig(format!(
-            "export destination is not a directory: {}",
-            dest_root.display()
-        )));
-    }
-    let created_dirs: Vec<PathBuf> = dest_root
-        .ancestors()
-        .take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists())
-        .map(Path::to_path_buf)
-        .collect();
-    let remove_created_dirs = || {
-        for dir in &created_dirs {
-            // Fails, as intended, once a directory holds other files.
-            let _ = fs::remove_dir(dir);
-        }
-    };
-    fs::create_dir_all(&dest_root).map_err(|err| {
-        remove_created_dirs();
-        Error::InvalidConfig(format!(
-            "could not create export destination {}: {err}",
-            dest_root.display()
-        ))
-    })?;
-
-    let mut rollback = Rollback::new();
-    let result = (|| {
-        report(control, "prepare", "Preparing export package…", 5);
-        check_cancelled(control, "export cancelled before writing files")?;
-        match request.kind {
-            ExportKind::Definition => export_definition(
-                &source_xml,
-                &parsed,
-                &name,
-                &dest_root,
-                control,
-                &mut rollback,
-            ),
-            ExportKind::Complete => export_complete(
-                conn,
-                &source_xml,
-                &parsed,
-                &name,
-                request,
-                &dest_root,
-                control,
-                &mut rollback,
-            ),
-        }
-    })();
-
-    let result = result.and_then(|outcome| {
-        if inactive_xml(&domain)? == source_xml {
-            Ok(outcome)
-        } else {
-            Err(Error::Hypervisor(
-                "the virtual machine definition changed during the export; nothing was exported"
-                    .into(),
-            ))
-        }
-    });
-
-    match result {
-        Ok(outcome) => {
-            rollback.package_dir = None;
-            rollback.files.clear();
-            Ok(outcome)
-        }
-        Err(error) => {
-            rollback.rollback(None);
-            remove_created_dirs();
-            Err(error)
-        }
-    }
-}
 
 pub fn read_domain_xml(conn: &Connect, id: &VmId) -> Result<String> {
     let domain = lookup_domain(conn, id)?;
@@ -356,384 +40,11 @@ pub fn storage_pool_path(conn: &Connect, pool: &str) -> Result<String> {
     pool_directory(&found)
 }
 
-fn export_definition(
-    source_xml: &str,
-    parsed: &ParsedDomain,
-    name: &str,
-    dest_root: &Path,
-    control: &dyn OperationControl,
-    rollback: &mut Rollback,
-) -> Result<ExportOutcome> {
-    let xml_path = dest_root.join(format!("{name}.xml"));
-    let meta_path = dest_root.join(format!("{name}.metadata.json"));
-    let firmware_path = dest_root.join(format!("{name}.firmware.json"));
-    for path in [&xml_path, &meta_path, &firmware_path] {
-        validate_new_file(&path.display().to_string())?;
-    }
-    let sanitized = sanitize_export_xml(source_xml, None);
-    write_new_file(&xml_path, &sanitized, rollback)?;
-    report(control, "metadata", "Writing firmware metadata…", 60);
-    check_cancelled(control, "export cancelled while writing the definition")?;
-    write_new_file(
-        &meta_path,
-        &serde_json::to_string_pretty(&package_metadata(parsed, &sanitized, &[], &[]))
-            .unwrap_or_default(),
-        rollback,
-    )?;
-    write_new_file(
-        &firmware_path,
-        &serde_json::to_string_pretty(&firmware_metadata(source_xml, parsed)).unwrap_or_default(),
-        rollback,
-    )?;
-    report(control, "done", "Definition export completed.", 100);
-    Ok(ExportOutcome {
-        package_path: xml_path.display().to_string(),
-        files: vec![
-            xml_path.display().to_string(),
-            meta_path.display().to_string(),
-            firmware_path.display().to_string(),
-        ],
-        warnings: definition_warnings(parsed, source_xml),
-    })
-}
-
-fn export_complete(
-    conn: &Connect,
-    source_xml: &str,
-    parsed: &ParsedDomain,
-    name: &str,
-    request: &ExportRequest,
-    dest_root: &Path,
-    control: &dyn OperationControl,
-    rollback: &mut Rollback,
-) -> Result<ExportOutcome> {
-    let domain = lookup_domain(conn, &request.vm_id)?;
-    if summary_from_domain(&domain)?.state != VmPowerState::ShutOff {
-        return Err(Error::InvalidState(
-            "power off the virtual machine before exporting its disks".into(),
-        ));
-    }
-    let package = dest_root.join(format!("{name}-export"));
-    if package.exists() {
-        return Err(Error::AlreadyExists(format!(
-            "export package already exists: {}",
-            package.display()
-        )));
-    }
-    fs::create_dir_all(package.join("disks"))
-        .map_err(|err| Error::InvalidConfig(format!("could not create export package: {err}")))?;
-    rollback.package_dir = Some(package.clone());
-
-    let plan = plan_export(source_xml, &request.disks)?;
-    let mut path_map = Vec::new();
-    let mut exported_disks = Vec::new();
-    let total = plan.copies.len().max(1);
-    for (index, disk) in plan.copies.iter().enumerate() {
-        check_cancelled(control, "export cancelled while copying disks")?;
-        report(
-            control,
-            "copy",
-            &format!("Exporting disk {} of {}", index + 1, plan.copies.len()),
-            10 + (index * 70 / total) as u8,
-        );
-        let dest_format = if disk.removable {
-            // Optical images are never converted.
-            DiskFormat::Iso
-        } else {
-            request.convert_format.unwrap_or(if disk.format == "raw" {
-                DiskFormat::Raw
-            } else {
-                DiskFormat::Qcow2
-            })
-        };
-        let file_name = disk_file_name(&disk.path, dest_format, index);
-        let dest_path = package.join("disks").join(&file_name).display().to_string();
-        copy_image(
-            &disk.path,
-            Some(&disk.format),
-            &dest_path,
-            (disk.format != driver_type(dest_format)).then_some(dest_format),
-            control,
-        )?;
-        if dest_format == DiskFormat::Qcow2 && has_backing_file(&dest_path) {
-            return Err(Error::Hypervisor(format!(
-                "the copy of {} still depends on another file",
-                disk.path
-            )));
-        }
-        let relative = format!("disks/{file_name}");
-        path_map.push((disk.path.clone(), relative.clone(), dest_format));
-        exported_disks.push(PackageDisk {
-            file: relative,
-            format: match dest_format {
-                DiskFormat::Raw => "raw".into(),
-                DiskFormat::Iso => "iso".into(),
-                DiskFormat::Qcow2 => "qcow2".into(),
-            },
-            source_path: disk.path.clone(),
-        });
-    }
-
-    let mut rewritten = plan.xml;
-    for (source, relative, format) in &path_map {
-        rewritten = replace_disk_path(&rewritten, source, relative, driver_type(*format))?;
-    }
-    verify_self_contained(&rewritten, &package)?;
-    let sanitized = sanitize_export_xml(&rewritten, Some("nvram/vars.fd"));
-    let xml_path = package.join("domain.xml");
-    write_new_file(&xml_path, &sanitized, rollback)?;
-    write_new_file(
-        &package.join("metadata.json"),
-        &serde_json::to_string_pretty(&package_metadata(
-            parsed,
-            &sanitized,
-            &exported_disks,
-            &plan.omitted,
-        ))
-        .unwrap_or_default(),
-        rollback,
-    )?;
-    write_new_file(
-        &package.join("firmware.json"),
-        &serde_json::to_string_pretty(&firmware_metadata(source_xml, parsed)).unwrap_or_default(),
-        rollback,
-    )?;
-    report(control, "done", "Complete export completed.", 100);
-    let mut files = vec![
-        xml_path.display().to_string(),
-        package.join("metadata.json").display().to_string(),
-        package.join("firmware.json").display().to_string(),
-    ];
-    files.extend(
-        exported_disks
-            .iter()
-            .map(|disk| package.join(&disk.file).display().to_string()),
-    );
-    Ok(ExportOutcome {
-        package_path: package.display().to_string(),
-        files,
-        warnings: plan.warnings,
-    })
-}
-
-/// One disk file to copy into a package.
-#[derive(Debug, PartialEq, Eq)]
-struct ExportCopy {
-    path: String,
-    /// Format named by the definition. A guest can write anything into a raw
-    /// disk, so the format is never guessed from the contents.
-    format: String,
-    removable: bool,
-}
-
-#[derive(Debug)]
-struct ExportPlan {
-    /// The source definition without the disks that stay behind.
-    xml: String,
-    copies: Vec<ExportCopy>,
-    omitted: Vec<OmittedDisk>,
-    warnings: Vec<String>,
-}
-
-/// Decide what happens to every disk, or refuse an export that cannot work.
-///
-/// A disk is either copied into the package or removed from the exported
-/// definition. Nothing may keep pointing at a file of this host.
-fn plan_export(source_xml: &str, choices: &[ExportDiskChoice]) -> Result<ExportPlan> {
-    let boot_target = boot_disk_target(source_xml);
-    let mut plan = ExportPlan {
-        xml: String::new(),
-        copies: Vec::new(),
-        omitted: Vec::new(),
-        warnings: host_reference_warnings(source_xml),
-    };
-    plan.xml = map_disks(source_xml, |block| {
-        let disk = parse_disk(block);
-        let Some(source) = open_tag(block, "<source") else {
-            return Ok(Some(block.to_string()));
-        };
-        let file = disk_file(block);
-        let shown = file.clone().unwrap_or_else(|| disk.path.clone());
-        let included = choices
-            .iter()
-            .find(|choice| choice.path == shown || choice.path == disk.path)
-            .map(|choice| choice.include);
-        let target = disk.target.as_str();
-
-        if matches!(disk.device.as_str(), "cdrom" | "floppy") {
-            return match file {
-                Some(path) if included == Some(true) => {
-                    add_copy(&mut plan.copies, path, driver_format(block), true);
-                    Ok(Some(block.to_string()))
-                }
-                _ => {
-                    plan.warnings.push(format!(
-                        "The medium in drive {target} ({shown}) is not included. The drive is exported empty."
-                    ));
-                    Ok(Some(without_source(block, source)))
-                }
-            };
-        }
-        match included {
-            None => Err(Error::InvalidConfig(format!(
-                "disk {target} ({shown}) was added after the export was prepared; open the export window again"
-            ))),
-            Some(false) if boot_target.as_deref() == Some(target) => {
-                Err(Error::InvalidConfig(format!(
-                    "disk {target} ({shown}) is the disk this virtual machine boots from, so a complete export must include it"
-                )))
-            }
-            Some(false) => {
-                plan.warnings.push(format!(
-                    "Disk {target} ({shown}) is not included and was removed from the exported definition."
-                ));
-                plan.omitted.push(OmittedDisk {
-                    target: target.to_string(),
-                    file: Path::new(&shown)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                });
-                Ok(None)
-            }
-            Some(true) => {
-                let Some(path) = file else {
-                    return Err(Error::InvalidConfig(format!(
-                        "disk {target} ({shown}) is not stored in a file and cannot be copied into a package; leave it out to export the other disks"
-                    )));
-                };
-                if block.contains("<encryption") {
-                    return Err(Error::InvalidConfig(format!(
-                        "disk {target} ({path}) is encrypted, and its key cannot be exported; leave it out to export the other disks"
-                    )));
-                }
-                let format = driver_format(block);
-                if !matches!(format.as_str(), "raw" | "qcow2" | "vmdk") {
-                    return Err(Error::InvalidConfig(format!(
-                        "disk format {format} of {path} is not supported for export"
-                    )));
-                }
-                add_copy(&mut plan.copies, path, format, false);
-                Ok(Some(block.to_string()))
-            }
-        }
-    })?;
-    for copy in &plan.copies {
-        require_disk_file(&copy.path)?;
-    }
-    Ok(plan)
-}
-
-fn add_copy(copies: &mut Vec<ExportCopy>, path: String, format: String, removable: bool) {
-    if !copies.iter().any(|copy| copy.path == path) {
-        copies.push(ExportCopy {
-            path,
-            format,
-            removable,
-        });
-    }
-}
-
-fn require_disk_file(path: &str) -> Result<()> {
-    if Path::new(path).is_file() {
-        Ok(())
-    } else {
-        Err(Error::NotFound(format!(
-            "virtual disk was not found: {path}"
-        )))
-    }
-}
-
-/// Image format named by the definition. libvirt treats a missing type as raw.
-fn driver_format(block: &str) -> String {
-    open_tag(block, "<driver ")
-        .and_then(|range| attr_value(&block[range], "type"))
-        .unwrap_or_else(|| "raw".into())
-}
-
-/// Target of the hard disk the guest boots from: the one with the lowest boot
-/// order, or the first one when no order is set.
-fn boot_disk_target(xml: &str) -> Option<String> {
-    let mut first = None;
-    let mut ordered: Option<(u32, String)> = None;
-    let _ = map_disks(xml, |block| {
-        let disk = parse_disk(block);
-        if !matches!(disk.device.as_str(), "cdrom" | "floppy") {
-            let order = open_tag(block, "<boot ")
-                .and_then(|range| attr_value(&block[range], "order"))
-                .and_then(|order| order.parse::<u32>().ok());
-            if let Some(order) = order {
-                if ordered.as_ref().is_none_or(|(lowest, _)| order < *lowest) {
-                    ordered = Some((order, disk.target.clone()));
-                }
-            }
-            first.get_or_insert(disk.target);
-        }
-        Ok(Some(String::new()))
-    });
-    ordered.map(|(_, target)| target).or(first)
-}
-
-/// Things besides disks that the target host has to provide itself.
-fn host_reference_warnings(xml: &str) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if xml.contains("<filesystem ") {
-        warnings.push(
-            "Shared folders refer to folders on this computer. Set them again after importing."
-                .into(),
-        );
-    }
-    if ["<kernel>", "<initrd>", "<dtb>"]
-        .iter()
-        .any(|tag| xml.contains(tag))
-    {
-        warnings.push(
-            "The machine starts from a kernel file on this computer, which is not included.".into(),
-        );
-    }
-    if xml.contains("<hostdev ") {
-        warnings.push("Devices of this computer that are assigned to the machine do not exist on another host. Importing leaves out PCI devices.".into());
-    }
-    warnings
-}
-
-/// A definition on its own names disks but does not carry them. Say so.
-fn definition_warnings(parsed: &ParsedDomain, xml: &str) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let disks: Vec<&str> = parsed
-        .disks
-        .iter()
-        .map(|disk| disk.path.as_str())
-        .filter(|path| !path.is_empty() && *path != "unspecified")
-        .collect();
-    if !disks.is_empty() {
-        warnings.push(format!(
-            "This definition contains no disks and still refers to {}. Use a complete export to move the machine to another computer.",
-            disks.join(", ")
-        ));
-    }
-    warnings.extend(host_reference_warnings(xml));
-    warnings
-}
-
-/// Last check before a package is written: every disk must be inside it.
-fn verify_self_contained(xml: &str, package: &Path) -> Result<()> {
-    map_disks(xml, |block| {
-        if open_tag(block, "<source").is_some() {
-            let file = disk_file(block).unwrap_or_default();
-            if !file.starts_with("disks/") || !package.join(&file).is_file() {
-                return Err(Error::Hypervisor(format!(
-                    "the package would depend on {file} outside of it, so it was not written"
-                )));
-            }
-        }
-        Ok(Some(String::new()))
-    })
-    .map(|_| ())
-}
-
 /// Rewrite each `<disk>` element. `None` removes the element.
-fn map_disks(xml: &str, mut change: impl FnMut(&str) -> Result<Option<String>>) -> Result<String> {
+pub(crate) fn map_disks(
+    xml: &str,
+    mut change: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<String> {
     const CLOSE: &str = "</disk>";
     let mut updated = String::with_capacity(xml.len());
     let mut rest = xml;
@@ -756,7 +67,7 @@ fn map_disks(xml: &str, mut change: impl FnMut(&str) -> Result<Option<String>>) 
 }
 
 /// Empty a drive: drop the `<source>` whose opening tag is `open`.
-fn without_source(block: &str, open: std::ops::Range<usize>) -> String {
+pub(crate) fn without_source(block: &str, open: std::ops::Range<usize>) -> String {
     let end = if block[open.clone()].ends_with("/>") {
         open.end
     } else {
@@ -768,309 +79,8 @@ fn without_source(block: &str, open: std::ops::Range<usize>) -> String {
     remove_elements(&emptied, "backingStore")
 }
 
-fn build_review(conn: &Connect, request: &ImportInspectRequest) -> Result<ImportReview> {
-    let request = &ImportInspectRequest {
-        source_path: package_of_definition(&request.source_path)
-            .unwrap_or_else(|| request.source_path.clone()),
-        ..request.clone()
-    };
-    let kind = detect_source_kind(&request.source_path)?;
-    let (xml, source_disks, warnings) = load_import_source(conn, request, kind)?;
-    let (xml, source_disks) = resolve_disk_references(&xml, &request.source_path, &source_disks)?;
-    let parsed = ParsedDomain::parse(&xml);
-    if parsed.name.trim().is_empty() || parsed.name == "unnamed" {
-        return Err(Error::InvalidConfig(
-            "imported configuration is missing a virtual machine name".into(),
-        ));
-    }
-    let name = if request.name.trim().is_empty() {
-        parsed.name.clone()
-    } else {
-        request.name.trim().to_string()
-    };
-    validate_machine_name(&name)?;
-    let mut uuid = parsed.uuid.clone();
-    let mut xml = xml;
-    let mut extra_warnings = warnings;
-    if request.generate_new_identity {
-        uuid = unique_uuid(conn)?;
-        xml = replace_first_child(&xml, "uuid", &uuid);
-        xml = replace_first_child(&xml, "name", &name);
-        let macs = allocate_macs(conn, extract_macs(&xml).len())?;
-        xml = replace_macs(&xml, &macs);
-        extra_warnings.push(
-            "A new UUID and MAC addresses will be generated so the imported guest does not collide with existing definitions.".into(),
-        );
-    } else {
-        xml = replace_first_child(&xml, "name", &name);
-    }
-    if uuid.is_empty() {
-        uuid = unique_uuid(conn)?;
-        xml = replace_first_child(&xml, "uuid", &uuid);
-        extra_warnings
-            .push("The source definition had no UUID, so a new UUID was assigned.".into());
-    }
-
-    let dest_dir = destination_directory(conn, request)?;
-    let copy_media = kind == ImportSourceKind::Package && request.copy_disks;
-    let mut disks = Vec::new();
-    for (index, source_path) in source_disks.iter().enumerate() {
-        if source_path.is_empty() || source_path == "unspecified" {
-            continue;
-        }
-        let resolved = source_path.clone();
-        let removable = parsed
-            .disks
-            .get(index)
-            .is_some_and(|disk| matches!(disk.device.as_str(), "cdrom" | "floppy"));
-        if !Path::new(&resolved).is_file() {
-            if removable {
-                xml = eject(&xml, &resolved)?;
-                extra_warnings.push(format!(
-                    "The medium {resolved} was not found. The drive is imported empty."
-                ));
-                continue;
-            }
-            return Err(Error::NotFound(format!(
-                "disk image was not found: {resolved}"
-            )));
-        }
-        let (format, capacity) = inspect_format(&resolved);
-        if format == ImageFormat::Iso && copy_media {
-            // The package may be deleted after the import.
-            let dest_name =
-                volume_file_name_for(&format!("{name}-disk{}", index + 1), DiskFormat::Iso);
-            disks.push(ImportDiskReview {
-                dest_path: Path::new(&dest_dir).join(&dest_name).display().to_string(),
-                source_path: resolved,
-                source_format: format,
-                dest_name,
-                dest_format: DiskFormat::Iso,
-                convert: false,
-                capacity_bytes: capacity,
-            });
-            continue;
-        }
-        if format == ImageFormat::Iso {
-            extra_warnings.push(format!(
-                "The optical image is not copied and stays at {resolved}"
-            ));
-            continue;
-        }
-        if !format.importable() {
-            return Err(Error::InvalidConfig(format!(
-                "disk format {} is not supported for import: {resolved}",
-                format.label()
-            )));
-        }
-        let dest_format = request.dest_format;
-        let convert = format.as_disk_format() != Some(dest_format) || format == ImageFormat::Vmdk;
-        let dest_name = volume_file_name_for(&format!("{name}-disk{}", index + 1), dest_format);
-        let dest_path = if request.copy_disks {
-            Path::new(&dest_dir).join(&dest_name).display().to_string()
-        } else {
-            resolved.clone()
-        };
-        disks.push(ImportDiskReview {
-            source_path: resolved,
-            source_format: format,
-            dest_name,
-            dest_path,
-            dest_format,
-            convert,
-            capacity_bytes: capacity,
-        });
-        if convert {
-            extra_warnings.push(format!(
-                "{} will be converted from {} to {}",
-                source_path,
-                format.label(),
-                match dest_format {
-                    DiskFormat::Raw => "raw",
-                    _ => "qcow2",
-                }
-            ));
-        }
-    }
-
-    xml = sanitize_import_xml(&xml);
-    let macs = extract_macs(&xml);
-    let conflicts = detect_conflicts(conn, &name, &uuid, &macs, &disks, request.copy_disks)?;
-    if parsed.tpm {
-        extra_warnings.push(
-            "TPM device configuration is preserved. TPM state and secrets are not imported.".into(),
-        );
-    }
-    if existing_nvram_path(&xml).is_some() {
-        extra_warnings.push(
-            "Firmware variable files are not imported. A fresh NVRAM file is created when needed."
-                .into(),
-        );
-    }
-    if !parsed.host_pci_devices.is_empty() {
-        extra_warnings.push(
-            "Assigned host PCI devices are not imported. Assign a GPU of this computer in the GPU window."
-                .into(),
-        );
-    }
-    let gpu_metadata = if parsed.gpu_mode.is_empty() || parsed.gpu_mode == "permanent-passthrough" {
-        "emulated".into()
-    } else {
-        format!("{} (preserved, not activated)", parsed.gpu_mode)
-    };
-    Ok(ImportReview {
-        source_kind: kind,
-        source_path: request.source_path.clone(),
-        name,
-        uuid,
-        firmware: firmware_label(parsed.firmware).into(),
-        chipset: match parsed.chipset {
-            veyron_core::vm::config::Chipset::Q35 => "Q35".into(),
-            veyron_core::vm::config::Chipset::I440fx => "i440FX".into(),
-        },
-        vcpus: parsed.vcpus.max(1),
-        memory_mib: parsed.memory_mib.max(1),
-        disks,
-        mac_addresses: macs,
-        gpu_metadata,
-        warnings: extra_warnings,
-        conflicts,
-        sanitized_xml: xml,
-    })
-}
-
-fn load_import_source(
-    conn: &Connect,
-    request: &ImportInspectRequest,
-    kind: ImportSourceKind,
-) -> Result<(String, Vec<String>, Vec<String>)> {
-    let mut warnings = Vec::new();
-    match kind {
-        ImportSourceKind::DomainXml => {
-            let xml = fs::read_to_string(&request.source_path)
-                .map_err(|err| Error::InvalidConfig(format!("could not read domain XML: {err}")))?;
-            require_domain_xml(&xml)?;
-            let parsed = ParsedDomain::parse(&xml);
-            Ok((
-                xml,
-                parsed.disks.iter().map(|disk| disk.path.clone()).collect(),
-                warnings,
-            ))
-        }
-        ImportSourceKind::DiskImage => {
-            let (format, _) = inspect_format(&request.source_path);
-            if !format.importable() {
-                return Err(Error::InvalidConfig(format!(
-                    "disk format {} is not supported for import",
-                    format.label()
-                )));
-            }
-            let name = if request.name.trim().is_empty() {
-                Path::new(&request.source_path)
-                    .file_stem()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("imported-guest")
-                    .to_string()
-            } else {
-                request.name.trim().to_string()
-            };
-            validate_machine_name(&name)?;
-            let mut config = VmConfig::new(fresh_vm_id(), name);
-            config.networks = vec![veyron_core::vm::config::NetworkConfig {
-                attachment: veyron_core::vm::config::NetworkAttachment::Nat,
-                model: veyron_core::vm::config::NetworkModel::Virtio,
-                bridge: None,
-                mac_address: None,
-            }];
-            let firmware = resolve_firmware(config.firmware)?;
-            let uri = conn.uri().unwrap_or_else(|_| "qemu:///session".into());
-            let xml = render_domain_xml(
-                &config,
-                firmware.as_ref(),
-                firmware
-                    .as_ref()
-                    .map(|_| "/var/lib/veyron/imported_VARS.fd"),
-                &request.source_path,
-                format.as_disk_format().unwrap_or(DiskFormat::Qcow2),
-                None,
-                uri.contains("session"),
-            );
-            warnings.push(
-                "No domain XML was supplied, so Veyron created a default Q35/UEFI definition for the disk image.".into(),
-            );
-            Ok((xml, vec![request.source_path.clone()], warnings))
-        }
-        ImportSourceKind::Package => {
-            let dir = Path::new(&request.source_path);
-            let xml_path = find_package_xml(dir)?;
-            let xml = fs::read_to_string(&xml_path).map_err(|err| {
-                Error::InvalidConfig(format!("could not read package domain XML: {err}"))
-            })?;
-            require_domain_xml(&xml)?;
-            if dir.join("firmware.json").is_file() {
-                warnings.push("Package firmware metadata was found and will be reviewed.".into());
-            }
-            let parsed = ParsedDomain::parse(&xml);
-            for disk in &parsed.disks {
-                check_package_disk(dir, &disk.path, &mut warnings)?;
-            }
-            let omitted = fs::read_to_string(dir.join("metadata.json"))
-                .ok()
-                .and_then(|text| serde_json::from_str::<PackageMetadata>(&text).ok())
-                .map(|metadata| metadata.omitted_disks)
-                .unwrap_or_default();
-            for disk in omitted {
-                warnings.push(format!(
-                    "Disk {} ({}) was left out when this package was exported.",
-                    disk.target, disk.file
-                ));
-            }
-            Ok((
-                xml,
-                parsed.disks.iter().map(|disk| disk.path.clone()).collect(),
-                warnings,
-            ))
-        }
-    }
-}
-
-/// Check that a disk named by a package is in the package.
-///
-/// Packages written before disks could be left out cleanly may name a file of
-/// the original host. That works only while the file is still there.
-fn check_package_disk(dir: &Path, disk: &str, warnings: &mut Vec<String>) -> Result<()> {
-    if disk.is_empty() || disk == "unspecified" {
-        return Ok(());
-    }
-    if Path::new(disk).is_absolute() {
-        if Path::new(disk).exists() {
-            warnings.push(format!(
-                "The package does not contain {disk}. It is read from its original place on this computer."
-            ));
-            return Ok(());
-        }
-        return Err(Error::NotFound(format!(
-            "the package is incomplete: it refers to {disk}, which is neither in the package nor on this computer"
-        )));
-    }
-    let inside = match (dir.canonicalize(), dir.join(disk).canonicalize()) {
-        (Ok(root), Ok(path)) => path.starts_with(root),
-        // A missing file is reported when the disks are reviewed.
-        _ => !Path::new(disk)
-            .components()
-            .any(|part| part == std::path::Component::ParentDir),
-    };
-    if inside {
-        Ok(())
-    } else {
-        Err(Error::InvalidConfig(format!(
-            "the package refers to {disk}, which is outside of the package"
-        )))
-    }
-}
-
 /// Empty the drive that holds `path`.
-fn eject(xml: &str, path: &str) -> Result<String> {
+pub(crate) fn eject(xml: &str, path: &str) -> Result<String> {
     map_disks(xml, |block| {
         Ok(Some(match open_tag(block, "<source") {
             Some(source) if disk_file(block).as_deref() == Some(path) => {
@@ -1081,178 +91,7 @@ fn eject(xml: &str, path: &str) -> Result<String> {
     })
 }
 
-fn detect_conflicts(
-    conn: &Connect,
-    name: &str,
-    uuid: &str,
-    macs: &[String],
-    disks: &[ImportDiskReview],
-    copy_disks: bool,
-) -> Result<Vec<ImportConflict>> {
-    let mut conflicts = Vec::new();
-    if if_absent(|| conn.lookup_domain_by_name(name)).is_ok() {
-        conflicts.push(ImportConflict {
-            kind: "name".into(),
-            value: name.to_string(),
-            existing: name.to_string(),
-        });
-    }
-    if !uuid.is_empty() && if_absent(|| conn.lookup_domain_by_uuid_string(uuid)).is_ok() {
-        conflicts.push(ImportConflict {
-            kind: "uuid".into(),
-            value: uuid.to_string(),
-            existing: uuid.to_string(),
-        });
-    }
-    let used_macs = existing_macs(conn)?;
-    for mac in macs {
-        if used_macs.contains(&mac.to_ascii_lowercase()) {
-            conflicts.push(ImportConflict {
-                kind: "mac".into(),
-                value: mac.clone(),
-                existing: "another virtual machine".into(),
-            });
-        }
-    }
-    for disk in disks {
-        let path = if copy_disks {
-            disk.dest_path.as_str()
-        } else {
-            disk.source_path.as_str()
-        };
-        if Path::new(path).exists() && copy_disks {
-            conflicts.push(ImportConflict {
-                kind: "disk".into(),
-                value: path.to_string(),
-                existing: "an existing file".into(),
-            });
-        }
-        if let Some((owner, _)) = volume_used_by_any_domain(conn, path)? {
-            conflicts.push(ImportConflict {
-                kind: "disk".into(),
-                value: path.to_string(),
-                existing: owner,
-            });
-        }
-    }
-    Ok(conflicts)
-}
-
-fn copy_or_convert_disk(
-    conn: &Connect,
-    request: &ImportInspectRequest,
-    disk: &ImportDiskReview,
-    control: &dyn OperationControl,
-    rollback: &mut Rollback,
-) -> Result<String> {
-    validate_new_file(&disk.dest_path)?;
-    if !Path::new(&disk.source_path).is_file() {
-        return Err(Error::NotFound(format!(
-            "imported disk was not found: {}",
-            disk.source_path
-        )));
-    }
-    if !request.pool.trim().is_empty() {
-        let uri = conn
-            .uri()
-            .map_err(|err| map_virt_error(err, "read connection URI"))?;
-        let pool = resolve_pool_by_name(conn, &uri, request.pool.trim())?;
-        activate_storage_pool(&pool)?;
-        refresh_storage_pool(&pool)?;
-        if if_absent(|| pool.lookup_storage_vol_by_name(&disk.dest_name)).is_ok() {
-            return Err(Error::AlreadyExists(format!(
-                "storage volume {} already exists",
-                disk.dest_name
-            )));
-        }
-    } else if let Some(parent) = Path::new(&disk.dest_path).parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            Error::InvalidConfig(format!("could not create destination directory: {err}"))
-        })?;
-    }
-
-    // Registered first, so a copy that stops halfway is removed as well.
-    rollback.files.push(CreatedFile {
-        path: disk.dest_path.clone(),
-        pool: if request.pool.trim().is_empty() {
-            None
-        } else {
-            Some(request.pool.trim().to_string())
-        },
-        volume: if request.pool.trim().is_empty() {
-            None
-        } else {
-            Some(disk.dest_name.clone())
-        },
-    });
-    copy_image(
-        &disk.source_path,
-        None,
-        &disk.dest_path,
-        disk.convert.then_some(disk.dest_format),
-        control,
-    )?;
-    if !request.pool.trim().is_empty() {
-        if let Ok(pool) = if_absent(|| conn.lookup_storage_pool_by_name(request.pool.trim())) {
-            let _ = refresh_storage_pool(&pool);
-        }
-    }
-    Ok(disk.dest_path.clone())
-}
-
-fn destination_directory(conn: &Connect, request: &ImportInspectRequest) -> Result<String> {
-    if !request.destination_dir.trim().is_empty() {
-        return Ok(request.destination_dir.trim().to_string());
-    }
-    if !request.pool.trim().is_empty() {
-        return storage_pool_path(conn, &request.pool);
-    }
-    Ok(String::new())
-}
-
-fn prepare_import_firmware(
-    xml: &str,
-    first_disk: Option<&str>,
-    rollback: &mut Rollback,
-) -> Result<String> {
-    let parsed = ParsedDomain::parse(xml);
-    if matches!(parsed.firmware, FirmwareKind::Bios) {
-        return Ok(strip_nvram(xml));
-    }
-    let Some(disk_path) = first_disk else {
-        return Ok(xml.to_string());
-    };
-    let firmware = resolve_firmware(parsed.firmware)?;
-    let Some(files) = firmware else {
-        return Ok(xml.to_string());
-    };
-    let destination = nvram_path_for(disk_path);
-    if Path::new(&destination).exists() {
-        return Err(Error::AlreadyExists(format!(
-            "firmware variable file {destination} already exists"
-        )));
-    }
-    if let Some(parent) = Path::new(&destination).parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            Error::Hypervisor(format!("could not prepare firmware directory: {err}"))
-        })?;
-    }
-    fs::copy(&files.vars_template, &destination).map_err(|err| {
-        Error::Hypervisor(format!("could not create firmware variable file: {err}"))
-    })?;
-    rollback.files.push(CreatedFile {
-        path: destination.clone(),
-        pool: None,
-        volume: None,
-    });
-    Ok(rewrite_nvram(
-        xml,
-        &files.vars_template.display().to_string(),
-        &destination,
-    ))
-}
-
-fn inspect_format(path: &str) -> (ImageFormat, u64) {
+pub(crate) fn inspect_format(path: &str) -> (ImageFormat, u64) {
     if path.is_empty() || !Path::new(path).is_file() {
         return (ImageFormat::Unknown, 0);
     }
@@ -1294,65 +133,6 @@ fn inspect_format(path: &str) -> (ImageFormat, u64) {
     (format, capacity)
 }
 
-/// Copy a disk image, converting it when `convert` names a format.
-///
-/// An image with a backing file is flattened, because the copy has to work
-/// without it. The copy stops when `control` is cancelled, and an incomplete
-/// file is removed.
-///
-/// `source_format` is the format the definition names, when there is one.
-fn copy_image(
-    source: &str,
-    source_format: Option<&str>,
-    dest: &str,
-    convert: Option<DiskFormat>,
-    control: &dyn OperationControl,
-) -> Result<()> {
-    validate_new_file(dest)?;
-    let convert = convert.or_else(|| {
-        (source_format != Some("raw") && has_backing_file(source)).then_some(DiskFormat::Qcow2)
-    });
-    let mut command = match convert {
-        Some(format) => {
-            let mut command = Command::new("qemu-img");
-            command.arg("convert");
-            if let Some(source_format) = source_format {
-                command.args(["-f", source_format]);
-            }
-            command.args(["-O", driver_type(format), source, dest]);
-            command
-        }
-        None => {
-            let mut command = Command::new("cp");
-            command.args(["--reflink=auto", "--sparse=auto", "--", source, dest]);
-            command
-        }
-    };
-    let result = run_cancellable(&mut command, &|| control.cancelled());
-    if result.is_err() {
-        let _ = fs::remove_file(dest);
-    }
-    result.map_err(|error| match error {
-        Error::Hypervisor(detail) => {
-            Error::Hypervisor(format!("could not copy disk {source}: {detail}"))
-        }
-        other => other,
-    })
-}
-
-/// Whether an image needs another file, as a backing file or external data.
-fn has_backing_file(path: &str) -> bool {
-    Command::new("qemu-img")
-        .args(["info", "--force-share", path])
-        .env("LC_ALL", "C")
-        .output()
-        .is_ok_and(|output| {
-            String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-                line.starts_with("backing file: ") || line.trim().starts_with("data file: ")
-            })
-        })
-}
-
 /// Run a copy tool to the end, or stop it as soon as `cancelled` says so.
 pub(crate) fn run_cancellable(command: &mut Command, cancelled: &dyn Fn() -> bool) -> Result<()> {
     let failed = |err: std::io::Error| Error::Hypervisor(err.to_string());
@@ -1383,12 +163,17 @@ pub(crate) fn run_cancellable(command: &mut Command, cancelled: &dyn Fn() -> boo
     Err(Error::Hypervisor(detail.trim().to_string()))
 }
 
-fn sanitize_export_xml(xml: &str, nvram_placeholder: Option<&str>) -> String {
+pub(crate) fn sanitize_export_xml(xml: &str, nvram_placeholder: Option<&str>) -> String {
     let mut updated = strip_passwords(xml);
     updated = strip_tpm_state(&updated);
     if let Some(placeholder) = nvram_placeholder {
         if existing_nvram_path(&updated).is_some() {
             updated = rewrite_nvram_path_only(&updated, placeholder);
+            if nvram_template(&updated).is_some_and(|template| {
+                crate::secure_boot::is_own_template(std::path::Path::new(&template))
+            }) {
+                updated = strip_attr(&updated, "template");
+            }
         }
     } else {
         updated = strip_nvram(&updated);
@@ -1396,12 +181,12 @@ fn sanitize_export_xml(xml: &str, nvram_placeholder: Option<&str>) -> String {
     updated
 }
 
-fn sanitize_import_xml(xml: &str) -> String {
+pub(crate) fn sanitize_import_xml(xml: &str) -> String {
     // PCI addresses name other hardware on another computer.
     crate::gpu_xml::without_host_pci(&strip_tpm_state(&strip_passwords(xml)))
 }
 
-fn strip_passwords(xml: &str) -> String {
+pub(crate) fn strip_passwords(xml: &str) -> String {
     let mut updated = xml.to_string();
     for attr in ["passwd", "password"] {
         updated = strip_attr(&updated, attr);
@@ -1409,7 +194,7 @@ fn strip_passwords(xml: &str) -> String {
     updated
 }
 
-fn strip_attr(xml: &str, attr: &str) -> String {
+pub(crate) fn strip_attr(xml: &str, attr: &str) -> String {
     let mut updated = xml.to_string();
     for quote in ['\'', '"'] {
         let key = format!("{attr}={quote}");
@@ -1429,7 +214,7 @@ fn strip_attr(xml: &str, attr: &str) -> String {
     updated
 }
 
-fn strip_tpm_state(xml: &str) -> String {
+pub(crate) fn strip_tpm_state(xml: &str) -> String {
     let mut updated = xml.to_string();
     for needle in ["source path=", "source dir="] {
         if updated.contains("<tpm") {
@@ -1440,11 +225,11 @@ fn strip_tpm_state(xml: &str) -> String {
     updated
 }
 
-fn strip_nvram(xml: &str) -> String {
+pub(crate) fn strip_nvram(xml: &str) -> String {
     remove_elements(xml, "nvram")
 }
 
-fn rewrite_nvram(xml: &str, template: &str, path: &str) -> String {
+pub(crate) fn rewrite_nvram(xml: &str, template: &str, path: &str) -> String {
     let stripped = strip_nvram(xml);
     if let Some(os_end) = stripped.find("</os>") {
         let insertion = format!(
@@ -1462,7 +247,7 @@ fn rewrite_nvram(xml: &str, template: &str, path: &str) -> String {
     }
 }
 
-fn rewrite_nvram_path_only(xml: &str, placeholder: &str) -> String {
+pub(crate) fn rewrite_nvram_path_only(xml: &str, placeholder: &str) -> String {
     if let Some(current) = existing_nvram_path(xml) {
         xml.replacen(&current, placeholder, 1)
     } else {
@@ -1470,89 +255,43 @@ fn rewrite_nvram_path_only(xml: &str, placeholder: &str) -> String {
     }
 }
 
-fn remove_elements(xml: &str, tag: &str) -> String {
-    let mut updated = xml.to_string();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    while let Some(start) = updated.find(&open) {
-        let rest = &updated[start..];
-        let end = if let Some(self_close) = rest.find("/>") {
-            let close_at = rest.find(&close).unwrap_or(usize::MAX);
-            if self_close < close_at {
-                start + self_close + 2
-            } else if close_at != usize::MAX {
-                start + close_at + close.len()
-            } else {
-                break;
-            }
-        } else if let Some(close_at) = rest.find(&close) {
-            start + close_at + close.len()
-        } else {
-            break;
+/// Remove every element with this name, together with what it contains.
+pub(crate) fn remove_elements(xml: &str, tag: &str) -> String {
+    let mut kept = String::with_capacity(xml.len());
+    let mut depth = 0_usize;
+    let mut rest = xml;
+    while let Some(start) = rest.find('<') {
+        if depth == 0 {
+            kept.push_str(&rest[..start]);
+        }
+        let from = &rest[start..];
+        let end = from.find('>').map_or(from.len(), |end| end + 1);
+        let markup = &from[..end];
+        let name = |text: &str| {
+            text.strip_prefix(tag).is_some_and(|after| {
+                after.starts_with(|next: char| next == '>' || next == '/' || next.is_whitespace())
+            })
         };
-        updated.replace_range(start..end, "");
+        if markup.strip_prefix("</").is_some_and(name) {
+            depth = depth.saturating_sub(1);
+        } else if markup.strip_prefix('<').is_some_and(name) {
+            if !markup.ends_with("/>") {
+                depth += 1;
+            }
+        } else if depth == 0 {
+            kept.push_str(markup);
+        }
+        rest = &from[end..];
     }
-    updated
-}
-
-fn firmware_metadata(xml: &str, parsed: &ParsedDomain) -> FirmwareMetadata {
-    let loader = first_loader(xml).unwrap_or_default();
-    let template = nvram_template(xml).unwrap_or_default();
-    FirmwareMetadata {
-        firmware: firmware_label(parsed.firmware).into(),
-        chipset: match parsed.chipset {
-            veyron_core::vm::config::Chipset::Q35 => "q35".into(),
-            veyron_core::vm::config::Chipset::I440fx => "i440fx".into(),
-        },
-        loader,
-        nvram_template: template,
-        nvram_exported: false,
-        note: "NVRAM contents, TPM state, and credentials are omitted from export packages.".into(),
+    if depth == 0 {
+        kept.push_str(rest);
     }
-}
-
-fn package_metadata(
-    parsed: &ParsedDomain,
-    xml: &str,
-    disks: &[PackageDisk],
-    omitted: &[OmittedDisk],
-) -> PackageMetadata {
-    PackageMetadata {
-        name: parsed.name.clone(),
-        uuid: parsed.uuid.clone(),
-        firmware: firmware_label(parsed.firmware).into(),
-        chipset: match parsed.chipset {
-            veyron_core::vm::config::Chipset::Q35 => "q35".into(),
-            veyron_core::vm::config::Chipset::I440fx => "i440fx".into(),
-        },
-        vcpus: parsed.vcpus,
-        memory_mib: parsed.memory_mib,
-        disks: disks.to_vec(),
-        omitted_disks: omitted.to_vec(),
-        gpu_metadata: if xml.contains("veyron:assignment") || !parsed.gpu_mode.is_empty() {
-            parsed.gpu_mode.clone()
-        } else {
-            "emulated".into()
-        },
-    }
-}
-
-fn write_new_file(path: &Path, contents: &str, rollback: &mut Rollback) -> Result<()> {
-    validate_new_file(&path.display().to_string())?;
-    fs::write(path, contents).map_err(|err| {
-        Error::InvalidConfig(format!("could not write {}: {err}", path.display()))
-    })?;
-    rollback.files.push(CreatedFile {
-        path: path.display().to_string(),
-        pool: None,
-        volume: None,
-    });
-    Ok(())
+    kept
 }
 
 /// The package a definition belongs to. A file dialog can pick only the
 /// `domain.xml` of a package, not its folder.
-fn package_of_definition(path: &str) -> Option<String> {
+pub(crate) fn package_of_definition(path: &str) -> Option<String> {
     let path = Path::new(path);
     let dir = path.parent()?;
     (path.is_file()
@@ -1562,7 +301,7 @@ fn package_of_definition(path: &str) -> Option<String> {
     .then(|| dir.display().to_string())
 }
 
-fn find_package_xml(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn find_package_xml(dir: &Path) -> Result<PathBuf> {
     let preferred = dir.join("domain.xml");
     if preferred.is_file() {
         return Ok(preferred);
@@ -1580,7 +319,7 @@ fn find_package_xml(dir: &Path) -> Result<PathBuf> {
     ))
 }
 
-fn resolve_disk_path(source: &str, disk: &str) -> String {
+pub(crate) fn resolve_disk_path(source: &str, disk: &str) -> String {
     let path = Path::new(disk);
     if path.is_absolute() {
         return disk.to_string();
@@ -1594,7 +333,7 @@ fn resolve_disk_path(source: &str, disk: &str) -> String {
     root.join(disk).display().to_string()
 }
 
-fn require_domain_xml(xml: &str) -> Result<()> {
+pub(crate) fn require_domain_xml(xml: &str) -> Result<()> {
     if !xml.contains("<domain") {
         return Err(Error::InvalidConfig(
             "the selected file is not a libvirt domain definition".into(),
@@ -1603,7 +342,7 @@ fn require_domain_xml(xml: &str) -> Result<()> {
     Ok(())
 }
 
-fn disk_file_name(source: &str, format: DiskFormat, index: usize) -> String {
+pub(crate) fn disk_file_name(source: &str, format: DiskFormat, index: usize) -> String {
     let stem = Path::new(source)
         .file_stem()
         .and_then(|value| value.to_str())
@@ -1615,18 +354,7 @@ fn disk_file_name(source: &str, format: DiskFormat, index: usize) -> String {
     }
 }
 
-fn nvram_path_for(disk_path: &str) -> String {
-    let path = Path::new(disk_path);
-    let stem = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("guest");
-    path.with_file_name(format!("{stem}_VARS.fd"))
-        .display()
-        .to_string()
-}
-
-fn firmware_label(kind: FirmwareKind) -> &'static str {
+pub(crate) fn firmware_label(kind: FirmwareKind) -> &'static str {
     match kind {
         FirmwareKind::Bios => "BIOS",
         FirmwareKind::Uefi => "UEFI",
@@ -1634,7 +362,7 @@ fn firmware_label(kind: FirmwareKind) -> &'static str {
     }
 }
 
-fn parse_virtual_size(text: &str) -> Option<u64> {
+pub(crate) fn parse_virtual_size(text: &str) -> Option<u64> {
     for line in text.lines() {
         if !line.to_ascii_lowercase().contains("virtual size") {
             continue;
@@ -1652,7 +380,12 @@ fn parse_virtual_size(text: &str) -> Option<u64> {
 ///
 /// The driver type must follow the file. A guest that is told a qcow2 file is
 /// raw sees the image headers as its disk and overwrites them.
-fn replace_disk_path(xml: &str, source: &str, target: &str, format: &str) -> Result<String> {
+pub(crate) fn replace_disk_path(
+    xml: &str,
+    source: &str,
+    target: &str,
+    format: &str,
+) -> Result<String> {
     let mut found = false;
     let updated = map_disks(xml, |block| {
         if disk_file(block).as_deref() != Some(source) {
@@ -1670,13 +403,13 @@ fn replace_disk_path(xml: &str, source: &str, target: &str, format: &str) -> Res
     }
 }
 
-fn open_tag(block: &str, tag: &str) -> Option<std::ops::Range<usize>> {
+pub(crate) fn open_tag(block: &str, tag: &str) -> Option<std::ops::Range<usize>> {
     let start = block.find(tag)?;
     let end = start + block[start..].find('>')? + 1;
     Some(start..end)
 }
 
-fn disk_file(block: &str) -> Option<String> {
+pub(crate) fn disk_file(block: &str) -> Option<String> {
     attr_value(&block[open_tag(block, "<source ")?], "file").map(|path| {
         path.replace("&lt;", "<")
             .replace("&gt;", ">")
@@ -1686,7 +419,7 @@ fn disk_file(block: &str) -> Option<String> {
     })
 }
 
-fn rewrite_disk_block(block: &str, target: &str, format: &str) -> String {
+pub(crate) fn rewrite_disk_block(block: &str, target: &str, format: &str) -> String {
     // A copied disk stands alone, so recorded backing files no longer apply.
     let mut updated = remove_elements(block, "backingStore");
     if let Some(range) = open_tag(&updated, "<source ") {
@@ -1708,7 +441,7 @@ fn rewrite_disk_block(block: &str, target: &str, format: &str) -> String {
 }
 
 /// Make paths relative to the import source absolute.
-fn resolve_disk_references(
+pub(crate) fn resolve_disk_references(
     xml: &str,
     source: &str,
     disks: &[String],
@@ -1730,14 +463,14 @@ fn resolve_disk_references(
     Ok((xml, resolved))
 }
 
-fn driver_type(format: DiskFormat) -> &'static str {
+pub(crate) fn driver_type(format: DiskFormat) -> &'static str {
     match format {
         DiskFormat::Qcow2 => "qcow2",
         DiskFormat::Raw | DiskFormat::Iso => "raw",
     }
 }
 
-fn replace_first_child(xml: &str, tag: &str, value: &str) -> String {
+pub(crate) fn replace_first_child(xml: &str, tag: &str, value: &str) -> String {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     if let Some(start) = xml.find(&open) {
@@ -1754,7 +487,7 @@ fn replace_first_child(xml: &str, tag: &str, value: &str) -> String {
     xml.to_string()
 }
 
-fn extract_macs(xml: &str) -> Vec<String> {
+pub(crate) fn extract_macs(xml: &str) -> Vec<String> {
     let mut macs = Vec::new();
     let mut rest = xml;
     while let Some(start) = rest.find("<mac ") {
@@ -1772,7 +505,7 @@ fn extract_macs(xml: &str) -> Vec<String> {
     macs
 }
 
-fn replace_macs(xml: &str, macs: &[String]) -> String {
+pub(crate) fn replace_macs(xml: &str, macs: &[String]) -> String {
     let mut updated = xml.to_string();
     let mut index = 0;
     while let Some(start) = updated.find("<mac ") {
@@ -1791,7 +524,7 @@ fn replace_macs(xml: &str, macs: &[String]) -> String {
     updated
 }
 
-fn existing_macs(conn: &Connect) -> Result<HashSet<String>> {
+pub(crate) fn existing_macs(conn: &Connect) -> Result<HashSet<String>> {
     let domains = conn
         .list_all_domains(LIST_FLAGS)
         .map_err(|err| map_virt_error(err, "list domains for MAC conflict detection"))?;
@@ -1805,52 +538,7 @@ fn existing_macs(conn: &Connect) -> Result<HashSet<String>> {
     Ok(used)
 }
 
-fn allocate_macs(conn: &Connect, count: usize) -> Result<Vec<String>> {
-    let mut used = existing_macs(conn)?;
-    let mut macs = Vec::new();
-    for _ in 0..count.max(1) {
-        let mac = fresh_mac(&used)?;
-        used.insert(mac.clone());
-        macs.push(mac);
-    }
-    Ok(macs)
-}
-
-fn fresh_mac(used: &HashSet<String>) -> Result<String> {
-    for _ in 0..64 {
-        let id = fresh_vm_id();
-        let hex: String = id
-            .as_str()
-            .chars()
-            .filter(|ch| ch.is_ascii_hexdigit())
-            .collect();
-        if hex.len() < 6 {
-            continue;
-        }
-        let mac =
-            format!("52:54:00:{}:{}:{}", &hex[0..2], &hex[2..4], &hex[4..6]).to_ascii_lowercase();
-        if !used.contains(&mac) {
-            return Ok(mac);
-        }
-    }
-    Err(Error::Hypervisor(
-        "could not allocate a unique MAC address for the imported virtual machine".into(),
-    ))
-}
-
-fn unique_uuid(conn: &Connect) -> Result<String> {
-    for _ in 0..16 {
-        let id = fresh_vm_id();
-        if if_absent(|| conn.lookup_domain_by_uuid_string(id.as_str())).is_err() {
-            return Ok(id.as_str().to_string());
-        }
-    }
-    Err(Error::Hypervisor(
-        "could not allocate a unique UUID for the imported virtual machine".into(),
-    ))
-}
-
-fn first_loader(xml: &str) -> Option<String> {
+pub(crate) fn first_loader(xml: &str) -> Option<String> {
     let start = xml.find("<loader")?;
     let block = &xml[start..];
     let open_end = block.find('>')?;
@@ -1859,14 +547,14 @@ fn first_loader(xml: &str) -> Option<String> {
     Some(rest[..end].trim().to_string())
 }
 
-fn nvram_template(xml: &str) -> Option<String> {
+pub(crate) fn nvram_template(xml: &str) -> Option<String> {
     let start = xml.find("<nvram")?;
     let block = &xml[start..];
     let open_end = block.find('>')?;
     attr_value(&block[..open_end], "template")
 }
 
-fn attr_value(open: &str, attr: &str) -> Option<String> {
+pub(crate) fn attr_value(open: &str, attr: &str) -> Option<String> {
     for quote in ['"', '\''] {
         let key = format!("{attr}={quote}");
         if let Some(start) = open.find(&key) {
@@ -1879,20 +567,20 @@ fn attr_value(open: &str, attr: &str) -> Option<String> {
     None
 }
 
-fn lookup_domain(conn: &Connect, id: &VmId) -> Result<Domain> {
+pub(crate) fn lookup_domain(conn: &Connect, id: &VmId) -> Result<Domain> {
     if_absent(|| conn.lookup_domain_by_uuid_string(id.as_str()))
         .or_else(|_| conn.lookup_domain_by_name(id.as_str()))
         .map_err(|err| map_virt_error(err, &format!("lookup {}", id.as_str())))
 }
 
-fn inactive_xml(domain: &Domain) -> Result<String> {
+pub(crate) fn inactive_xml(domain: &Domain) -> Result<String> {
     domain
         .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
         .or_else(|_| domain.xml_desc(0))
         .map_err(|err| map_virt_error(err, "read inactive domain XML"))
 }
 
-fn summary_from_domain(domain: &Domain) -> Result<VmSummary> {
+pub(crate) fn summary_from_domain(domain: &Domain) -> Result<VmSummary> {
     let name = domain
         .name()
         .map_err(|err| map_virt_error(err, "read domain name"))?;
@@ -1912,10 +600,11 @@ fn summary_from_domain(domain: &Domain) -> Result<VmSummary> {
         id: VmId::new(uuid),
         name,
         state,
+        reason: Default::default(),
     })
 }
 
-fn report(control: &dyn OperationControl, stage: &str, message: &str, percent: u8) {
+pub(crate) fn report(control: &dyn OperationControl, stage: &str, message: &str, percent: u8) {
     control.report(OperationProgress {
         stage: stage.into(),
         message: message.into(),
@@ -1925,7 +614,7 @@ fn report(control: &dyn OperationControl, stage: &str, message: &str, percent: u
     });
 }
 
-fn check_cancelled(control: &dyn OperationControl, message: &str) -> Result<()> {
+pub(crate) fn check_cancelled(control: &dyn OperationControl, message: &str) -> Result<()> {
     if control.cancelled() {
         Err(Error::Interrupted(message.into()))
     } else {
@@ -1933,10 +622,37 @@ fn check_cancelled(control: &dyn OperationControl, message: &str) -> Result<()> 
     }
 }
 
+/// The text of an error without the prefix of its kind, to put it into another.
+pub(crate) fn detail(error: &Error) -> String {
+    match error {
+        Error::InvalidConfig(text)
+        | Error::ConnectionFailed(text)
+        | Error::PermissionDenied(text)
+        | Error::NotFound(text)
+        | Error::Hypervisor(text)
+        | Error::AlreadyExists(text)
+        | Error::InvalidState(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn chipset_name(parsed: &ParsedDomain) -> &'static str {
+    match parsed.chipset {
+        veyron_core::vm::config::Chipset::Q35 => "q35",
+        veyron_core::vm::config::Chipset::I440fx => "i440fx",
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use veyron_core::portability::{CancelAfter, NoopControl};
+    use crate::import::{check_package_disk, discard, import_vm, inspect_import};
+    use crate::package::{boot_disk_target, export_vm, plan_export, verify_self_contained};
+    use std::os::unix::fs::MetadataExt;
+    use veyron_core::portability::{
+        validate_new_file, CancelAfter, ExportDiskChoice, ExportKind, ExportRequest,
+        ImportInspectRequest, NoopControl,
+    };
 
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1996,27 +712,6 @@ mod tests {
         );
         assert_eq!(inspect_format(raw.to_str().unwrap()).0, ImageFormat::Raw);
         assert_eq!(inspect_format(vmdk.to_str().unwrap()).0, ImageFormat::Vmdk);
-        let converted = dir.join("from-vmdk.qcow2");
-        copy_image(
-            vmdk.to_str().unwrap(),
-            None,
-            converted.to_str().unwrap(),
-            Some(DiskFormat::Qcow2),
-            &NoopControl,
-        )
-        .unwrap();
-        assert_eq!(
-            inspect_format(converted.to_str().unwrap()).0,
-            ImageFormat::Qcow2
-        );
-        let exists = copy_image(
-            vmdk.to_str().unwrap(),
-            None,
-            converted.to_str().unwrap(),
-            Some(DiskFormat::Qcow2),
-            &NoopControl,
-        );
-        assert!(matches!(exists, Err(Error::AlreadyExists(_))));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2059,28 +754,6 @@ mod tests {
         fs::write(&existing, b"disk").unwrap();
         assert!(validate_new_file(existing.to_str().unwrap()).is_err());
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn interrupted_package_cleanup_removes_only_created_files() {
-        let dir = temp_dir();
-        let package = dir.join("guest-export");
-        fs::create_dir_all(package.join("disks")).unwrap();
-        fs::write(package.join("domain.xml"), "<domain/>").unwrap();
-        let source = dir.join("source.qcow2");
-        fs::write(&source, b"source").unwrap();
-        let mut rollback = Rollback::new();
-        rollback.package_dir = Some(package.clone());
-        rollback.rollback(None);
-        assert!(!package.exists());
-        assert!(source.exists());
-        let _ = fs::remove_dir_all(&dir);
-        let _ = CancelAfter::new(0);
-        let _ = NoopControl;
-        let _ = ExportDiskChoice {
-            path: source.display().to_string(),
-            include: true,
-        };
     }
 
     /// Disposable powered-off domain, removed again when the test ends.
@@ -2171,6 +844,7 @@ mod tests {
                     })
                     .collect(),
                 convert_format: convert,
+                passthrough: Vec::new(),
                 confirmed: true,
             }
         }
@@ -2279,7 +953,7 @@ mod tests {
             .package_path;
         let request = guest.import(&package, DiskFormat::Qcow2);
         let error =
-            import_vm(&guest.conn, &request, &CancelAfter::new(2)).expect_err("cancelled import");
+            import_vm(&guest.conn, &request, &CancelAfter::new(3)).expect_err("cancelled import");
         assert!(matches!(error, Error::Interrupted(_)), "{error}");
         assert_eq!(fs::read_dir(guest.dir.join("in")).unwrap().count(), 0);
         assert!(guest
@@ -2296,7 +970,7 @@ mod tests {
         let package = export_vm(&guest.conn, &guest.export(None), &NoopControl)
             .unwrap()
             .package_path;
-        // A damaged second disk fails after the first one was copied.
+        // The definition names a file that is only a folder.
         let disk = fs::read_dir(Path::new(&package).join("disks"))
             .unwrap()
             .flatten()
@@ -2386,6 +1060,13 @@ mod tests {
     }
 
     #[test]
+    fn elements_are_removed_with_everything_inside() {
+        let xml = "<a><b x='1'><c/><b><d/></b></b><bc/><b/>text</a>";
+        assert_eq!(remove_elements(xml, "b"), "<a><bc/>text</a>");
+        assert_eq!(remove_elements(xml, "e"), xml);
+    }
+
+    #[test]
     fn emptying_a_drive_removes_nested_source_elements() {
         let xml = "<disk type='file' device='cdrom'><driver name='qemu'/>\
             <source file='/x.iso' index='1'><seclabel model='dac' relabel='no'/></source>\
@@ -2407,6 +1088,7 @@ mod tests {
         request.disks[2].include = false;
         let outcome = export_vm(&guest.conn, &request, &NoopControl).expect("partial export");
         assert_eq!(outcome.warnings.len(), 2, "{:?}", outcome.warnings);
+        assert!(outcome.checked.contains("1 disk(s)"), "{}", outcome.checked);
         let xml = fs::read_to_string(Path::new(&outcome.package_path).join("domain.xml")).unwrap();
         assert!(!xml.contains(guest.dir.to_str().unwrap()), "{xml}");
         assert!(!xml.contains("vdb"), "{xml}");
@@ -2454,6 +1136,855 @@ mod tests {
         let error = export_vm(&guest.conn, &request, &NoopControl).expect_err("no boot disk");
         assert!(error.to_string().contains("boots from"), "{error}");
         assert!(!guest.dir.join("new").exists());
+    }
+
+    /// Cancels as soon as the progress says `0`.
+    struct CancelAt(&'static str, std::sync::atomic::AtomicBool);
+
+    impl CancelAt {
+        fn new(text: &'static str) -> Self {
+            Self(text, false.into())
+        }
+    }
+
+    impl OperationControl for CancelAt {
+        fn cancelled(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn report(&self, progress: OperationProgress) {
+            if progress.message.contains(self.0) {
+                self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Identity and time of a file, which a second copy would change.
+    fn written(path: &Path) -> (u64, i64, i64) {
+        let facts = fs::metadata(path).unwrap();
+        (facts.ino(), facts.mtime(), facts.mtime_nsec())
+    }
+
+    #[test]
+    fn session_interrupted_export_continues_and_cannot_be_imported() {
+        let Some(guest) = TestDomain::define("resume-export") else {
+            return;
+        };
+        let request = guest.export(None);
+        let error = export_vm(&guest.conn, &request, &CancelAt::new("Copying disk 2"))
+            .expect_err("cancelled");
+        assert!(matches!(error, Error::Interrupted(_)), "{error}");
+        assert!(error.to_string().contains("1 finished disk"), "{error}");
+        let out = guest.dir.join("out");
+        let partial = out.join(format!("{}-export.partial", guest.names[0]));
+        let first = fs::read_dir(partial.join("disks"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        assert_eq!(first.len(), 1, "{first:?}");
+        let before = written(&first[0]);
+
+        // It is refused, also when it is renamed to look complete.
+        let message = |path: &Path| {
+            inspect_import(
+                &guest.conn,
+                &guest
+                    .import(path.to_str().unwrap(), DiskFormat::Qcow2)
+                    .inspect,
+            )
+            .expect_err("incomplete")
+            .to_string()
+        };
+        assert!(message(&partial).contains("never finished"));
+        let renamed = out.join("looks-complete");
+        fs::rename(&partial, &renamed).unwrap();
+        assert!(message(&renamed).contains("never finished"));
+        fs::rename(&renamed, &partial).unwrap();
+
+        let outcome = export_vm(&guest.conn, &request, &NoopControl).expect("continued");
+        assert!(!partial.exists());
+        let same = Path::new(&outcome.package_path)
+            .join("disks")
+            .join(first[0].file_name().unwrap());
+        assert_eq!(written(&same), before, "the finished disk was copied again");
+
+        // Another export does not replace the first one.
+        let second = export_vm(&guest.conn, &request, &NoopControl).expect("second");
+        assert!(second.package_path.ends_with("-export-2"));
+    }
+
+    #[test]
+    fn session_changed_disks_are_exported_again() {
+        let Some(guest) = TestDomain::define("changed-export") else {
+            return;
+        };
+        let request = guest.export(None);
+        export_vm(&guest.conn, &request, &CancelAt::new("Copying disk 3")).expect_err("cancelled");
+        fs::write(guest.dir.join("data.raw"), vec![0x33; 2 << 20]).unwrap();
+        let outcome = export_vm(&guest.conn, &request, &NoopControl).expect("continued");
+        let copy = Path::new(&outcome.package_path).join("disks/data-1.img");
+        assert!(fs::read(copy).unwrap().iter().all(|byte| *byte == 0x33));
+        // Discarding an unfinished export deletes only that export.
+        export_vm(&guest.conn, &request, &CancelAt::new("Copying disk 2")).expect_err("cancelled");
+        let partial = guest
+            .dir
+            .join("out")
+            .join(format!("{}-export.partial", guest.names[0]));
+        discard(&guest.conn, partial.to_str().unwrap()).unwrap();
+        assert!(!partial.exists() && Path::new(&outcome.package_path).is_dir());
+        assert!(discard(&guest.conn, &outcome.package_path).is_err());
+        assert!(guest.dir.join("data.raw").is_file());
+    }
+
+    #[test]
+    fn session_exports_need_every_disk_and_a_machine_that_is_off() {
+        let Some(guest) = TestDomain::define("missing-disk") else {
+            return;
+        };
+        let request = guest.export(None);
+        fs::remove_file(guest.dir.join("data.raw")).unwrap();
+        let error = export_vm(&guest.conn, &request, &NoopControl).expect_err("missing disk");
+        assert!(matches!(error, Error::NotFound(_)), "{error}");
+        assert!(error.to_string().contains("data.raw"), "{error}");
+        assert!(!guest.dir.join("out").exists());
+        // A damaged image is noticed before the export counts as complete.
+        fs::write(guest.dir.join("data.raw"), b"x").unwrap();
+        fs::write(guest.dir.join("system.qcow2"), b"not an image").unwrap();
+        let error = export_vm(&guest.conn, &request, &NoopControl).expect_err("damaged disk");
+        assert!(error.to_string().contains("system.qcow2"), "{error}");
+        assert!(!guest.dir.join("out").exists());
+    }
+
+    #[test]
+    fn session_damaged_packages_are_refused() {
+        let Some(guest) = TestDomain::define("damaged") else {
+            return;
+        };
+        let package = PathBuf::from(
+            export_vm(&guest.conn, &guest.export(None), &NoopControl)
+                .unwrap()
+                .package_path,
+        );
+        let request = guest.import(package.to_str().unwrap(), DiskFormat::Raw);
+        let disk = package.join("disks/data-1.img");
+        let good = fs::read(&disk).unwrap();
+
+        // Same size, other contents: only the checksum shows it.
+        let mut bad = good.clone();
+        bad[1 << 20] ^= 1;
+        fs::write(&disk, &bad).unwrap();
+        assert!(inspect_import(&guest.conn, &request.inspect).is_ok());
+        let error = import_vm(&guest.conn, &request, &NoopControl).expect_err("damaged");
+        assert!(error.to_string().contains("checksum"), "{error}");
+        assert!(guest
+            .conn
+            .lookup_domain_by_name(&request.inspect.name)
+            .is_err());
+
+        let message = || {
+            inspect_import(&guest.conn, &request.inspect)
+                .expect_err("incomplete")
+                .to_string()
+        };
+        fs::write(&disk, &good[1..]).unwrap();
+        assert!(message().contains("instead of"));
+        fs::remove_file(&disk).unwrap();
+        assert!(message().contains("is missing"));
+        fs::write(&disk, &good).unwrap();
+        let definition = package.join("domain.xml");
+        let xml = fs::read_to_string(&definition).unwrap();
+        fs::write(&definition, xml.replace("65536", "65537")).unwrap();
+        assert!(message().contains("domain.xml"));
+        fs::write(&definition, &xml).unwrap();
+        fs::remove_file(package.join("manifest.json")).unwrap();
+        assert!(message().contains("manifest.json"));
+
+        // A package of version 0.1.1 had neither. It still works.
+        let metadata = package.join("metadata.json");
+        let old = fs::read_to_string(&metadata)
+            .unwrap()
+            .replace("\"format_version\": 2", "\"format_version\": 0");
+        fs::write(&metadata, old).unwrap();
+        // Without the manifest it counts as another source.
+        let mut request = request.clone();
+        request.inspect.destination_dir = guest.dir.join("older").display().to_string();
+        let review = inspect_import(&guest.conn, &request.inspect).expect("older package");
+        assert!(review.can_import(), "{:?}", review.problems);
+        assert!(review
+            .warnings
+            .iter()
+            .any(|line| line.contains("no checksums")));
+    }
+
+    #[test]
+    fn session_interrupted_import_continues_with_finished_disks() {
+        let Some(mut guest) = TestDomain::define("resume-import") else {
+            return;
+        };
+        let package = export_vm(&guest.conn, &guest.export(None), &NoopControl)
+            .unwrap()
+            .package_path;
+        let mut request = guest.import(&package, DiskFormat::Qcow2);
+        let target = guest.dir.join("in/new");
+        request.inspect.destination_dir = target.display().to_string();
+        let first_review = inspect_import(&guest.conn, &request.inspect).unwrap();
+        assert!(first_review.completed.is_empty());
+        assert!(!target.exists(), "a review must not create anything");
+        let error = import_vm(&guest.conn, &request, &CancelAt::new("Converting disk 2"))
+            .expect_err("cancelled");
+        assert!(error.to_string().contains("1 finished disk"), "{error}");
+        let first = PathBuf::from(&first_review.disks[0].dest_path);
+        let before = written(&first);
+        fs::write(target.join("own-notes.txt"), "keep").unwrap();
+
+        let review = inspect_import(&guest.conn, &request.inspect).unwrap();
+        assert!(
+            review.can_import(),
+            "{:?} {:?}",
+            review.conflicts,
+            review.problems
+        );
+        assert_eq!(review.completed.len(), 1);
+        assert!(review.disks[0].done && !review.disks[1].done);
+        assert_eq!(review.uuid, first_review.uuid);
+        assert_eq!(review.mac_addresses, first_review.mac_addresses);
+
+        // Another source must not continue in the same folder.
+        let other = guest.dir.join("other.raw");
+        fs::write(&other, vec![1; 1 << 20]).unwrap();
+        let mut foreign = guest.import(other.to_str().unwrap(), DiskFormat::Raw);
+        foreign.inspect.destination_dir = target.display().to_string();
+        let foreign = inspect_import(&guest.conn, &foreign.inspect).unwrap();
+        assert!(
+            foreign.problems[0].contains("unfinished import"),
+            "{:?}",
+            foreign.problems
+        );
+
+        // Discarding removes what the import made, and nothing else.
+        discard(&guest.conn, target.to_str().unwrap()).unwrap();
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        import_vm(&guest.conn, &request, &CancelAt::new("Converting disk 2"))
+            .expect_err("cancelled again");
+        assert_ne!(written(&first), before);
+        let before = written(&first);
+
+        let imported = import_vm(&guest.conn, &request, &NoopControl).expect("continued");
+        guest.names.push(imported.summary.name.clone());
+        assert_eq!(
+            written(&first),
+            before,
+            "the finished disk was copied again"
+        );
+        assert_eq!(imported.summary.id.as_str(), first_review.uuid);
+        assert!(!target.join(".veyron-import.json").exists());
+        assert!(target.join("own-notes.txt").exists());
+        assert_eq!(
+            guest
+                .assert_disks_match_definition(&imported.summary.name)
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn session_identity_is_kept_unless_it_is_in_use() {
+        let Some(mut guest) = TestDomain::define("identity") else {
+            return;
+        };
+        let original = guest.conn.lookup_domain_by_name(&guest.names[0]).unwrap();
+        let xml = inactive_xml(&original).unwrap();
+        let uuid = original.uuid_string().unwrap();
+        let macs = extract_macs(&xml);
+        let package = export_vm(&guest.conn, &guest.export(None), &NoopControl)
+            .unwrap()
+            .package_path;
+        let mut request = guest.import(&package, DiskFormat::Qcow2);
+        request.inspect.generate_new_identity = false;
+        request.inspect.name = String::new();
+        let review = inspect_import(&guest.conn, &request.inspect).unwrap();
+        assert!(review.can_import(), "{:?}", review.conflicts);
+        assert_eq!(review.name, format!("{}-2", guest.names[0]));
+        assert_ne!(review.uuid, uuid);
+        assert_ne!(review.mac_addresses, macs);
+        assert!(review.changes.iter().any(|line| line.contains("UUID")));
+        // A name that the user chose is never changed silently.
+        request.inspect.name = guest.names[0].clone();
+        let taken = inspect_import(&guest.conn, &request.inspect).unwrap();
+        assert_eq!(taken.conflicts[0].kind, "name");
+
+        original.undefine().unwrap();
+        request.inspect.name = String::new();
+        let imported = import_vm(&guest.conn, &request, &NoopControl).expect("import");
+        assert_eq!(imported.summary.id.as_str(), uuid);
+        let domain = guest.conn.lookup_domain_by_name(&guest.names[0]).unwrap();
+        assert_eq!(extract_macs(&inactive_xml(&domain).unwrap()), macs);
+        guest.names.push(imported.summary.name);
+    }
+
+    #[test]
+    fn session_firmware_and_tpm_survive_a_round_trip() {
+        let Some(mut guest) = TestDomain::define("firmware") else {
+            return;
+        };
+        let Ok(Some(files)) = crate::firmware::resolve_firmware(FirmwareKind::UefiSecureBoot)
+        else {
+            return;
+        };
+        if !Path::new("/usr/bin/swtpm").is_file() {
+            return;
+        }
+        let domain = guest.conn.lookup_domain_by_name(&guest.names[0]).unwrap();
+        let vars = guest.dir.join("own_VARS.fd");
+        let mut own = fs::read(&files.vars_template).unwrap();
+        let last = own.len() - 1;
+        own[last] = 0x42;
+        fs::write(&vars, &own).unwrap();
+        let xml = inactive_xml(&domain)
+            .unwrap()
+            .replace(
+                "</type>",
+                &format!(
+                    "</type><loader readonly='yes' secure='yes' type='pflash'>{}</loader>\
+                     <nvram template='{}'>{}</nvram>",
+                    files.loader.display(),
+                    files.vars_template.display(),
+                    vars.display()
+                ),
+            )
+            .replace("<devices>", "<features><acpi/><smm state='on'/></features><devices><tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>");
+        guest
+            .conn
+            .define_domain_xml(&xml)
+            .expect("define with firmware");
+
+        let outcome = export_vm(&guest.conn, &guest.export(None), &NoopControl).unwrap();
+        let package = Path::new(&outcome.package_path);
+        assert_eq!(fs::read(package.join("nvram/vars.fd")).unwrap(), own);
+        let mut request = guest.import(&outcome.package_path, DiskFormat::Qcow2);
+        let review = inspect_import(&guest.conn, &request.inspect).unwrap();
+        assert_eq!(review.firmware, "UEFI with Secure Boot");
+        assert!(review.changes.iter().any(|line| line.contains("restored")));
+        assert!(review
+            .warnings
+            .iter()
+            .any(|line| line.contains("BitLocker")));
+        let imported = import_vm(&guest.conn, &request, &NoopControl).expect("import");
+        guest.names.push(imported.summary.name.clone());
+        let copy = guest
+            .conn
+            .lookup_domain_by_name(&imported.summary.name)
+            .unwrap();
+        let xml = inactive_xml(&copy).unwrap();
+        let nvram = existing_nvram_path(&xml).unwrap();
+        assert!(
+            nvram.starts_with(guest.dir.join("in").to_str().unwrap()),
+            "{nvram}"
+        );
+        assert_eq!(fs::read(&nvram).unwrap(), own);
+        assert!(
+            xml.contains("secure='yes'") && xml.contains("<smm state='on'"),
+            "{xml}"
+        );
+        assert!(xml.contains("<tpm model='tpm-crb'>"), "{xml}");
+
+        // Variables of another firmware size are not usable here.
+        fs::write(package.join("nvram/vars.fd"), b"short").unwrap();
+        fs::remove_file(package.join("manifest.json")).unwrap();
+        let metadata = package.join("metadata.json");
+        let old = fs::read_to_string(&metadata)
+            .unwrap()
+            .replace("\"format_version\": 2", "\"format_version\": 0");
+        fs::write(&metadata, old).unwrap();
+        request.inspect.name.push_str("-fresh");
+        let review = inspect_import(&guest.conn, &request.inspect).unwrap();
+        assert!(
+            review
+                .changes
+                .iter()
+                .any(|line| line.contains("another firmware variant")),
+            "{:?}",
+            review.changes
+        );
+    }
+
+    #[test]
+    fn session_pool_imports_get_a_folder_of_their_own() {
+        let Some(mut guest) = TestDomain::define("pool") else {
+            return;
+        };
+        let root = guest.dir.join("pool");
+        fs::create_dir_all(&root).unwrap();
+        let pool_name = format!("{}-pool", guest.names[0]);
+        let pool = guest
+            .conn
+            .create_storage_pool_xml(
+                &format!(
+                    "<pool type='dir'><name>{pool_name}</name><target><path>{}</path></target></pool>",
+                    root.display()
+                ),
+                0,
+            )
+            .expect("temporary pool");
+        let package = export_vm(&guest.conn, &guest.export(None), &NoopControl)
+            .unwrap()
+            .package_path;
+        let mut request = guest.import(&package, DiskFormat::Qcow2);
+        request.inspect.pool = pool_name;
+        request.inspect.destination_dir = String::new();
+        let name = request.inspect.name.clone();
+        let review = inspect_import(&guest.conn, &request.inspect);
+        // The folder of the pool itself means the same as naming no folder.
+        let mut same = request.inspect.clone();
+        same.destination_dir = root.display().to_string();
+        let same = inspect_import(&guest.conn, &same);
+        // Someone else's files are never touched.
+        fs::create_dir(root.join(format!("{name}-import"))).unwrap();
+        fs::write(root.join(format!("{name}-import/theirs")), "x").unwrap();
+        let next = inspect_import(&guest.conn, &request.inspect);
+        let imported = import_vm(&guest.conn, &request, &NoopControl);
+
+        // What an import does where the folder of the pool belongs to root.
+        let folder = crate::transfer::create_pool_folder(&pool, "made by libvirt");
+        let made = fs::metadata(root.join("made by libvirt")).map(|facts| facts.uid());
+        let fetched = guest.dir.join("fetched");
+        let meter = crate::transfer::Meter::new(&NoopControl, "copy", "Reading", (0, 1)).unwrap();
+        let inside = root.join("inside.raw");
+        fs::copy(guest.dir.join("data.raw"), &inside).unwrap();
+        let _ = pool.refresh(0);
+        let download = crate::transfer::download(&guest.conn, &inside, &fetched, &meter);
+        let _ = pool.destroy();
+        // Without a pool, libvirt gets a temporary one that is gone afterwards.
+        let elsewhere = guest.dir.join("elsewhere");
+        let pools = || guest.conn.list_all_storage_pools(0).unwrap().len();
+        let before = pools();
+        let outside = guest.dir.join("out");
+        fs::copy(&inside, outside.join("lonely.raw")).unwrap();
+        let lonely =
+            crate::transfer::download(&guest.conn, &outside.join("lonely.raw"), &elsewhere, &meter);
+        let after = pools();
+
+        let expected = root.join(format!("{name}-import")).display().to_string();
+        assert_eq!(review.unwrap().destination, expected);
+        assert_eq!(same.unwrap().destination, expected);
+        assert_eq!(next.unwrap().destination, format!("{expected}-2"));
+        let imported = imported.expect("import into the pool");
+        guest.names.push(imported.summary.name.clone());
+        assert!(imported.disk_paths[0].starts_with(&format!("{expected}-2/")));
+        folder.expect("folder through libvirt");
+        // SAFETY: has no arguments and cannot fail.
+        assert_eq!(made.unwrap(), unsafe { libc::getuid() });
+        download.expect("download from a pool");
+        assert_eq!(fs::read(&fetched).unwrap(), fs::read(&inside).unwrap());
+        lonely.expect("download without a pool");
+        assert_eq!(fs::read(&elsewhere).unwrap(), fs::read(&inside).unwrap());
+        assert_eq!(before, after);
+    }
+
+    /// A libvirt daemon that runs as root of its own user and mount namespace,
+    /// so that its files belong to another user than the test, as those of
+    /// `qemu:///system` do. It cannot reach the system's libvirt or network.
+    pub(crate) struct RootDaemon {
+        dir: PathBuf,
+        process: std::process::Child,
+    }
+
+    impl RootDaemon {
+        pub(crate) fn as_root(dir: &Path, script: &str) -> Command {
+            // SAFETY: these calls have no arguments and cannot fail.
+            let (user, group) = unsafe { (libc::getuid(), libc::getgid()) };
+            let mut command = Command::new("timeout");
+            command
+                .args(["60", "unshare", "--setuid", "0", "--setgid", "0"])
+                .args(["-m", "-n", "-p", "--fork", "--kill-child"])
+                .args(["--map-users=0:100000:1000", "--map-groups=0:100000:1000"])
+                .arg(format!("--map-users={user}:{user}:1"))
+                .arg(format!("--map-groups={group}:{group}:1"))
+                .args(["sh", "-ec", script, "sh"])
+                .arg(dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            command
+        }
+
+        /// The daemon and a connection to it. Its pool `default` is in
+        /// `<dir>/pool`, where the test may not write.
+        pub(crate) fn start(dir: &Path) -> Option<(Self, Connect)> {
+            let socket = dir.join("sock/libvirt-sock");
+            fs::create_dir_all(dir.join("sock")).unwrap();
+            fs::write(
+                dir.join("conf"),
+                format!(
+                    "unix_sock_dir = \"{}\"\nunix_sock_rw_perms = \"0777\"\nauth_unix_rw = \"none\"\n",
+                    dir.join("sock").display()
+                ),
+            )
+            .unwrap();
+            let process = Self::as_root(
+                dir,
+                "for place in /run /var/lib/libvirt /var/log /var/cache /etc/libvirt; do
+                   mount -t tmpfs none $place
+                 done
+                 mkdir -p /run/libvirt /var/log/libvirt /var/cache/libvirt /etc/libvirt/qemu
+                 mkdir -m 755 \"$1/pool\"
+                 # The shell stays as the first process, which has to collect
+                 # the ended processes of QEMU. libvirtd would wait for them.
+                 libvirtd --config \"$1/conf\" --pid-file /run/libvirtd.pid & wait",
+            )
+            .spawn()
+            .ok()?;
+            let daemon = Self {
+                dir: dir.into(),
+                process,
+            };
+            let uri = format!("qemu:///system?socket={}", socket.display());
+            for _ in 0..200 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if socket.exists() {
+                    if let Ok(conn) = Connect::open(Some(&uri)) {
+                        return Some((daemon, conn));
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for RootDaemon {
+        fn drop(&mut self) {
+            // SAFETY: the process was started here and was not waited for yet.
+            unsafe { libc::kill(self.process.id() as i32, libc::SIGTERM) };
+            let _ = self.process.wait();
+            // Its files can only be deleted the way they were made.
+            let _ = Self::as_root(&self.dir, "rm -rf -- \"$1/pool\"").status();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The case of a machine that belongs in `/var/lib/libvirt/images`.
+    #[test]
+    fn session_a_pool_of_root_can_be_imported_into_and_exported_from() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(guest) = TestDomain::define("rootpool") else {
+            return;
+        };
+        let package = export_vm(&guest.conn, &guest.export(None), &NoopControl)
+            .unwrap()
+            .package_path;
+        // Socket paths are limited to about 100 characters.
+        let dir = PathBuf::from(format!("/tmp/veyron-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let Some((daemon, conn)) = RootDaemon::start(&dir) else {
+            let _ = fs::remove_dir_all(&dir);
+            eprintln!("skipped: no user namespace for a libvirtd of its own");
+            return;
+        };
+        let root = dir.join("pool");
+        let pool = conn
+            .create_storage_pool_xml(
+                &format!(
+                    "<pool type='dir'><name>default</name><target><path>{}</path></target></pool>",
+                    root.display()
+                ),
+                0,
+            )
+            .expect("pool of root");
+        assert!(fs::write(root.join("mine"), "x").is_err());
+
+        let mut request = guest.import(&package, DiskFormat::Qcow2);
+        request.inspect.pool = "default".into();
+        request.inspect.destination_dir = String::new();
+        let review = inspect_import(&conn, &request.inspect).expect("review");
+        assert!(review.can_import(), "{:?}", review.problems);
+        let outcome = import_vm(&conn, &request, &NoopControl).expect("import into root's pool");
+        assert_eq!(outcome.disk_paths.len(), 3);
+        for path in &outcome.disk_paths {
+            assert!(Path::new(path).starts_with(&root), "{path}");
+        }
+        assert!(identical(
+            &guest.dir.join("system.qcow2"),
+            &outcome.disk_paths[0]
+        ));
+
+        // A disk that only libvirt can read, as it creates them itself.
+        let volume = virt::storage_vol::StorageVol::create_xml(
+            &pool,
+            "<volume><name>secret.qcow2</name><capacity unit='MiB'>4</capacity>\
+             <target><format type='qcow2'/><permissions><mode>0600</mode></permissions></target></volume>",
+            0,
+        )
+        .expect("volume of root");
+        let path = volume.path().unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(fs::read(&path).is_err());
+        let domain = conn
+            .define_domain_xml(&format!(
+                "<domain type='kvm'><name>theirs</name><memory unit='MiB'>64</memory><vcpu>1</vcpu>\
+                 <os><type arch='x86_64' machine='q35'>hvm</type></os><devices>\
+                 <disk type='file' device='disk'><driver name='qemu' type='qcow2'/><source file='{path}'/><target dev='vda' bus='virtio'/></disk>\
+                 </devices></domain>"
+            ))
+            .expect("machine of root");
+        let mut request = guest.export(None);
+        request.vm_id = VmId::new(domain.uuid_string().unwrap());
+        request.disks = vec![ExportDiskChoice {
+            path: path.clone(),
+            include: true,
+        }];
+        let exported = export_vm(&conn, &request, &NoopControl).expect("export root's machine");
+        crate::package::open(Path::new(&exported.package_path)).expect("complete package");
+        drop((domain, volume, pool));
+        drop(conn);
+        drop(daemon);
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+
+    #[test]
+    fn session_unwritable_destinations_are_found_before_the_import() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(guest) = TestDomain::define("locked") else {
+            return;
+        };
+        let package = export_vm(&guest.conn, &guest.export(None), &NoopControl)
+            .unwrap()
+            .package_path;
+        let locked = guest.dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut request = guest.import(&package, DiskFormat::Qcow2);
+        for place in [locked.clone(), locked.join("below")] {
+            request.inspect.destination_dir = place.display().to_string();
+            let review = inspect_import(&guest.conn, &request.inspect).unwrap();
+            assert!(!review.can_import());
+            assert!(
+                review.problems[0].contains("Your user cannot"),
+                "{:?}",
+                review.problems
+            );
+            assert!(import_vm(&guest.conn, &request, &NoopControl).is_err());
+        }
+        request.inspect.destination_dir = "/proc/veyron".into();
+        assert!(!inspect_import(&guest.conn, &request.inspect)
+            .unwrap()
+            .can_import());
+    }
+
+    #[test]
+    fn session_acpi_tables_move_with_the_machine() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(mut guest) = TestDomain::define("acpi") else {
+            return;
+        };
+        let acpi = guest.dir.join("acpi");
+        fs::create_dir(&acpi).unwrap();
+        let table = acpi.join("SSDT1.dat");
+        let contents = b"SSDT of a battery".to_vec();
+        fs::write(&table, &contents).unwrap();
+        fs::set_permissions(&table, fs::Permissions::from_mode(0o444)).unwrap();
+        let lost = acpi.join("LOST.aml").display().to_string();
+        let socket = guest.dir.join("service.sock").display().to_string();
+        let domain = guest.conn.lookup_domain_by_name(&guest.names[0]).unwrap();
+        let options = [
+            "-acpitable",
+            &format!("file={}", table.display()),
+            "-acpitable",
+            &format!("file={lost}"),
+            "-chardev",
+            &format!("socket,id=ec,path={socket},server=off"),
+            "-device",
+            "isa-serial,chardev=ec,iobase=0x5e0,index=1,irq=3",
+        ]
+        .map(|value| format!("<qemu:arg value='{value}'/>"))
+        .concat();
+        let xml = inactive_xml(&domain).unwrap();
+        let xml = remove_elements(&xml, "qemu:commandline")
+            .replace(
+                " xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'",
+                "",
+            )
+            .replacen(
+                "<domain ",
+                "<domain xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0' ",
+                1,
+            )
+            .replace(
+                "</domain>",
+                &format!("<qemu:commandline>{options}</qemu:commandline></domain>"),
+            );
+        guest.conn.define_domain_xml(&xml).expect("define");
+
+        let outcome = export_vm(&guest.conn, &guest.export(None), &NoopControl).unwrap();
+        for named in [&lost, &socket] {
+            assert!(
+                outcome.warnings.iter().any(|line| line.contains(named)),
+                "{named}: {:?}",
+                outcome.warnings
+            );
+        }
+        let package = Path::new(&outcome.package_path);
+        assert_eq!(
+            fs::read(package.join("files/0-SSDT1.dat")).unwrap(),
+            contents
+        );
+
+        // The next computer has none of the original files.
+        fs::remove_dir_all(&acpi).unwrap();
+        let import = guest.import(&outcome.package_path, DiskFormat::Qcow2);
+        let review = inspect_import(&guest.conn, &import.inspect).unwrap();
+        assert!(review.can_import(), "{:?}", review.problems);
+        let left_out = |text: &str| review.warnings.iter().any(|line| line.contains(text));
+        assert!(left_out(&lost), "{:?}", review.warnings);
+        assert!(left_out(&socket), "{:?}", review.warnings);
+        assert!(!left_out("SSDT1.dat"), "{:?}", review.warnings);
+
+        let imported = import_vm(&guest.conn, &import, &NoopControl).expect("import");
+        guest.names.push(imported.summary.name.clone());
+        let copy = guest
+            .conn
+            .lookup_domain_by_name(&imported.summary.name)
+            .unwrap();
+        let xml = inactive_xml(&copy).unwrap();
+        let files: Vec<String> = crate::settings_xml::elements(&xml, "qemu:arg")
+            .into_iter()
+            .filter_map(|block| crate::settings_xml::attr_of(block, "value"))
+            .collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(files[0], "-acpitable");
+        let restored = Path::new(files[1].strip_prefix("file=").unwrap());
+        assert!(!restored.starts_with(&acpi) && !restored.starts_with(package));
+        assert_eq!(fs::read(restored).unwrap(), contents);
+        // libvirt does not hand this file to the user QEMU runs as.
+        let mode = fs::metadata(restored).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[test]
+    fn session_assigned_devices_are_recorded_and_not_imported() {
+        let Some(mut guest) = TestDomain::define("devices") else {
+            return;
+        };
+        let domain = guest.conn.lookup_domain_by_name(&guest.names[0]).unwrap();
+        let xml = inactive_xml(&domain).unwrap().replace(
+            "</devices>",
+            "<hostdev mode='subsystem' type='pci' managed='no'><source>\
+             <address domain='0x0000' bus='0xe2' slot='0x00' function='0x0'/></source></hostdev></devices>",
+        );
+        guest.conn.define_domain_xml(&xml).expect("define");
+        let mut request = guest.export(None);
+        request.passthrough = vec![veyron_core::gpu::restore::PassthroughRecord {
+            address: "0000:e2:00.0".into(),
+            vendor_id: Some(0x10de),
+            device_id: Some(0x2d04),
+            name: "NVIDIA Test".into(),
+            gpu: "0000:e2:00.0".into(),
+            runtime: true,
+            ..Default::default()
+        }];
+        let outcome = export_vm(&guest.conn, &request, &NoopControl).unwrap();
+        assert!(outcome
+            .warnings
+            .iter()
+            .any(|line| line.contains("assigned")));
+        let import = guest.import(&outcome.package_path, DiskFormat::Qcow2);
+        let review = inspect_import(&guest.conn, &import.inspect).unwrap();
+        assert_eq!(review.passthrough, request.passthrough);
+        assert!(!review.sanitized_xml.contains("<hostdev"));
+        let imported = import_vm(&guest.conn, &import, &NoopControl).expect("import");
+        guest.names.push(imported.summary.name.clone());
+        let copy = guest
+            .conn
+            .lookup_domain_by_name(&imported.summary.name)
+            .unwrap();
+        assert!(!inactive_xml(&copy).unwrap().contains("<hostdev"));
+    }
+
+    #[test]
+    fn session_packed_exports_are_unpacked_once() {
+        let Some(guest) = TestDomain::define("packed") else {
+            return;
+        };
+        let package = export_vm(&guest.conn, &guest.export(None), &NoopControl)
+            .unwrap()
+            .package_path;
+        let archive = guest.dir.join("moved.tar.gz");
+        let packed = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(guest.dir.join("out"))
+            .arg(Path::new(&package).file_name().unwrap())
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        let archive = archive.to_str().unwrap();
+        let cancelled = crate::package::unpack(archive, &CancelAt::new("Unpacking"));
+        assert!(
+            matches!(cancelled, Err(Error::Interrupted(_))),
+            "{cancelled:?}"
+        );
+        let folder = crate::package::unpack(archive, &NoopControl).expect("unpack");
+        let before = written(&Path::new(&folder).join("domain.xml"));
+        assert_eq!(
+            crate::package::unpack(archive, &NoopControl).unwrap(),
+            folder
+        );
+        assert_eq!(written(&Path::new(&folder).join("domain.xml")), before);
+        let request = guest.import(&folder, DiskFormat::Qcow2);
+        assert!(inspect_import(&guest.conn, &request.inspect)
+            .unwrap()
+            .can_import());
+
+        // A link could lead out of the folder.
+        let tricky = guest.dir.join("tricky");
+        fs::create_dir(&tricky).unwrap();
+        std::os::unix::fs::symlink("/etc", tricky.join("disks")).unwrap();
+        let archive = guest.dir.join("tricky.tar");
+        assert!(Command::new("tar")
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&guest.dir)
+            .arg("tricky")
+            .status()
+            .unwrap()
+            .success());
+        let error = crate::package::unpack(archive.to_str().unwrap(), &NoopControl)
+            .expect_err("a link")
+            .to_string();
+        assert!(error.contains("neither a file nor a folder"), "{error}");
+    }
+
+    /// Prints what an import of a real package would do. The connection is
+    /// read-only, so libvirt refuses every change.
+    #[test]
+    fn a_real_package_can_be_reviewed() {
+        let Ok(package) = std::env::var("VEYRON_TEST_PACKAGE") else {
+            return;
+        };
+        let conn = Connect::open_read_only(Some("qemu:///system")).expect("system libvirt");
+        let review = inspect_import(
+            &conn,
+            &ImportInspectRequest {
+                source_path: package,
+                name: String::new(),
+                pool: "default".into(),
+                destination_dir: String::new(),
+                dest_format: DiskFormat::Qcow2,
+                copy_disks: true,
+                generate_new_identity: false,
+            },
+        )
+        .expect("review");
+        for (label, value) in review.review_entries() {
+            eprintln!("{label}: {value}");
+        }
+        eprintln!("can import: {}", review.can_import());
     }
 
     /// Cancels shortly after the first disk copy started.

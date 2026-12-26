@@ -20,6 +20,7 @@ pub mod portability;
 pub mod prefs;
 pub mod redact;
 pub mod runtime;
+pub mod secure_boot;
 pub mod snapshot;
 pub mod status;
 pub mod storage;
@@ -28,6 +29,7 @@ pub mod template;
 pub mod usb;
 pub mod validate;
 pub mod vm;
+pub mod windows_media;
 
 pub use error::{Error, Result};
 pub use runtime::{AppRuntime, StartMode};
@@ -381,6 +383,20 @@ mod tests {
         gpu: bool,
         assignments: Vec<gpu::passthrough::VmPciAssignment>,
         start_fails: bool,
+        /// Devices of the machine that an import would bring.
+        imported: Vec<gpu::restore::PassthroughRecord>,
+        gpu_changes: std::sync::Arc<std::sync::Mutex<Vec<gpu::passthrough::GpuChange>>>,
+        exported: std::sync::Arc<std::sync::Mutex<Vec<portability::ExportRequest>>>,
+        files: std::sync::Arc<std::sync::Mutex<MemoryFiles>>,
+    }
+
+    /// Whether QEMU can open the files of the machine.
+    #[derive(Default)]
+    struct MemoryFiles {
+        review: vm::FileAccessReview,
+        /// Why the access is not granted, such as a cancelled password dialog.
+        declined: Option<String>,
+        prepared: usize,
     }
 
     impl MemoryVms {
@@ -390,6 +406,10 @@ mod tests {
                 gpu,
                 assignments: Vec::new(),
                 start_fails: false,
+                imported: Vec::new(),
+                gpu_changes: Default::default(),
+                exported: Default::default(),
+                files: Default::default(),
             }
         }
 
@@ -432,6 +452,7 @@ mod tests {
                     id: VmId::new("mem-1"),
                     name: "memory".into(),
                     state,
+                    reason: Default::default(),
                 }]
             })
         }
@@ -494,12 +515,94 @@ mod tests {
             Ok(self.current())
         }
 
+        fn review_file_access(&self, _: &VmId) -> Result<vm::FileAccessReview> {
+            Ok(self.files.lock().unwrap().review.clone())
+        }
+
+        fn prepare_file_access(&self, _: &VmId) -> Result<bool> {
+            let mut files = self.files.lock().unwrap();
+            if let Some(reason) = &files.declined {
+                return Err(Error::FileAccess(reason.clone()));
+            }
+            files.prepared += 1;
+            Ok(!std::mem::take(&mut files.review.grants).is_empty())
+        }
+
         // The same definition checks as the libvirt backend.
         fn start_vm(&self, id: &VmId) -> Result<()> {
             if let Some(machine) = self.assignments.iter().find(|item| item.vm_id == *id) {
                 gpu::passthrough::require_startable_definition(machine)?;
             }
             self.started()
+        }
+
+        fn inspect_import(
+            &self,
+            request: &portability::ImportInspectRequest,
+        ) -> Result<portability::ImportReview> {
+            Ok(portability::ImportReview {
+                source_kind: portability::ImportSourceKind::Package,
+                source_path: request.source_path.clone(),
+                name: "imported".into(),
+                uuid: "imported".into(),
+                firmware: String::new(),
+                chipset: String::new(),
+                vcpus: 1,
+                memory_mib: 1,
+                disks: Vec::new(),
+                mac_addresses: Vec::new(),
+                destination: String::new(),
+                completed: Vec::new(),
+                changes: Vec::new(),
+                warnings: Vec::new(),
+                conflicts: Vec::new(),
+                problems: Vec::new(),
+                passthrough: self.imported.clone(),
+                gpu_plan: String::new(),
+                sanitized_xml: String::new(),
+            })
+        }
+
+        fn import_vm(
+            &self,
+            _: &portability::ImportRequest,
+            _: &dyn portability::OperationControl,
+        ) -> Result<portability::ImportOutcome> {
+            Ok(portability::ImportOutcome {
+                summary: vm::VmSummary {
+                    id: VmId::new("imported"),
+                    name: "imported".into(),
+                    state: vm::VmPowerState::ShutOff,
+                    reason: Default::default(),
+                },
+                disk_paths: Vec::new(),
+                notes: Vec::new(),
+            })
+        }
+
+        fn export_vm(
+            &self,
+            request: &portability::ExportRequest,
+            _: &dyn portability::OperationControl,
+        ) -> Result<portability::ExportOutcome> {
+            self.exported.lock().unwrap().push(request.clone());
+            Err(Error::Unimplemented("export_vm"))
+        }
+
+        fn preview_gpu_change(
+            &self,
+            _: &gpu::passthrough::GpuChange,
+        ) -> Result<gpu::passthrough::GpuChangePreview> {
+            Ok(gpu::passthrough::GpuChangePreview {
+                added: "<hostdev/>".into(),
+                removed: String::new(),
+                fingerprint: 1,
+            })
+        }
+
+        fn apply_gpu_change(&self, change: &gpu::passthrough::GpuChange, _: u64) -> Result<()> {
+            self.gpu_changes.lock().unwrap().push(change.clone());
+            Ok(())
         }
 
         fn start_vm_with_transferred_gpu(&self, id: &VmId) -> Result<()> {
@@ -820,6 +923,7 @@ mod tests {
             reservations: Vec::new(),
             dns: crate::network::DnsConfig::default(),
             connected_guests: Vec::new(),
+            health: Default::default(),
         }
     }
 
@@ -858,6 +962,8 @@ mod tests {
                 ballooning: true,
                 chipset: vm::Chipset::Q35,
                 firmware: vm::FirmwareKind::Bios,
+                secure_boot_keys: Default::default(),
+                enroll_secure_boot_keys: false,
                 boot_order: vec![vm::BootDevice::Disk],
                 scsi_controller: false,
                 sata_controller: true,
@@ -876,6 +982,7 @@ mod tests {
                     readonly: false,
                 }],
                 iso_path: String::new(),
+                driver_iso_path: String::new(),
             },
             audio: vm::settings::AudioSettings {
                 enabled: true,
@@ -901,12 +1008,13 @@ mod tests {
                 parallel_ports: 0,
                 watchdog: crate::hardware::WatchdogSettings::default(),
                 rng: false,
+                guest_sleep: true,
             },
             unsupported: Vec::new(),
         }
     }
 
-    mod handoff;
+    pub(crate) mod handoff;
 
     fn memory_runtime(state: vm::VmPowerState, gpu: bool) -> AppRuntime {
         AppRuntime::new(

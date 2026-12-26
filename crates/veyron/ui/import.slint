@@ -4,6 +4,7 @@ import {
     ComboBox,
     LineEdit,
     Palette,
+    ProgressIndicator,
     ScrollView,
 } from "std-widgets.slint";
 import { DetailEntry } from "types.slint";
@@ -19,6 +20,7 @@ export component ImportWindow inherits Window {
 
     in-out property <int> theme-index: 0;
     in property <string> connection-uri: "qemu:///session";
+    // 0: choose the source, 1: review, 2: imported.
     in-out property <int> step: 0;
     in-out property <string> source-path: "";
     in-out property <string> vm-name: "";
@@ -27,19 +29,26 @@ export component ImportWindow inherits Window {
     in-out property <string> destination-dir: "";
     in-out property <int> dest-format-index: 0;
     in-out property <bool> copy-disks: true;
-    in-out property <bool> generate-new-identity: true;
+    in-out property <bool> generate-new-identity: false;
     in property <[DetailEntry]> review-entries: [];
     in property <bool> can-import: false;
-    in-out property <bool> confirmed: false;
+    // An earlier attempt finished some disks.
+    in property <bool> resumable: false;
+    in-out property <bool> show-options: false;
+    // The options differ from the ones that the review shows.
+    in-out property <bool> outdated: false;
+    in-out property <bool> asking-discard: false;
     in property <bool> busy: false;
     in property <int> progress: 0;
     in property <string> status-text: "";
     in property <string> error-text: "";
 
     callback browse-source();
+    callback browse-package();
     callback browse-destination();
     callback inspect-requested();
     callback import-requested();
+    callback discard-requested();
     callback back-requested();
     callback cancel-requested();
     callback close-requested();
@@ -63,12 +72,16 @@ export component ImportWindow inherits Window {
         spacing: 10px;
 
         SectionTitle {
-            text: "Import a virtual machine";
+            text: root.step == 2 ? "Virtual machine imported" : "Import a virtual machine";
             font-size: 20px;
         }
 
-        MutedText {
-            text: "Import domain XML, a disk image, or a Veyron export package. Source files stay unchanged. The imported guest is defined only after review and confirmation.";
+        if root.step == 0: MutedText {
+            text: "Choose what to import. Veyron checks it and shows the plan before it changes anything. The source stays unchanged.";
+        }
+
+        if root.step == 1: MutedText {
+            text: "This is everything the import does. It copies and checks the disks, adapts the configuration to this computer, creates the virtual machine, and checks the result. If it is interrupted, finished disks are kept and the import continues from there.";
         }
 
         MutedText {
@@ -79,76 +92,103 @@ export component ImportWindow inherits Window {
             VerticalLayout {
                 padding: 12px;
                 spacing: 8px;
-                Text { text: "Source path"; color: Palette.foreground; }
+                Text { text: "Source"; color: Palette.foreground; }
+                LineEdit {
+                    text <=> root.source-path;
+                    enabled: !root.busy;
+                    placeholder-text: "/path/to/machine-export";
+                    accepted => { root.inspect-requested(); }
+                }
                 HorizontalLayout {
                     spacing: 8px;
-                    LineEdit {
-                        text <=> root.source-path;
+                    Button {
+                        text: "Choose package folder…";
                         enabled: !root.busy;
-                        horizontal-stretch: 1;
+                        clicked => { root.browse-package(); }
                     }
                     Button {
-                        text: "Browse…";
+                        text: "Choose file…";
                         enabled: !root.busy;
                         clicked => { root.browse-source(); }
                     }
+                    Rectangle { horizontal-stretch: 1; }
                 }
-                MutedText { text: "Use an absolute path to XML, QCOW2, RAW, VMDK, or an export package directory."; }
+                MutedText { text: "A Veyron export folder, a packed export (.tar.gz, .tar.zst, .tar.xz), a libvirt definition (.xml), or a disk image (qcow2, raw, vmdk). A packed export is unpacked beside the archive first, once."; }
             }
         }
 
-        if root.step == 1: Panel {
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-                Text { text: "Imported name"; color: Palette.foreground; }
-                LineEdit { text <=> root.vm-name; enabled: !root.busy; }
-                Text { text: "Storage pool"; color: Palette.foreground; }
-                ComboBox {
-                    model: root.pool-names;
-                    current-index <=> root.pool-index;
-                    enabled: !root.busy && root.copy-disks;
-                }
-                Text { text: "Destination directory"; color: Palette.foreground; }
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit {
-                        text <=> root.destination-dir;
-                        enabled: !root.busy && root.copy-disks;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "Browse…";
-                        enabled: !root.busy && root.copy-disks;
-                        clicked => { root.browse-destination(); }
-                    }
-                }
-                Text { text: "Destination disk format"; color: Palette.foreground; }
-                ComboBox {
-                    model: ["qcow2", "raw"];
-                    current-index <=> root.dest-format-index;
-                    enabled: !root.busy;
-                }
-                CheckBox {
-                    text: "Copy or convert disks into the selected storage";
-                    checked <=> root.copy-disks;
-                    enabled: !root.busy;
-                }
-                CheckBox {
-                    text: "Generate a new UUID and MAC addresses";
-                    checked <=> root.generate-new-identity;
-                    enabled: !root.busy;
-                }
+        if root.step == 1: HorizontalLayout {
+            Button {
+                text: root.show-options ? "Hide options" : "Change options…";
+                enabled: !root.busy;
+                clicked => { root.show-options = !root.show-options; }
             }
+            Rectangle { horizontal-stretch: 1; }
         }
 
-        if root.step >= 2: ScrollView {
+        if root.step >= 1: ScrollView {
             vertical-stretch: 1;
 
             VerticalLayout {
                 alignment: start;
                 padding-right: 8px;
                 spacing: 6px;
+
+                if root.step == 1 && root.show-options: Panel {
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text { text: "Name"; color: Palette.foreground; }
+                        LineEdit {
+                            text <=> root.vm-name;
+                            enabled: !root.busy;
+                            edited => { root.outdated = true; }
+                        }
+                        CheckBox {
+                            text: "Copy the disks (recommended)";
+                            checked <=> root.copy-disks;
+                            enabled: !root.busy;
+                            toggled => { root.outdated = true; }
+                        }
+                        Text { text: "Storage pool"; color: Palette.foreground; }
+                        ComboBox {
+                            model: root.pool-names;
+                            current-index <=> root.pool-index;
+                            enabled: !root.busy && root.copy-disks && root.destination-dir == "";
+                            selected => { root.outdated = true; }
+                        }
+                        Text { text: "Folder (empty: a new folder in the storage pool)"; color: Palette.foreground; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                text <=> root.destination-dir;
+                                enabled: !root.busy && root.copy-disks;
+                                horizontal-stretch: 1;
+                                edited => { root.outdated = true; }
+                            }
+                            Button {
+                                text: "Browse…";
+                                enabled: !root.busy && root.copy-disks;
+                                clicked => { root.browse-destination(); }
+                            }
+                        }
+                        Text { text: "Disk format"; color: Palette.foreground; }
+                        ComboBox {
+                            model: ["qcow2 (grows as needed)", "raw"];
+                            current-index <=> root.dest-format-index;
+                            enabled: !root.busy && root.copy-disks;
+                            selected => { root.outdated = true; }
+                        }
+                        CheckBox {
+                            text: "Always give the machine a new UUID and MAC addresses";
+                            checked <=> root.generate-new-identity;
+                            enabled: !root.busy;
+                            toggled => { root.outdated = true; }
+                        }
+                        MutedText { text: "Otherwise the original ones are kept, and replaced only if another machine here uses them."; }
+                    }
+                }
+
                 for entry in root.review-entries: DetailRow {
                     label: entry.label;
                     value: entry.value;
@@ -156,17 +196,38 @@ export component ImportWindow inherits Window {
             }
         }
 
-        if root.step >= 2: CheckBox {
-            text: "I confirm this import defines a new virtual machine.";
-            checked <=> root.confirmed;
-            enabled: !root.busy && root.can-import;
+        if root.asking-discard: Panel {
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Text {
+                    text: "Delete the files that the unfinished import copied? The original stays unchanged.";
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Keep";
+                    clicked => { root.asking-discard = false; }
+                }
+                Button {
+                    text: "Delete";
+                    clicked => {
+                        root.asking-discard = false;
+                        root.discard-requested();
+                    }
+                }
+            }
         }
 
-        MutedText {
-            text: root.busy
-                ? ("Progress: " + root.progress + "% — " + root.status-text)
-                : root.status-text;
+        if root.busy: VerticalLayout {
+            spacing: 6px;
+            ProgressIndicator { progress: root.progress / 100; }
+            MutedText { text: root.status-text + (root.progress > 0 ? "  ·  " + root.progress + "%" : ""); }
         }
+
+        if !root.busy && root.status-text != "": MutedText { text: root.status-text; }
 
         if root.error-text != "": Text {
             text: root.error-text;
@@ -174,34 +235,40 @@ export component ImportWindow inherits Window {
             wrap: word-wrap;
         }
 
-        if root.step < 2: Rectangle { vertical-stretch: 1; }
+        if root.step == 0: Rectangle { vertical-stretch: 1; }
 
         HorizontalLayout {
             spacing: 8px;
-            Rectangle { horizontal-stretch: 1; }
-            Button {
-                text: "Close";
-                enabled: !root.busy;
-                clicked => { root.close-requested(); }
+            if root.step == 1 && root.resumable && !root.busy: Button {
+                text: "Discard copied disks…";
+                clicked => { root.asking-discard = true; }
             }
-            Button {
+            Rectangle { horizontal-stretch: 1; }
+            if root.busy: Button {
                 text: "Cancel";
-                enabled: root.busy;
                 clicked => { root.cancel-requested(); }
             }
-            Button {
+            if !root.busy: Button {
+                text: "Close";
+                clicked => { root.close-requested(); }
+            }
+            if root.step == 1: Button {
                 text: "Back";
-                enabled: !root.busy && root.step > 0;
+                enabled: !root.busy;
                 clicked => { root.back-requested(); }
             }
-            Button {
-                text: root.step == 0 ? "Continue" : (root.step == 1 ? "Review" : "Import");
-                enabled: !root.busy && (root.step < 2 || (root.confirmed && root.can-import));
+            if root.step < 2: Button {
+                primary: true;
+                text: root.step == 0 ? "Review"
+                    : root.outdated || !root.can-import ? "Check again"
+                    : root.resumable ? "Continue import"
+                    : "Import";
+                enabled: !root.busy;
                 clicked => {
-                    if (root.step < 2) {
-                        root.inspect-requested();
-                    } else {
+                    if (root.step == 1 && !root.outdated && root.can-import) {
                         root.import-requested();
+                    } else {
+                        root.inspect-requested();
                     }
                 }
             }

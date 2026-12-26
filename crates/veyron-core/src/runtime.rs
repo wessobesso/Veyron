@@ -289,6 +289,17 @@ impl AppRuntime {
         self.vms.get_network(name)
     }
 
+    pub fn repair_network(&self, name: &str) -> Result<crate::network::VirtualNetworkSummary> {
+        self.vms.repair_network(name)
+    }
+
+    /// Why a machine will have no network, as far as the host is the reason.
+    /// Never an error: this only adds to another message.
+    pub fn guest_network_warning(&self, id: &crate::ids::VmId) -> Option<String> {
+        let interfaces = self.vms.vm_nics(id).ok()?.interfaces;
+        crate::network::guest_network_warning(&self.vms.list_networks().ok()?, &interfaces)
+    }
+
     pub fn list_host_bridges(&self) -> Result<Vec<crate::network::HostBridge>> {
         self.vms.list_host_bridges()
     }
@@ -472,13 +483,22 @@ impl AppRuntime {
         let assignments = self.vms.pci_assignments()?;
         let connection = self.vms.uri().unwrap_or_default();
         let inventory = self.gpus.inventory()?;
+        let dynamicgpu = self.dynamic_gpu.availability();
+        let selection = self.dynamic_gpu.selection();
         let switches = assignments.machines.iter().any(|machine| {
             machine.vm_id == *id
                 && machine.connection == connection
-                && machine.is_switchable()
                 && inventory.gpus.iter().any(|gpu| machine.uses(gpu))
+                && crate::gpu::passthrough::starts_with_transfer(
+                    &inventory,
+                    machine,
+                    &dynamicgpu,
+                    selection.as_ref(),
+                )
         });
-        Ok(if switches {
+        // Its GPU has to return first, which the same window offers.
+        let away = self.require_no_open_transfer_of(id).is_err();
+        Ok(if switches || away {
             StartMode::WithGpu
         } else {
             StartMode::Normal
@@ -564,7 +584,12 @@ impl AppRuntime {
         let mut checks = passthrough::check_target(device, &target, &assignments, mode);
         match mode {
             AssignmentMode::Permanent => {
-                checks.extend(passthrough::check_gpu(&inventory, device, &assignments));
+                checks.extend(passthrough::check_gpu(
+                    &inventory,
+                    device,
+                    &assignments,
+                    passthrough::Departure::AtBoot,
+                ));
             }
             AssignmentMode::Runtime => {
                 checks.push(self.check_dynamicgpu(&inventory, &device.passthrough_addresses()));
@@ -670,26 +695,106 @@ impl AppRuntime {
         request: crate::portability::ImportInspectRequest,
     ) -> Result<crate::portability::ImportReview> {
         request.validate()?;
-        self.vms.inspect_import(&request)
+        let mut review = self.vms.inspect_import(&request)?;
+        review.gpu_plan = self.plan_gpu_restore(&review.passthrough).describe();
+        Ok(review)
+    }
+
+    /// Unpack a packed export next to its archive and return the folder.
+    pub fn unpack_import(
+        &self,
+        archive: &str,
+        control: &dyn crate::portability::OperationControl,
+    ) -> Result<String> {
+        self.vms.unpack_import(archive, control)
+    }
+
+    /// Delete what an unfinished import or export left behind.
+    pub fn discard_unfinished(&self, folder: &str) -> Result<()> {
+        self.vms.discard_unfinished(folder)
+    }
+
+    /// Whether the GPU of an exported machine is also in this computer.
+    fn plan_gpu_restore(
+        &self,
+        records: &[crate::gpu::restore::PassthroughRecord],
+    ) -> crate::gpu::restore::GpuRestore {
+        use crate::gpu::restore::{plan, GpuRestore};
+        if records.is_empty() {
+            return GpuRestore::Nothing;
+        }
+        match self.gpus.inventory() {
+            Ok(inventory) => plan(records, &inventory, |gpu| {
+                let Some(device) = inventory.find(gpu) else {
+                    return false;
+                };
+                let check = self.check_dynamicgpu(&inventory, &device.passthrough_addresses());
+                crate::gpu::passthrough::first_blocker(std::slice::from_ref(&check)).is_none()
+            }),
+            Err(error) => GpuRestore::Manual(format!(
+                "The machine used PCI devices, but the GPUs of this computer could not be read ({error}). None is assigned."
+            )),
+        }
+    }
+
+    /// Assign the matching GPU to an imported machine, through the same checks
+    /// as an assignment by hand. Returns what happened. The import is complete
+    /// either way.
+    fn restore_gpu(
+        &self,
+        vm: &crate::ids::VmId,
+        records: &[crate::gpu::restore::PassthroughRecord],
+    ) -> Option<String> {
+        use crate::gpu::passthrough::{first_blocker, AssignmentMode};
+        use crate::gpu::restore::GpuRestore;
+        let (gpu, name, mode) = match self.plan_gpu_restore(records) {
+            GpuRestore::Nothing => return None,
+            GpuRestore::Manual(text) => return Some(text),
+            GpuRestore::Assign { gpu, name, mode } => (gpu, name, mode),
+        };
+        let assigned = self
+            .review_gpu_assignment(vm, &gpu, mode)
+            .and_then(|review| match first_blocker(&review.checks) {
+                Some(blocker) => Err(crate::error::Error::GpuRefused(blocker.detail.clone())),
+                None => self.apply_gpu_review(&review),
+            });
+        Some(match (assigned, mode) {
+            (Ok(()), AssignmentMode::Runtime) => format!(
+                "{name} was assigned again. DynamicGPU moves it to the machine at each start and back afterwards."
+            ),
+            (Ok(()), AssignmentMode::Permanent) => format!(
+                "{name} was assigned again permanently. The machine starts only while the GPU is bound to vfio-pci."
+            ),
+            (Err(error), _) => format!(
+                "{name} matches the GPU of the original machine but was not assigned: {}. Open the GPU window to assign it once that is solved.",
+                error.to_string().trim_end_matches('.')
+            ),
+        })
     }
 
     /// Copy disks if requested and define an imported VM after confirmation.
     ///
-    /// Source files are never modified. Failed imports clean up only resources
-    /// created by the failed operation.
+    /// Source files are never modified. Disks that were copied completely stay
+    /// when an import stops, and the next attempt continues with them.
     pub fn import_vm(
         &self,
         request: crate::portability::ImportRequest,
         control: &dyn crate::portability::OperationControl,
     ) -> Result<crate::portability::ImportOutcome> {
         request.validate()?;
-        self.vms.import_vm(&request, control)
+        // Read before the import, which may finish and use up its own records.
+        let records = self.vms.inspect_import(&request.inspect)?.passthrough;
+        let mut outcome = self.vms.import_vm(&request, control)?;
+        outcome
+            .notes
+            .extend(self.restore_gpu(&outcome.summary.id, &records));
+        Ok(outcome)
     }
 
     /// Export a VM definition or a portable package without modifying the source.
     pub fn export_vm(
         &self,
-        request: crate::portability::ExportRequest,
+        mut request: crate::portability::ExportRequest,
         control: &dyn crate::portability::OperationControl,
     ) -> Result<crate::portability::ExportOutcome> {
         request.validate()?;
@@ -701,7 +806,40 @@ impl AppRuntime {
                 ));
             }
         }
+        request.passthrough = self.passthrough_records(&request.vm_id)?;
         self.vms.export_vm(&request, control)
+    }
+
+    /// What the PCI devices of a machine are, for its export.
+    fn passthrough_records(
+        &self,
+        id: &crate::ids::VmId,
+    ) -> Result<Vec<crate::gpu::restore::PassthroughRecord>> {
+        let runtime = self.vms.get_config(id)?.gpu.role == crate::gpu::GpuRole::DynamicHandoff;
+        let mut records: Vec<_> = self
+            .vms
+            .pci_assignments()?
+            .machines
+            .into_iter()
+            .filter(|machine| machine.vm_id == *id)
+            .flat_map(|machine| {
+                let runtime = runtime || machine.role == crate::gpu::GpuRole::DynamicHandoff;
+                machine.devices.into_iter().map(move |device| {
+                    crate::gpu::restore::PassthroughRecord {
+                        address: device.address.to_string(),
+                        runtime,
+                        managed: device.managed,
+                        ..Default::default()
+                    }
+                })
+            })
+            .collect();
+        if !records.is_empty() {
+            if let Ok(inventory) = self.gpus.inventory() {
+                crate::gpu::restore::describe(&mut records, &inventory);
+            }
+        }
+        Ok(records)
     }
 
     pub fn read_domain_xml(&self, id: &crate::ids::VmId) -> Result<String> {
@@ -885,24 +1023,22 @@ impl AppRuntime {
             }
             let id = crate::ids::VmId::new(item.vm_id.clone());
             match self.power_state(&id) {
-                Ok(crate::vm::VmPowerState::Running) | Ok(crate::vm::VmPowerState::Paused) => {
-                    match self.shutdown_vm(&id) {
-                        Ok(()) => events.push(crate::automation::AutomationEvent {
-                            vm_id: item.vm_id.clone(),
-                            vm_name: item.vm_name.clone(),
-                            action: "shutdown".into(),
-                            ok: true,
-                            message: format!("Requested shutdown for {}.", item.vm_name),
-                        }),
-                        Err(error) => events.push(crate::automation::AutomationEvent {
-                            vm_id: item.vm_id.clone(),
-                            vm_name: item.vm_name.clone(),
-                            action: "shutdown".into(),
-                            ok: false,
-                            message: error.to_string(),
-                        }),
-                    }
-                }
+                Ok(state) if state.is_active() => match self.shutdown_vm(&id) {
+                    Ok(()) => events.push(crate::automation::AutomationEvent {
+                        vm_id: item.vm_id.clone(),
+                        vm_name: item.vm_name.clone(),
+                        action: "shutdown".into(),
+                        ok: true,
+                        message: format!("Requested shutdown for {}.", item.vm_name),
+                    }),
+                    Err(error) => events.push(crate::automation::AutomationEvent {
+                        vm_id: item.vm_id.clone(),
+                        vm_name: item.vm_name.clone(),
+                        action: "shutdown".into(),
+                        ok: false,
+                        message: error.to_string(),
+                    }),
+                },
                 Ok(_) => events.push(crate::automation::AutomationEvent {
                     vm_id: item.vm_id.clone(),
                     vm_name: item.vm_name.clone(),

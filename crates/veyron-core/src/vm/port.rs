@@ -42,6 +42,18 @@ pub trait VmManager: Send + Sync {
 
     fn power_state(&self, id: &VmId) -> Result<VmPowerState>;
 
+    /// Whether QEMU can open the files of a machine. Changes nothing.
+    fn review_file_access(&self, _id: &VmId) -> Result<super::FileAccessReview> {
+        Ok(super::FileAccessReview::default())
+    }
+
+    /// Let QEMU open the files of a machine that is powered off. May ask an
+    /// administrator. An error means that nothing was granted. Says whether
+    /// something was changed. Every start does this as well.
+    fn prepare_file_access(&self, _id: &VmId) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The ordinary start. Refuses a definition that takes a device from the host.
     fn start_vm(&self, id: &VmId) -> Result<()>;
 
@@ -117,6 +129,12 @@ pub trait VmManager: Send + Sync {
     fn list_networks(&self) -> Result<Vec<crate::network::VirtualNetworkSummary>>;
 
     fn get_network(&self, name: &str) -> Result<crate::network::VirtualNetworkSummary>;
+
+    /// Let the guests of a network through the firewall of the host. Asks an
+    /// administrator. Adds only the rules that the network's health names.
+    fn repair_network(&self, _name: &str) -> Result<crate::network::VirtualNetworkSummary> {
+        Err(crate::error::Error::Unimplemented("repair_network"))
+    }
 
     fn list_host_bridges(&self) -> Result<Vec<crate::network::HostBridge>>;
 
@@ -275,6 +293,21 @@ pub trait VmManager: Send + Sync {
         _control: &dyn crate::portability::OperationControl,
     ) -> Result<crate::portability::ExportOutcome> {
         Err(crate::error::Error::Unimplemented("export_vm"))
+    }
+
+    /// Unpack a packed export and return the folder. Finished work is reused.
+    fn unpack_import(
+        &self,
+        _archive: &str,
+        _control: &dyn crate::portability::OperationControl,
+    ) -> Result<String> {
+        Err(crate::error::Error::Unimplemented("unpack_import"))
+    }
+
+    /// Delete what an unfinished import or export left in `folder`. Files that
+    /// the operation did not create stay.
+    fn discard_unfinished(&self, _folder: &str) -> Result<()> {
+        Err(crate::error::Error::Unimplemented("discard_unfinished"))
     }
 
     fn read_domain_xml(&self, _id: &VmId) -> Result<String> {

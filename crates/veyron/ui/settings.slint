@@ -36,6 +36,12 @@ export component SettingsWindow inherits Window {
     in property <string> firmware-status: "";
     in property <string> hardware-notes: "";
     in property <string> tpm-status: "";
+    in-out property <bool> secure-boot: false;
+    in property <bool> secure-boot-available: false;
+    in property <string> secure-boot-status: "";
+    in property <bool> keys-can-be-added: false;
+    in-out property <bool> enroll-keys: false;
+    in property <string> firmware-notes: "";
 
     in-out property <string> name: "";
     in-out property <string> description: "";
@@ -60,6 +66,13 @@ export component SettingsWindow inherits Window {
     in-out property <int> video-index: 0;
     in-out property <int> disk-bus-index: 0;
     in-out property <string> iso-path: "";
+    in-out property <string> driver-iso: "";
+    in property <string> drivers-status: "";
+    callback browse-iso();
+    callback browse-drivers();
+    callback search-drivers();
+    callback detach-drivers();
+    callback open-driver-page();
     in-out property <bool> audio-enabled: true;
     in-out property <int> audio-index: 0;
     in-out property <int> network-attachment-index: 0;
@@ -81,6 +94,7 @@ export component SettingsWindow inherits Window {
     in-out property <int> watchdog-index: 0;
     in-out property <int> watchdog-action-index: 0;
     in-out property <bool> rng-enabled: false;
+    in-out property <bool> guest-sleep: true;
     in-out property <string> on-poweroff: "destroy";
     in-out property <string> on-reboot: "restart";
     in-out property <string> on-crash: "destroy";
@@ -104,6 +118,7 @@ export component SettingsWindow inherits Window {
 
     callback category-selected(int);
     callback draft-changed();
+    callback secure-boot-toggled();
     callback review-requested();
     callback save-requested();
     callback save-automation();
@@ -294,12 +309,37 @@ export component SettingsWindow inherits Window {
                                 }
                                 Text { text: "Firmware"; color: Palette.foreground; }
                                 ComboBox {
-                                    model: ["BIOS", "UEFI", "UEFI with Secure Boot"];
+                                    model: ["Legacy BIOS", "UEFI"];
                                     current-index <=> root.firmware-index;
                                     enabled: root.editable && !root.busy;
                                     selected => { root.draft-changed(); }
                                 }
                                 MutedText { text: root.firmware-status; }
+                                CheckBox {
+                                    text: "Secure Boot";
+                                    checked <=> root.secure-boot;
+                                    enabled: root.editable && !root.busy && (root.secure-boot-available || root.secure-boot);
+                                    toggled => { root.secure-boot-toggled(); }
+                                }
+                                MutedText { text: root.secure-boot-status; }
+                                if root.secure-boot && root.keys-can-be-added: CheckBox {
+                                    text: "Enroll Microsoft's Secure Boot keys";
+                                    checked <=> root.enroll-keys;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                if root.firmware-notes != "": Panel {
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 4px;
+                                        SectionTitle { text: "Before you save"; }
+                                        Text {
+                                            text: root.firmware-notes;
+                                            color: Palette.foreground;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
                                 Text { text: "Boot order"; color: Palette.foreground; }
                                 ComboBox {
                                     model: ["Disk", "Optical", "Network"];
@@ -348,12 +388,58 @@ export component SettingsWindow inherits Window {
                                     enabled: root.editable && !root.busy;
                                     selected => { root.draft-changed(); }
                                 }
-                                Text { text: "ISO path"; color: Palette.foreground; }
-                                LineEdit {
-                                    text <=> root.iso-path;
-                                    enabled: root.editable && !root.busy;
-                                    edited => { root.draft-changed(); }
+                                Text { text: "Installation media (ISO path)"; color: Palette.foreground; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        text <=> root.iso-path;
+                                        enabled: root.editable && !root.busy;
+                                        horizontal-stretch: 1;
+                                        edited => { root.draft-changed(); }
+                                    }
+                                    Button {
+                                        text: "Browse…";
+                                        accessible-label: "Browse for installation media";
+                                        enabled: root.editable && !root.busy;
+                                        clicked => { root.browse-iso(); }
+                                    }
                                 }
+                                Text { text: "Windows driver disc (virtio-win.iso)"; color: Palette.foreground; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        text <=> root.driver-iso;
+                                        placeholder-text: "None";
+                                        enabled: root.editable && !root.busy;
+                                        horizontal-stretch: 1;
+                                        edited => { root.draft-changed(); }
+                                    }
+                                    Button {
+                                        text: "Browse…";
+                                        accessible-label: "Browse for the driver disc";
+                                        enabled: root.editable && !root.busy;
+                                        clicked => { root.browse-drivers(); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Button {
+                                        text: "Find on this computer";
+                                        enabled: root.editable && !root.busy;
+                                        clicked => { root.search-drivers(); }
+                                    }
+                                    Button {
+                                        text: "Detach";
+                                        enabled: root.editable && !root.busy && root.driver-iso != "";
+                                        clicked => { root.detach-drivers(); }
+                                    }
+                                    Button {
+                                        text: "Open download page";
+                                        clicked => { root.open-driver-page(); }
+                                    }
+                                }
+                                MutedText { text: root.drivers-status; }
                             }
 
                             if root.category == 4: VerticalLayout {
@@ -460,6 +546,7 @@ export component SettingsWindow inherits Window {
                                     selected => { root.draft-changed(); }
                                 }
                                 MutedText { text: root.tpm-status; }
+                                MutedText { text: "Secure Boot is next to the firmware, under System."; }
                                 Text { text: "Clock"; color: Palette.foreground; }
                                 ComboBox {
                                     model: ["utc", "localtime", "timezone", "variable"];
@@ -528,6 +615,13 @@ export component SettingsWindow inherits Window {
                                     enabled: root.editable && !root.busy;
                                     toggled => { root.draft-changed(); }
                                 }
+                                CheckBox {
+                                    text: "Let the guest sleep and hibernate";
+                                    checked <=> root.guest-sleep;
+                                    enabled: root.editable && !root.busy;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                MutedText { text: "A sleeping guest stands still, and with a passed-through GPU it may not wake up again. Turn this off to keep the machine running while nobody uses it."; }
                                 Text { text: "On power off"; color: Palette.foreground; }
                                 LineEdit { text <=> root.on-poweroff; enabled: root.editable && !root.busy; edited => { root.draft-changed(); } }
                                 Text { text: "On reboot"; color: Palette.foreground; }
@@ -576,6 +670,11 @@ export component SettingsWindow inherits Window {
                                 for entry in root.review-entries: DetailRow {
                                     label: entry.label;
                                     value: entry.value;
+                                }
+                                if root.firmware-notes != "": Text {
+                                    text: root.firmware-notes;
+                                    color: Palette.foreground;
+                                    wrap: word-wrap;
                                 }
                                 CheckBox {
                                     text: "I confirm these settings changes";

@@ -668,7 +668,7 @@ pub fn validate_guest_file_path(path: &str) -> Result<()> {
 }
 
 pub fn require_running_guest(state: VmPowerState, action: &str) -> Result<()> {
-    if matches!(state, VmPowerState::Running | VmPowerState::Paused) {
+    if state.is_active() {
         Ok(())
     } else {
         Err(Error::InvalidState(format!(

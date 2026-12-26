@@ -1,4 +1,15 @@
-# Messages only. Nothing here changes the system.
+# Nothing here changes the system, except that a removal takes back the
+# settings that DynamicGPU wrote, as DynamicGPU's own package does.
+
+_dynamicgpu_first_steps() {
+  cat <<'MSG'
+==> DynamicGPU comes with Veyron, as /usr/bin/dynamicgpu. On a computer with
+==> two GPUs, open DynamicGPU once from the application menu (or run:
+==> dynamicgpu). It asks which GPU stays with Linux and offers its settings.
+==> Also do this if the separate dynamicgpu package was replaced just now:
+==> its removal took its settings back, but your GPU roles were kept.
+MSG
+}
 
 post_install() {
   cat <<'MSG'
@@ -8,23 +19,33 @@ post_install() {
 ==>   - libvirt running:  sudo systemctl enable --now libvirtd.socket
 ==>   - for qemu:///system without prompts:  sudo usermod -aG libvirt $USER
 ==>     (then sign in again)
-==> Runtime GPU switching, and starting programs on the primary GPU
-==> (GPUs > Run on GPU), need DynamicGPU, which is a separate package.
 MSG
+  _dynamicgpu_first_steps
 }
 
 post_upgrade() {
-  cat <<'MSG'
-==> Run on GPU (GPUs window) starts single programs on an NVIDIA primary GPU
-==> through DynamicGPU's dynamicgpu run. It needs a DynamicGPU that has that
-==> command; the System Check says whether yours does.
-MSG
+  # Veyron 0.1.2 is the first package that contains DynamicGPU.
+  if [ "$(vercmp "$2" 0.1.2)" -lt 0 ]; then
+    _dynamicgpu_first_steps
+  fi
+}
+
+# Not called for an upgrade.
+pre_remove() {
+  [ -e /var/lib/dynamicgpu/setup.json ] || return 0
+  # Deletes only the files DynamicGPU wrote and nobody has edited since.
+  if ! /usr/bin/dynamicgpu setup remove; then
+    echo "==> DynamicGPU's settings could not be removed and stay behind. To remove them,"
+    echo "==> install the package again and run: sudo dynamicgpu setup remove"
+  fi
 }
 
 post_remove() {
   cat <<'MSG'
-==> Veyron was removed. Your virtual machines, disks, and settings were kept:
-==>   ~/.config/veyron, ~/.local/state/veyron, ~/.local/share/veyron, and
-==>   the machines registered in libvirt. Delete them yourself if unwanted.
+==> Veyron and its DynamicGPU were removed. Your virtual machines, disks,
+==> exports, and settings were kept: ~/.config/veyron, ~/.local/state/veyron,
+==> ~/.local/share/veyron, and the machines registered in libvirt.
+==> DynamicGPU's GPU roles and logs in /var/lib/dynamicgpu were kept too.
+==> Delete them yourself if unwanted.
 MSG
 }

@@ -351,6 +351,7 @@ mod tests {
 
     #[test]
     fn successful_and_failing_hooks_are_reported() {
+        let _alone = crate::tests::handoff::without_transfers();
         let dir = std::env::temp_dir().join(format!("veyron-hook-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let ok = dir.join("ok.sh");

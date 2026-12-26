@@ -18,6 +18,7 @@ mod state_lock;
 mod storage;
 mod ui;
 mod viewer;
+mod vm_watch;
 mod wizard;
 
 slint::include_modules!();

@@ -45,7 +45,7 @@ pub fn guest_information(
     xml: &str,
 ) -> GuestInformation {
     let integration = parse_guest_integration(xml);
-    if !matches!(state, VmPowerState::Running | VmPowerState::Paused) {
+    if !state.is_active() {
         return GuestInformation::powered_off(id.clone(), integration);
     }
     let mut guest_agent = probe_guest_agent(domain, state, xml, integration.guest_agent_channel);
@@ -98,10 +98,10 @@ pub fn probe_guest_agent(
             "the QEMU guest agent channel is not configured on this virtual machine",
         );
     }
-    if state == VmPowerState::Paused {
+    if matches!(state, VmPowerState::Paused | VmPowerState::Asleep) {
         return GuestAgentStatus::unavailable(
             true,
-            "the QEMU guest agent cannot answer while the virtual machine is paused",
+            "the QEMU guest agent cannot answer while the virtual machine is paused or asleep",
         );
     }
     if !channel_open(live_xml, "org.qemu.guest_agent.0") {

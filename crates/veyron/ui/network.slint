@@ -54,6 +54,8 @@ export component NetworkWindow inherits Window {
     in-out property <string> nic-mac: "";
     in-out property <bool> nic-confirmed: false;
     in property <bool> live-nic-attach-available: false;
+    // UFW drops what guests of the selected network send.
+    in property <bool> firewall-blocks: false;
 
     callback network-selected(int);
     callback nic-selected(int);
@@ -64,6 +66,7 @@ export component NetworkWindow inherits Window {
     callback update-network();
     callback start-network();
     callback stop-network();
+    callback repair-network();
     callback delete-network();
     callback attach-nic();
     callback attach-live-nic();
@@ -172,6 +175,14 @@ export component NetworkWindow inherits Window {
                                 value: entry.value;
                             }
                         }
+                    }
+                    if root.firewall-blocks: MutedText {
+                        text: "Repair adds exactly the rules listed above to UFW, after you enter your password. The firewall stays on, and guests still cannot reach other services of this computer.";
+                    }
+                    if root.firewall-blocks: Button {
+                        text: "Repair firewall rules…";
+                        enabled: !root.busy;
+                        clicked => { root.repair-network(); }
                     }
                 }
             }

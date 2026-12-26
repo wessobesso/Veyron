@@ -22,11 +22,10 @@ pub enum DynamicGpuAvailability {
 /// The way DynamicGPU moves a GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferEngine {
-    /// The older transfer scripts. Physically verified, on one computer.
-    Scripts,
-    /// The `dynamicgpu` program with its per-vendor switching. Only its
-    /// hardware test build can change a device.
+    /// The `dynamicgpu` program. Moves NVIDIA GPUs.
     Program,
+    /// The older transfer scripts, made for one computer.
+    Scripts,
 }
 
 impl TransferEngine {
@@ -124,7 +123,8 @@ pub struct ImplementationMatch {
     pub part: ImplementationPart,
     /// `None` when DynamicGPU has no implementation for this hardware.
     pub vendor: Option<Vendor>,
-    /// May change real devices in this build of DynamicGPU.
+    /// This DynamicGPU can use it. Moving a GPU that is also `simulated`
+    /// needs a trial, which Veyron never starts.
     pub available: bool,
     /// Has passed simulated tests only.
     pub simulated: bool,
@@ -134,10 +134,13 @@ impl ImplementationMatch {
     pub fn describe(&self) -> String {
         match self.vendor {
             None => "none".into(),
-            Some(vendor) if self.available => vendor.label().into(),
-            Some(vendor) if self.simulated => {
-                format!("{} (simulated only, off in this build)", vendor.label())
+            Some(vendor) if self.simulated && self.part == ImplementationPart::Switching => {
+                format!("{} (not supported yet, simulated only)", vendor.label())
             }
+            Some(vendor) if self.simulated => {
+                format!("{} (never tested on real hardware)", vendor.label())
+            }
+            Some(vendor) if self.available => vendor.label().into(),
             Some(vendor) => format!("{} (not written yet)", vendor.label()),
         }
     }
@@ -155,9 +158,12 @@ pub enum SelectionStatus {
     /// Something on this computer must be changed first.
     ActionNeeded,
     RolesUnconfirmed,
+    /// Code for this vendor's GPUs exists but has never moved a real one (AMD
+    /// and Intel). DynamicGPU runs it only as a trial, and Veyron not at all.
+    Experimental,
     /// Verified before, but the kernel, a driver, or firmware changed since.
     RevalidationRequired,
-    /// Never verified on this hardware. Only a supervised trial may switch.
+    /// The code works on real hardware, but not verified on this computer.
     Unverified,
     Verified,
 }
@@ -170,20 +176,19 @@ impl SelectionStatus {
             Self::NotImplemented => "this build cannot switch",
             Self::ActionNeeded => "something needs changing first",
             Self::RolesUnconfirmed => "GPU roles are not confirmed",
-            Self::RevalidationRequired => "must be verified again",
+            Self::Experimental => "moving this vendor's GPUs is not supported yet",
+            Self::RevalidationRequired => "changed since it was verified",
             Self::Unverified => "not verified on this hardware",
             Self::Verified => "verified",
         }
     }
 
-    /// A switch may run: freely when verified, otherwise only as a trial.
+    /// DynamicGPU allows a switch, with every other check still to pass.
     pub fn may_switch(self) -> bool {
-        self == Self::Verified || self.needs_trial()
-    }
-
-    /// DynamicGPU runs such a switch only as a supervised hardware trial.
-    pub fn needs_trial(self) -> bool {
-        matches!(self, Self::Unverified | Self::RevalidationRequired)
+        matches!(
+            self,
+            Self::Verified | Self::Unverified | Self::RevalidationRequired
+        )
     }
 }
 
@@ -197,9 +202,10 @@ pub struct RoleGpu {
 
 /// Where the GPU roles are confirmed. DynamicGPU's menu asks for them on its
 /// first launch; Veyron only reads them and never confirms them itself.
-pub const ROLE_SETUP: &str = "Start DynamicGPU to confirm them: sudo ./dynamicgpu in its folder, \
-     or sudo dynamicgpu menu if it is installed. Its first launch shows the GPU that stays \
-     with Linux and the one that moves to the virtual machine. Veyron does not change them.";
+pub const ROLE_SETUP: &str =
+    "Open DynamicGPU from the application menu to confirm them, or run dynamicgpu in a terminal \
+     (it comes with the Veyron package). Its guided setup shows the GPU that stays with Linux and \
+     the one that moves to the virtual machine. Veyron does not change them.";
 
 /// What DynamicGPU found and chose: detect, then select, then check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +226,7 @@ pub struct DynamicGpuSelection {
     pub verified_with_scripts: bool,
     /// The functions that move with the primary GPU, the GPU first.
     pub primary_devices: Vec<PciAddress>,
-    /// This build of the program can change devices.
+    /// This program has the interface that Veyron switches with.
     pub can_switch: bool,
 }
 
@@ -270,6 +276,9 @@ impl ObservedGpuOwner {
 pub struct OwnershipReport {
     pub owner: ObservedGpuOwner,
     pub detail: String,
+    /// Why `owner` must not be relied on yet: a switch runs or was not
+    /// finished, or DynamicGPU's own record contradicts the drivers.
+    pub unsettled: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,8 +344,7 @@ pub enum TransferEnd {
 /// Whether DynamicGPU can start programs on its primary GPU (`dynamicgpu run`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OffloadAvailability {
-    /// A `dynamicgpu` program with the `run` command was found. Any build has
-    /// it; it does not need the hardware test build.
+    /// A `dynamicgpu` program with the `run` command was found.
     Available {
         program: String,
         /// A test program that never touches hardware.
@@ -419,6 +427,12 @@ pub trait DynamicGpuIntegration: Send + Sync {
 
     /// Who has the GPU. Also works with a DynamicGPU that cannot transfer.
     fn ownership(&self, devices: &[PciAddress]) -> Result<OwnershipReport>;
+
+    /// The processes that have this GPU open and that DynamicGPU makes let go
+    /// of it during a switch, by its own account. All others must be closed.
+    fn releases(&self, _devices: &[PciAddress]) -> Vec<u32> {
+        Vec::new()
+    }
 
     /// Ask whether a transfer is possible. Changes nothing.
     fn preflight(&self, request: &TransferRequest) -> Result<TransferPreflight>;

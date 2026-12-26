@@ -77,6 +77,7 @@ pub fn require_removable_state(state: VmPowerState) -> Result<()> {
             match state {
                 VmPowerState::Running => "running",
                 VmPowerState::Paused => "paused",
+                VmPowerState::Asleep => "asleep",
                 VmPowerState::Saved => "saved; discard its saved state separately first",
                 VmPowerState::Crashed => "crashed",
                 VmPowerState::Undefined => "undefined",

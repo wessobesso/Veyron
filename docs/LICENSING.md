@@ -70,21 +70,21 @@ Help, About in Veyron is that box.
 
 No `AboutSlint` widget or Slint badge is required under the GPLv3 path. Optional credit is allowed.
 
-## DynamicGPU stays outside Veyron
+## DynamicGPU: a separate program in the same package
 
-DynamicGPU is a separate project and repository under the MIT license. It is not part of Veyron’s source tree, crate graph, or license.
+DynamicGPU is a separate project and repository under the MIT license. It is not part of Veyron’s source tree, crate graph, or license. Since Veyron 0.1.2, Veyron’s Arch package also contains DynamicGPU’s program, built from DynamicGPU’s own release tarball during the package build: an aggregate of two independent programs, not a combined work.
 
 Rules:
 
-- Do not copy DynamicGPU source, scripts, or assets into Veyron.
-- Do not add `dynamicgpu-*` crates as Veyron dependencies.
-- Do not vendor DynamicGPU binaries into Veyron packages.
+- Do not copy DynamicGPU source, scripts, or assets into Veyron’s repository. The PKGBUILD downloads a tagged DynamicGPU release and pins its checksum.
+- Do not add `dynamicgpu-*` crates as Veyron dependencies, and do not link DynamicGPU code into the Veyron binary.
 - Run DynamicGPU only as a separate program, as described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
-- Keep the integration at a process or service boundary so Veyron and DynamicGPU remain separate programs.
+- Package DynamicGPU only as its tagged release builds it, at `/usr/bin/dynamicgpu`, as DynamicGPU’s own package does; never its transfer scripts.
+- Ship DynamicGPU’s copyright and permission notice with it: `/usr/share/licenses/veyron/DynamicGPU-LICENSE`, and its documentation in `/usr/share/doc/dynamicgpu/`. The package’s `license` field lists both `GPL-3.0-or-later` and `MIT`.
 
-MIT is compatible with the GPL, so the boundary is not a licensing requirement. It stays because DynamicGPU needs root for each switch, has its own release cycle and verification records, and must remain usable without Veyron. Linking DynamicGPU code into the Veyron binary remains a rejected arrangement.
+MIT is compatible with the GPL, and the MIT license allows redistribution with its notice. The process boundary stays because DynamicGPU needs root for each switch, has its own release cycle and verification records, and must remain usable without Veyron; its own `dynamicgpu` package remains an alternative that provides the same file.
 
-If DynamicGPU is absent, Veyron continues to operate as a VM manager. Dynamic GPU handoff is simply unavailable.
+If DynamicGPU is absent, as in a build from source without it, Veyron continues to operate as a VM manager. Dynamic GPU handoff and Run on GPU are then unavailable.
 
 ## Other expected third-party components
 
@@ -98,10 +98,11 @@ These licenses are compatible with a GPL application when used in the planned wa
 | `uuid` | Apache-2.0 OR MIT | UUID generation for new virtual machines |
 | Linux KVM | GPL-2.0 | Host kernel interface |
 | OVMF / EDK II | BSD-2-Clause-Patent | Guest firmware files |
+| Secure Boot certificates of Microsoft | BSD-2-Clause-Patent | Public certificates in `crates/veyron-virt/assets/secure-boot`, part of the program; the notice is installed in `/usr/share/licenses/veyron` |
 | SPICE / VNC clients | Various free-software licenses | External guest console viewers that Veyron can launch |
 | Looking Glass | GPL | Optional guest console, later |
 
-Veyron invokes or links these as separate system components. Their licenses do not relicense Veyron, and Veyron’s GPL does not relicense DynamicGPU.
+Veyron invokes or links these as separate system components. Their licenses do not relicense Veyron, and Veyron’s GPL does not relicense DynamicGPU, which keeps its MIT license also inside Veyron’s package.
 
 ## Manifest status
 

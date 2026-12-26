@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::error::{Error, Result};
 
 /// Virtual video adapters Veyron can configure.
@@ -104,6 +106,17 @@ impl DisplayScaleMode {
             Self::Native => 1,
         }
     }
+}
+
+/// When a console gives captured keyboard and mouse back to this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsoleCapture {
+    /// Only with the capture shortcut. The pointer stays in the window.
+    #[default]
+    Locked,
+    /// Also with a click outside of the screen, or on the way to the title bar.
+    Automatic,
 }
 
 /// Shortcut that captures keyboard and mouse for the guest, and releases them.
@@ -423,6 +436,35 @@ pub fn scancode_from_evdev(code: u32) -> Option<u32> {
         164 => 0xe022,
         165 => 0xe010,
         166 => 0xe024,
+        _ => return None,
+    })
+}
+
+/// What keyboards send for the symbols on their function keys, by Linux key
+/// code. The keyboard decides between these and F1 to F12 (Fn, Fn lock), and no
+/// program can see which key was really pressed.
+pub fn symbol_key_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        113 => "Mute",
+        114 => "Volume down",
+        115 => "Volume up",
+        140 => "Calculator",
+        142 => "Sleep",
+        148 | 149 | 202 | 203 => "A special key",
+        163 => "Next track",
+        164 => "Play/Pause",
+        165 => "Previous track",
+        166 => "Stop",
+        212 => "Camera",
+        224 => "Brightness down",
+        225 => "Brightness up",
+        227 => "Switch display",
+        228 => "Keyboard light",
+        229 => "Keyboard light down",
+        230 => "Keyboard light up",
+        238 | 247 => "Airplane mode",
+        248 => "Microphone mute",
+        530..=532 => "Touchpad",
         _ => return None,
     })
 }
@@ -796,6 +838,23 @@ mod tests {
         // The keypad with and without Num Lock.
         assert_eq!(keysym_for(0x47, "7"), 0x37);
         assert_eq!(keysym_for(0x47, ""), 0xff50);
+    }
+
+    #[test]
+    fn function_keys_are_told_from_the_symbols_on_them() {
+        // Linux key code, scancode, and keysym of F1 to F12.
+        for (index, code) in (59..=68).chain(87..=88).enumerate() {
+            let scancode = scancode_from_evdev(code).unwrap();
+            assert_eq!(scancode, code);
+            assert_eq!(scancode_name(scancode), format!("F{}", index + 1));
+            assert_eq!(keysym_for(scancode, ""), 0xffbe + index as u32);
+            assert_eq!(symbol_key_name(code), None);
+        }
+        assert_eq!(symbol_key_name(114), Some("Volume down"));
+        // No PC keyboard has a scancode for this one.
+        assert_eq!(symbol_key_name(224), Some("Brightness down"));
+        assert_eq!(scancode_from_evdev(224), None);
+        assert_eq!(symbol_key_name(30), None);
     }
 
     #[test]

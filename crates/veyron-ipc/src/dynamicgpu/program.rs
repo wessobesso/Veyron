@@ -10,9 +10,13 @@
 //! `switch-to-vm` and `switch-to-host` run the switching module of the primary
 //! GPU's vendor. Veyron runs them in DynamicGPU's interface for programs:
 //! `--json --authorize <command>:<primary GPU address>`. They never ask, and
-//! print one `dynamicgpu.switch.v1` object for every outcome. Only the hardware
-//! test build can change a device. Hardware that has not been verified also
-//! needs `--trial`.
+//! print one `dynamicgpu.switch.v1` object for every outcome.
+//!
+//! The released program (0.1.0) moves NVIDIA GPUs. Its code for AMD and Intel
+//! GPUs has only run in simulation, and only its `--trial` option starts it.
+//! Veyron never passes that option: it refuses those GPUs. Builds from before
+//! the release, which named themselves "normal build" or "hardware test build",
+//! are recognized and only asked for information.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -36,9 +40,8 @@ use super::{clean, is_simulated, list, require_trusted, DynamicGpuProgram, Outpu
 /// Starts each review token for the program.
 pub(super) const TOKEN: &str = "program:";
 
-/// How the program tells its two builds apart in `--version`.
-const NORMAL_BUILD: &str = " (normal build)";
-const TEST_BUILD: &str = " (hardware test build)";
+/// What builds from before the first release add to their version.
+const EARLIER_BUILDS: [&str; 2] = [" (normal build)", " (hardware test build)"];
 
 /// Names the only response format that Veyron reads.
 const SCHEMA: &str = "dynamicgpu.switch.v1";
@@ -54,7 +57,7 @@ const SCHEMA: &str = "dynamicgpu.switch.v1";
 /// away from it. Its standard output is the JSON response.
 pub(super) const LAUNCHER: &str = r#"
 set -u
-program=$1 sum=$2 command=$3 gpu=$4 trial=$5
+program=$1 sum=$2 command=$3 gpu=$4
 refuse() { echo "VEYRON_REFUSED $*"; exit 98; }
 dir=$(mktemp -d) || refuse "no private folder could be made"
 trap 'rm -rf -- "$dir"' EXIT
@@ -63,7 +66,6 @@ cp -- "$program" "$dir/dynamicgpu" && chmod 700 "$dir/dynamicgpu" \
 [ "$(sha256sum <"$dir/dynamicgpu" | cut -d' ' -f1)" = "$sum" ] \
     || refuse "the dynamicgpu program changed since the review"
 set -- "$command" --json --authorize "$command:$gpu"
-[ "$trial" = 1 ] && set -- "$@" --trial
 echo "VEYRON_STARTED"
 setsid --wait "$dir/dynamicgpu" "$@"
 rc=$?
@@ -78,24 +80,23 @@ exit "$rc"
 pub(super) struct Program {
     pub(super) path: PathBuf,
     pub(super) version: String,
-    /// The hardware test build, which can change devices.
+    /// Has the interface through which another program switches a GPU.
     pub(super) can_switch: bool,
     /// A test program that never touches hardware.
     pub(super) simulated: bool,
     /// Has `dynamicgpu run`, which starts one program on the primary GPU.
-    /// Every build has it; older versions do not.
     pub(super) can_run: bool,
 }
 
 impl Program {
     pub(super) fn describe(&self) -> String {
         format!(
-            "{PROGRAM} {} ({}) at {}",
+            "{PROGRAM} {}{} at {}",
             self.version,
             if self.can_switch {
-                "hardware test build"
+                ""
             } else {
-                "normal build"
+                " (a build from before its first release)"
             },
             self.path.display()
         )
@@ -132,6 +133,7 @@ enum StatusName {
     NotImplemented,
     ActionNeeded,
     RolesUnconfirmed,
+    Experimental,
     RevalidationRequired,
     Unverified,
     Verified,
@@ -145,6 +147,7 @@ impl From<StatusName> for SelectionStatus {
             StatusName::NotImplemented => Self::NotImplemented,
             StatusName::ActionNeeded => Self::ActionNeeded,
             StatusName::RolesUnconfirmed => Self::RolesUnconfirmed,
+            StatusName::Experimental => Self::Experimental,
             StatusName::RevalidationRequired => Self::RevalidationRequired,
             StatusName::Unverified => Self::Unverified,
             StatusName::Verified => Self::Verified,
@@ -235,6 +238,17 @@ struct GpuStatus {
     owner: Owner,
     /// Address, kind, and driver of every part of the card.
     drivers: Vec<(String, String, Option<String>)>,
+    #[serde(default)]
+    users: Vec<User>,
+}
+
+/// A process that has the GPU open.
+#[derive(Debug, Clone, Deserialize)]
+struct User {
+    pid: u32,
+    /// Why, in DynamicGPU's words. Text, so that a new word is no error.
+    #[serde(default)]
+    holder: String,
 }
 
 impl Status {
@@ -244,6 +258,22 @@ impl Status {
 
     fn gpu(&self, address: &str) -> Option<&GpuStatus> {
         self.gpus.iter().find(|gpu| gpu.address == address)
+    }
+
+    /// The processes that DynamicGPU's switch makes let go of this GPU: the
+    /// sound server that only watches the GPU's audio, and services of the
+    /// driver. Anything else, also what this Veyron does not know, stays.
+    pub(super) fn releases(&self, devices: &[PciAddress]) -> Vec<u32> {
+        self.primary()
+            .filter(|gpu| devices.iter().all(|device| gpu.devices().contains(device)))
+            .map(|gpu| {
+                gpu.users
+                    .iter()
+                    .filter(|user| matches!(user.holder.as_str(), "sound" | "service"))
+                    .map(|user| user.pid)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Why no switch may start now, if something is unfinished.
@@ -256,6 +286,15 @@ impl Status {
             _ => return None,
         };
         Some(self.with_advice(what.into()))
+    }
+
+    /// Whether Linux has every part of the card that these devices belong to.
+    pub(super) fn is_with_linux(&self, devices: &[PciAddress]) -> bool {
+        self.gpus.iter().any(|gpu| {
+            gpu.owner == Owner::Linux
+                && !devices.is_empty()
+                && devices.iter().all(|device| gpu.devices().contains(device))
+        })
     }
 
     fn with_advice(&self, text: String) -> String {
@@ -366,18 +405,22 @@ impl DynamicGpuProgram {
         let version = answer
             .strip_prefix(&format!("{PROGRAM} "))
             .filter(|_| status.success());
-        let (version, can_switch) = match version {
-            Some(rest) if rest.ends_with(TEST_BUILD) => (rest.trim_end_matches(TEST_BUILD), true),
-            Some(rest) if rest.ends_with(NORMAL_BUILD) => {
-                (rest.trim_end_matches(NORMAL_BUILD), false)
-            }
-            _ => {
-                return Err(format!(
+        let Some(version) = version.filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        else {
+            return Err(format!(
                 "{shown} answers \"{}\" when asked for its version. This Veyron does not know it",
                 clean(answer)
-            ))
-            }
+            ));
         };
+        let earlier = EARLIER_BUILDS
+            .iter()
+            .find_map(|build| version.strip_suffix(build));
+        // Ask for the interface instead of trusting a version number.
+        let can_switch = earlier.is_none()
+            && self
+                .read(path, &["switch-to-vm", "--help"])
+                .is_ok_and(|(status, text)| status.success() && text.contains("--authorize"));
+        let version = earlier.unwrap_or(version);
         // An older DynamicGPU answers an unknown command with an error.
         let can_run = self
             .read(path, &["run", "--help"])
@@ -626,22 +669,24 @@ impl DynamicGpuProgram {
         }
         // A version change must not strand the GPU, so the return needs no
         // verification; DynamicGPU decides the same.
-        let trial = to_guest && selection.status.needs_trial();
         if to_guest {
             let reasons = selection.reasons.join(" ");
             checks.push(PreflightCheck {
                 title: "Verification".into(),
                 result: if selection.status == SelectionStatus::Verified {
                     PreflightResult::Passed
-                } else if trial {
+                } else if selection.status.may_switch() {
                     PreflightResult::Warning
                 } else {
                     PreflightResult::Failed
                 },
                 detail: match selection.status {
                     SelectionStatus::Verified => "DynamicGPU verified this hardware.".into(),
-                    _ if trial => format!(
-                        "This hardware is {}: {reasons} The switch runs as a supervised trial of DynamicGPU (--trial). Every check still applies, but a GPU that has never been switched may not come back without a restart.{}",
+                    SelectionStatus::Experimental => format!(
+                        "Moving this GPU is not supported: {reasons} Veyron does not start DynamicGPU's trial of untested code."
+                    ),
+                    status if status.may_switch() => format!(
+                        "DynamicGPU supports this GPU, but this computer is {}: {reasons} Every check still applies. If a switch fails here for the first time, a restart may be needed to get the GPU back, so save your work first.{}",
                         selection.status.label(),
                         if selection.changes.is_empty() {
                             String::new()
@@ -662,11 +707,9 @@ impl DynamicGpuProgram {
             .iter()
             .all(|check| check.result != PreflightResult::Failed);
         let token = match (allowed, primary) {
-            (true, Some(primary)) => Some(format!(
-                "{TOKEN}{}:{}:{primary}",
-                self.hash(&program.path)?,
-                if trial { "trial" } else { "normal" }
-            )),
+            (true, Some(primary)) => {
+                Some(format!("{TOKEN}{}:{primary}", self.hash(&program.path)?,))
+            }
             _ => None,
         };
         Ok(TransferPreflight { checks, token })
@@ -680,9 +723,8 @@ impl DynamicGpuProgram {
         lock: &TransferLock,
         progress: &mut dyn FnMut(String),
     ) -> TransferEnd {
-        // The checksum, the trial, and the primary GPU that the review showed.
-        let mut parts = token.splitn(3, ':');
-        let (Some(sum), Some(mode), Some(gpu)) = (parts.next(), parts.next(), parts.next()) else {
+        // The checksum and the primary GPU that the review showed.
+        let Some((sum, gpu)) = token.split_once(':') else {
             return TransferEnd::NotStarted {
                 detail: "the review is not valid".into(),
             };
@@ -703,7 +745,6 @@ impl DynamicGpuProgram {
             sum.into(),
             command(request.direction).into(),
             gpu.to_string().into(),
-            if mode == "trial" { "1" } else { "0" }.into(),
         ];
         let mut report = Report::default();
         match self.launch(
@@ -767,6 +808,11 @@ pub(super) fn ownership(status: &Status, devices: &[PciAddress]) -> Result<Owner
     Ok(OwnershipReport {
         owner,
         detail: format!("{role}, {state}; {drivers}"),
+        unsettled: status.unfinished().or_else(|| {
+            (gpu.owner == Owner::Linux && status.recorded == Some(Position::Vm)).then(|| {
+                "DynamicGPU's record says that the GPU is on the VM side, but Linux drivers are bound.".into()
+            })
+        }),
     })
 }
 

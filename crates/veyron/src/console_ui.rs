@@ -1,19 +1,22 @@
 //! Console windows: one for each machine, opened by hand or after a start.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Image, SharedPixelBuffer};
 use veyron_core::error::{Error, Result};
 use veyron_core::ids::VmId;
+use veyron_core::prefs;
 use veyron_core::vm::{
-    map_console_key, map_pointer_to_guest, scale_framebuffer, ConsoleConnectionState,
-    ConsoleEndpoint, ConsoleHostKey, ConsoleInput, DisplayScaleMode, GuestCursor, LifecycleOp,
+    map_console_key, map_pointer_to_guest, scale_framebuffer, ConsoleCapture,
+    ConsoleConnectionState, ConsoleEndpoint, ConsoleHostKey, ConsoleInput, DisplayScaleMode,
+    GuestCursor, LifecycleOp,
 };
 use veyron_core::AppRuntime;
 
 use crate::activity::{Activity, Operation};
-use crate::console_host::{Desktop, Host, HostEvent, HostKey, ShortcutGrab};
+use crate::console_host::{Area, Confinement, Desktop, Host, HostEvent, HostKey, ShortcutGrab};
 use crate::console_worker::{commands, Command, Commands, Event, Lookup, Status, Timing, Worker};
 use crate::session::error_message;
 use crate::state_lock::StateGuard;
@@ -86,6 +89,9 @@ struct Entry {
     withheld: Vec<HostKey>,
     /// Keys of the capture shortcut, which the guest never gets.
     swallowed: Vec<u32>,
+    /// The last key, if it was one like "Brightness down". Explained while
+    /// captured, because it looks as if F1 to F12 did not work.
+    symbol: Option<&'static str>,
     /// Keyboard and mouse belong to the machine.
     captured: bool,
     /// Capture as soon as the console is connected and has the focus.
@@ -98,6 +104,14 @@ struct Entry {
     absolute: bool,
     /// The pointer is held in place, and only its movement counts.
     locked: bool,
+    /// What gives keyboard and mouse back.
+    mode: ConsoleCapture,
+    /// The pointer cannot leave the picture of the machine.
+    confinement: Option<Box<dyn Confinement>>,
+    /// Where the picture was in the window when the mouse was last captured.
+    area: Area,
+    /// Where the pointer is in the window, unless it is outside.
+    pointer_at: Option<(f64, f64)>,
     /// Movement that is less than a whole step.
     moved: (f64, f64),
     cursor: GuestCursor,
@@ -179,6 +193,41 @@ impl Entry {
         }));
     }
 
+    /// Whether the pointer is over something else of the window, although the
+    /// mouse belongs to the machine.
+    fn strayed(&self) -> bool {
+        (self.locked || self.confinement.is_some())
+            && self.pointer_at.is_some_and(|at| !self.area.contains(at))
+    }
+
+    /// Bring a pointer back that is beside the picture.
+    fn pull_back(&mut self) {
+        if self.strayed() {
+            self.pull(self.pointer_at.unwrap_or_default());
+        }
+    }
+
+    fn pull(&mut self, to: (f64, f64)) {
+        if let Some(confinement) = &mut self.confinement {
+            confinement.pull(self.area.nearest(to));
+        }
+    }
+
+    /// A desktop may drop a movement that crosses the edge instead of shortening
+    /// it. A fast mouse would then never reach the edges of the guest.
+    fn reach_edge(&mut self, dx: f64, dy: f64) {
+        let Some((x, y)) = self.pointer_at.filter(|_| self.confinement.is_some()) else {
+            return;
+        };
+        let to = (x + dx, y + dy);
+        let edge = self.area.nearest(to);
+        let short =
+            |to: f64, edge: f64, at: f64| (to - edge).abs() >= 0.5 && (edge - at).abs() > 0.5;
+        if short(to.0, edge.0, x) || short(to.1, edge.1, y) {
+            self.pull(to);
+        }
+    }
+
     fn move_by(&mut self, dx: f64, dy: f64) {
         self.moved.0 += dx;
         self.moved.1 += dy;
@@ -207,11 +256,22 @@ impl Entry {
         if self.state != ConsoleConnectionState::Connected {
             return "Keyboard and mouse not captured".into();
         }
+        if let Some(name) = self.symbol.filter(|_| self.captured) {
+            return format!(
+                "{name} is not a function key · For F1–F12 hold Fn or switch Fn lock (often Fn+Esc) · {host_key} releases"
+            );
+        }
         let mouse = if self.locked || self.absolute {
             "Keyboard and mouse"
         } else {
             "Keyboard"
         };
+        let held = self.locked || self.confinement.is_some();
+        if self.captured && self.mode == ConsoleCapture::Locked && !held {
+            return format!(
+                "{mouse} captured, but this desktop lets the mouse leave the screen · {host_key} releases"
+            );
+        }
         match (self.captured, self.shortcuts_active) {
             (true, Some(true)) => format!("{mouse} captured · {host_key} releases"),
             (true, None) => format!("Capturing… · {host_key} releases"),
@@ -240,6 +300,8 @@ pub struct Consoles {
     post: Arc<dyn Fn(Job) + Send + Sync>,
     timing: Timing,
     host: Arc<dyn Host>,
+    /// Where the capture mode of each machine is kept.
+    captures: Option<PathBuf>,
 }
 
 impl Consoles {
@@ -258,6 +320,7 @@ impl Consoles {
             }),
             timing: Timing::default(),
             host: Arc::new(Desktop),
+            captures: prefs::console_captures_path().ok(),
         };
         crate::console_host::on_motion({
             let consoles = consoles.clone();
@@ -359,6 +422,12 @@ impl Consoles {
             timing: self.timing,
         };
         let operation = self.activity.begin("Console", &machine.name);
+        let mode = self
+            .captures
+            .as_ref()
+            .map(|path| prefs::console_capture(path, &machine.uri, &machine.id))
+            .unwrap_or_default();
+        window.set_capture_mode(mode_index(mode));
         self.entries().push(Entry {
             serial,
             machine,
@@ -377,6 +446,7 @@ impl Consoles {
             held: Vec::new(),
             withheld: Vec::new(),
             swallowed: Vec::new(),
+            symbol: None,
             captured: false,
             // A console that opened by itself must not take the keyboard.
             capture_next: !automatic,
@@ -385,6 +455,10 @@ impl Consoles {
             shortcuts_active: None,
             absolute: true,
             locked: false,
+            mode,
+            confinement: None,
+            area: Area::default(),
+            pointer_at: None,
             moved: (0.0, 0.0),
             cursor: GuestCursor::InPicture,
             cursor_position: None,
@@ -394,8 +468,14 @@ impl Consoles {
     }
 
     fn bind(&self, window: &ConsoleWindow, serial: u64) {
-        window.on_view(|width, height, guest_width, guest_height| {
-            let view = view(width, height, guest_width as u32, guest_height as u32);
+        window.on_view(|width, height, density, guest_width, guest_height| {
+            let view = view(
+                width,
+                height,
+                density,
+                guest_width as u32,
+                guest_height as u32,
+            );
             ConsoleView {
                 x: view.offset_x,
                 y: view.offset_y,
@@ -431,24 +511,46 @@ impl Consoles {
         });
         window.on_outside_clicked({
             let consoles = self.clone();
-            move || consoles.release(serial)
+            move || consoles.release_automatically(serial)
+        });
+        window.on_capture_mode_selected({
+            let consoles = self.clone();
+            move |index| consoles.set_mode(serial, mode_at(index))
+        });
+        window.on_screen_resized({
+            let consoles = self.clone();
+            move || consoles.send_size(serial)
+        });
+        window.on_picture_moved({
+            let consoles = self.clone();
+            move || consoles.confine(serial)
         });
         window.on_pointer_event({
             let consoles = self.clone();
+            let weak = window.as_weak();
             move |x, y, width, height, pressed, released| {
+                let density = weak
+                    .upgrade()
+                    .map_or(1.0, |window| window.window().scale_factor());
                 let mut inside = true;
                 consoles.with(serial, |entry| {
                     let (guest_width, guest_height) = entry.frame_size;
-                    let view = view(width, height, guest_width, guest_height);
+                    let view = view(width, height, density, guest_width, guest_height);
+                    // The area of a held pointer is a part of a unit larger.
+                    let margin = if entry.confinement.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     inside = guest_width == 0
-                        || (x >= view.offset_x
-                            && y >= view.offset_y
-                            && x < view.offset_x + view.width
-                            && y < view.offset_y + view.height);
+                        || (x >= view.offset_x - margin
+                            && y >= view.offset_y - margin
+                            && x < view.offset_x + view.width + margin
+                            && y < view.offset_y + view.height + margin);
                 });
                 // The black bars beside the picture are not the machine.
                 if pressed != 0 && !inside {
-                    consoles.release(serial);
+                    consoles.release_automatically(serial);
                     return;
                 }
                 // The click that captures a relative mouse has no place in
@@ -472,7 +574,7 @@ impl Consoles {
                         return;
                     }
                     let (guest_width, guest_height) = entry.frame_size;
-                    let view = view(width, height, guest_width, guest_height);
+                    let view = view(width, height, density, guest_width, guest_height);
                     let (x, y) = map_pointer_to_guest(x, y, view, guest_width, guest_height);
                     let buttons = (entry.pointer.2 | pressed as u8) & !(released as u8);
                     // Slint also repeats the position after other events.
@@ -561,8 +663,9 @@ impl Consoles {
                 .map(|index| entries.remove(index))
         };
         if let Some(mut entry) = entry {
+            entry.confinement = None;
             if let Some(window) = entry.window.upgrade().filter(|_| entry.locked) {
-                self.host.unlock_pointer(&window);
+                self.host.free_pointer(&window);
             }
             entry.release_all();
             entry.send(Command::Close);
@@ -581,8 +684,29 @@ impl Consoles {
             HostEvent::Focus(focused) => self.focus_changed(serial, focused),
             // A desktop that draws the title bar does not report clicks on it.
             // Those on other windows take the focus away.
-            HostEvent::Left { through_top: true } | HostEvent::Arranged => self.release(serial),
-            HostEvent::Left { through_top: false } => {}
+            HostEvent::Left { through_top } => {
+                self.with(serial, |entry| entry.pointer_at = None);
+                if through_top {
+                    self.release_automatically(serial);
+                }
+            }
+            HostEvent::Arranged => self.release_automatically(serial),
+            // Nothing of the window may notice a pointer that has to go back.
+            HostEvent::Moved(x, y) => {
+                let mut strayed = false;
+                self.with(serial, |entry| {
+                    entry.pointer_at = Some((x, y));
+                    strayed = entry.strayed();
+                    entry.pull_back();
+                });
+                return strayed;
+            }
+            HostEvent::Clicked => {
+                let mut strayed = false;
+                // With the lock only the button counts, not the position.
+                self.with(serial, |entry| strayed = !entry.locked && entry.strayed());
+                return strayed;
+            }
             HostEvent::Key {
                 key,
                 pressed,
@@ -590,6 +714,12 @@ impl Consoles {
             } => {
                 self.with(serial, |entry| entry.physical_keys = true);
                 return self.key(serial, key, pressed, repeated);
+            }
+            HostEvent::Symbol(name) => {
+                self.with(serial, |entry| {
+                    entry.symbol = entry.captured.then_some(name);
+                });
+                self.show_capture(serial);
             }
         }
         false
@@ -600,7 +730,9 @@ impl Consoles {
         let host_key = (self.context)().host_key;
         let mut toggle = None;
         let mut used = false;
+        let mut explained = false;
         self.with(serial, |entry| {
+            explained = pressed && entry.symbol.take().is_some();
             let held = entry.held.contains(&key.scancode);
             if pressed && !held {
                 entry.held.push(key.scancode);
@@ -653,6 +785,7 @@ impl Consoles {
                 }
             }
             Some(false) => self.release(serial),
+            None if explained => self.show_capture(serial),
             None => {}
         }
         used
@@ -686,6 +819,7 @@ impl Consoles {
             entry.grabs += 1;
             number = entry.grabs;
         });
+        self.confine(serial);
         self.check_grab(serial, number);
     }
 
@@ -693,6 +827,10 @@ impl Consoles {
     fn check_grab(&self, serial: u64, number: u32) {
         let mut again = false;
         self.with(serial, |entry| {
+            if let Some(confinement) = &mut entry.confinement {
+                confinement.tend();
+            }
+            entry.pull_back();
             if let Some(grab) = entry.shortcuts.as_mut().filter(|_| entry.grabs == number) {
                 entry.shortcuts_active = grab.active();
                 again = true;
@@ -707,20 +845,90 @@ impl Consoles {
 
     /// Give keyboard and mouse back to this computer. Nothing stays pressed.
     fn release(&self, serial: u64) {
-        let mut locked = None;
+        let mut held = None;
         self.with(serial, |entry| {
             entry.release_all();
             entry.captured = false;
+            entry.symbol = None;
             entry.shortcuts = None;
             entry.shortcuts_active = None;
+            entry.confinement = None;
             if std::mem::take(&mut entry.locked) {
-                locked = entry.window.upgrade();
+                held = entry.window.upgrade();
             }
         });
-        if let Some(window) = locked {
-            self.host.unlock_pointer(&window);
+        if let Some(window) = held {
+            self.host.free_pointer(&window);
         }
         self.show_capture(serial);
+    }
+
+    /// The mouse was used outside of the screen of the machine. That releases
+    /// the capture unless it is locked.
+    fn release_automatically(&self, serial: u64) {
+        let mut automatic = false;
+        self.with(serial, |entry| {
+            automatic = entry.mode == ConsoleCapture::Automatic;
+        });
+        if automatic {
+            self.release(serial);
+        }
+    }
+
+    /// Another mode for this machine, now and for its next consoles. The
+    /// connection and a capture go on.
+    fn set_mode(&self, serial: u64, mode: ConsoleCapture) {
+        let mut machine = None;
+        self.with(serial, |entry| {
+            if std::mem::replace(&mut entry.mode, mode) != mode {
+                machine = Some(entry.machine.clone());
+            }
+        });
+        let Some(machine) = machine else {
+            return;
+        };
+        self.confine(serial);
+        self.show_capture(serial);
+        if let Some(path) = &self.captures {
+            let saved = prefs::save_console_capture(path, &machine.uri, &machine.id, mode);
+            if let Err(error) = saved {
+                self.activity.fail("Console", &error.to_string());
+            }
+        }
+    }
+
+    /// Keep the pointer in the picture of the machine during a locked capture, and
+    /// only then. Also called when the picture is somewhere else.
+    fn confine(&self, serial: u64) {
+        let mut window = None;
+        self.with(serial, |entry| {
+            if entry.captured && entry.mode == ConsoleCapture::Locked {
+                window = entry.window.upgrade();
+            } else {
+                entry.confinement = None;
+            }
+        });
+        let Some(window) = window else {
+            return;
+        };
+        let area = picture_area(&window, self.host.units(&window));
+        let mut missing = false;
+        self.with(serial, |entry| {
+            let moved = std::mem::replace(&mut entry.area, area) != area;
+            match &mut entry.confinement {
+                Some(confinement) if moved => confinement.change(area),
+                Some(_) => {}
+                // A pointer that is held in place needs nothing else.
+                None => missing = !entry.locked,
+            }
+        });
+        let confinement = missing.then(|| self.host.confine_pointer(&window, area));
+        self.with(serial, |entry| {
+            if let Some(confinement) = confinement {
+                entry.confinement = confinement;
+            }
+            entry.pull_back();
+        });
     }
 
     /// A click captures. Returns whether it was used up by locking the pointer.
@@ -735,6 +943,7 @@ impl Consoles {
         self.with(serial, |entry| {
             if entry.captured && !entry.absolute && !entry.locked {
                 window = entry.window.upgrade();
+                entry.confinement = None;
             }
         });
         let Some(window) = window else {
@@ -745,13 +954,18 @@ impl Consoles {
             entry.locked = locked;
             entry.moved = (0.0, 0.0);
         });
+        self.confine(serial);
         self.show_capture(serial);
         true
     }
 
     fn mouse_moved(&self, dx: f64, dy: f64) {
-        for entry in self.entries().iter_mut().filter(|entry| entry.locked) {
-            entry.move_by(dx, dy);
+        for entry in self.entries().iter_mut() {
+            if entry.locked {
+                entry.move_by(dx, dy);
+            } else {
+                entry.reach_edge(dx, dy);
+            }
         }
     }
 
@@ -824,6 +1038,22 @@ impl Consoles {
         }
     }
 
+    /// Tell the guest how large its desktop can be. Guests without a SPICE
+    /// agent keep their size, and the picture is scaled.
+    fn send_size(&self, serial: u64) {
+        let Some(window) = self.window_of(serial) else {
+            return;
+        };
+        let (width, height) = (window.get_screen_width(), window.get_screen_height());
+        // A window without a size yet, or a minimized one.
+        if width < 64 || height < 64 {
+            return;
+        }
+        self.with(serial, |entry| {
+            entry.send(Command::Resize(width as u32, height as u32));
+        });
+    }
+
     fn receive(&self, serial: u64, event: Event) {
         match event {
             Event::Pointer { absolute } => {
@@ -837,7 +1067,8 @@ impl Consoles {
                     }
                 });
                 if let Some(window) = unlock {
-                    self.host.unlock_pointer(&window);
+                    self.host.free_pointer(&window);
+                    self.confine(serial);
                 }
                 self.show_capture(serial);
             }
@@ -880,6 +1111,9 @@ impl Consoles {
                     return;
                 }
                 self.apply(serial, state, &status);
+                if state == ConsoleConnectionState::Connected {
+                    self.send_size(serial);
+                }
             }
         }
     }
@@ -1032,6 +1266,18 @@ impl Consoles {
     }
 }
 
+/// The order of the list in the window.
+const MODES: [ConsoleCapture; 2] = [ConsoleCapture::Locked, ConsoleCapture::Automatic];
+
+fn mode_index(mode: ConsoleCapture) -> i32 {
+    MODES.iter().position(|item| *item == mode).unwrap_or(0) as i32
+}
+
+fn mode_at(index: i32) -> ConsoleCapture {
+    let index = usize::try_from(index).unwrap_or(0);
+    MODES.get(index).copied().unwrap_or_default()
+}
+
 fn show_cursor(window: &ConsoleWindow, cursor: &GuestCursor) {
     let GuestCursor::Shape(shape) = cursor else {
         window.set_cursor_image(Image::default());
@@ -1056,21 +1302,69 @@ fn find_endpoint(runtime: &AppRuntime, machine: &Machine) -> Result<ConsoleEndpo
     runtime.console_endpoint(&VmId::new(&machine.id))
 }
 
+/// Where a locked capture keeps the mouse, in units of the window system. These
+/// are whole numbers there: the picture may get a part of a unit more of the black
+/// bars, but never anything of the bars of the window.
+fn picture_area(window: &ConsoleWindow, units: f64) -> Area {
+    let (space, picture) = (window.get_picture_space(), window.get_picture());
+    let scaled = |value: f32| f64::from(value) * units;
+    // Rounding errors of the toolkit must not cost a unit.
+    let (up, down) = (
+        |value: f64| (value - 0.01).ceil() as i32,
+        |value: f64| (value + 0.01).floor() as i32,
+    );
+    let space = Area {
+        left: up(scaled(space.x)),
+        top: up(scaled(space.y)),
+        right: down(scaled(space.x + space.width)),
+        bottom: down(scaled(space.y + space.height)),
+    };
+    let area = Area {
+        left: down(scaled(picture.x)).max(space.left),
+        top: down(scaled(picture.y)).max(space.top),
+        right: up(scaled(picture.x + picture.width)).min(space.right),
+        bottom: up(scaled(picture.y + picture.height)).min(space.bottom),
+    };
+    // Before the first picture.
+    if area.left < area.right && area.top < area.bottom {
+        area
+    } else {
+        space
+    }
+}
+
+/// Fit the picture into the window. A guest that follows the size of the window
+/// is shown pixel by pixel, because even a slight enlargement blurs text. Some
+/// guests round their size down, which leaves a narrow border.
 fn view(
     width: f32,
     height: f32,
+    density: f32,
     guest_width: u32,
     guest_height: u32,
 ) -> veyron_core::vm::ScaledView {
-    scale_framebuffer(
+    let mut fit = scale_framebuffer(
         guest_width,
         guest_height,
         width,
         height,
         DisplayScaleMode::FitToWindow,
         1.0,
-    )
+    );
+    let spare = |space: f32, pixels: u32| (space * density + 0.01).floor() - pixels as f32;
+    let (right, below) = (spare(width, guest_width), spare(height, guest_height));
+    if (0.0..=ROUNDED_OFF).contains(&right) && (0.0..=ROUNDED_OFF).contains(&below) {
+        fit.scale = 1.0 / density;
+        fit.width = guest_width as f32 / density;
+        fit.height = guest_height as f32 / density;
+        fit.offset_x = (right / 2.0).floor() / density;
+        fit.offset_y = (below / 2.0).floor() / density;
+    }
+    fit
 }
+
+/// How many pixels a guest may leave out when it follows the window.
+const ROUNDED_OFF: f32 = 16.0;
 
 /// The name of a key that Slint reports as a control or private character.
 fn key_name(text: &str) -> &'static str {
@@ -1146,6 +1440,8 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum Received {
+        /// Another size for the desktop.
+        Size(u16, u16),
         Key(u32, bool),
         Pointer(u16, u16, u8),
     }
@@ -1237,6 +1533,13 @@ mod tests {
                             body[0],
                         ));
                     }
+                    251 => {
+                        let body = skip(&mut stream, 23)?;
+                        let _ = sender.send(Received::Size(
+                            u16::from_be_bytes([body[1], body[2]]),
+                            u16::from_be_bytes([body[3], body[4]]),
+                        ));
+                    }
                     other => panic!("unexpected message {other}"),
                 }
             }
@@ -1255,6 +1558,14 @@ mod tests {
         fn resize(&self, width: u8, height: u8) {
             *self.size.lock().unwrap() = (width, height);
             self.announce(0, width, height, -223);
+        }
+
+        /// As QEMU does for a guest that can change its size.
+        fn accept_sizes(&self) {
+            let (width, height) = *self.size.lock().unwrap();
+            self.announce(0, width, height, -308);
+            let mut open = self.open.lock().unwrap();
+            open.as_mut().unwrap().write_all(&[0; 4]).unwrap();
         }
 
         /// A pointer of `width` x 1 pixels, with the hot spot on the last one.
@@ -1318,6 +1629,11 @@ mod tests {
         /// Grabs that exist at this moment.
         grabs: Arc<AtomicUsize>,
         locked: AtomicBool,
+        /// Where the pointer is held, if it is.
+        area: Arc<Mutex<Option<Area>>>,
+        /// Where it was put.
+        pulled: Arc<Mutex<Vec<(f64, f64)>>>,
+        refuses_confinement: AtomicBool,
         hides_pointer: AtomicBool,
     }
 
@@ -1335,6 +1651,24 @@ mod tests {
         }
     }
 
+    struct FakeConfinement(Arc<Mutex<Option<Area>>>, Arc<Mutex<Vec<(f64, f64)>>>);
+
+    impl Confinement for FakeConfinement {
+        fn change(&mut self, area: Area) {
+            *self.0.lock().unwrap() = Some(area);
+        }
+
+        fn pull(&mut self, position: (f64, f64)) {
+            self.1.lock().unwrap().push(position);
+        }
+    }
+
+    impl Drop for FakeConfinement {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap() = None;
+        }
+    }
+
     impl Host for FakeDesktop {
         fn grab_shortcuts(&self, _window: &ConsoleWindow) -> Option<Box<dyn ShortcutGrab>> {
             self.grabs.fetch_add(1, Ordering::SeqCst);
@@ -1343,11 +1677,30 @@ mod tests {
         }
 
         fn lock_pointer(&self, _window: &ConsoleWindow) -> bool {
+            // Wayland ends the connection of a window that asks for both.
+            assert!(self.area.lock().unwrap().is_none());
             self.locked.store(true, Ordering::SeqCst);
             true
         }
 
-        fn unlock_pointer(&self, _window: &ConsoleWindow) {
+        fn confine_pointer(
+            &self,
+            _window: &ConsoleWindow,
+            area: Area,
+        ) -> Option<Box<dyn Confinement>> {
+            assert!(!self.locked.load(Ordering::SeqCst));
+            if self.refuses_confinement.load(Ordering::SeqCst) {
+                return None;
+            }
+            let previous = self.area.lock().unwrap().replace(area);
+            assert!(previous.is_none());
+            Some(Box::new(FakeConfinement(
+                Arc::clone(&self.area),
+                Arc::clone(&self.pulled),
+            )))
+        }
+
+        fn free_pointer(&self, _window: &ConsoleWindow) {
             self.locked.store(false, Ordering::SeqCst);
         }
 
@@ -1372,6 +1725,13 @@ mod tests {
         main: AppWindow,
         operations: OperationsWindow,
         _notice: NoticeWindow,
+        folder: PathBuf,
+    }
+
+    impl Drop for Test {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
     }
 
     impl Test {
@@ -1386,6 +1746,12 @@ mod tests {
             let host_key = Arc::new(Mutex::new(ConsoleHostKey::RightControl));
             let desktop = Arc::new(FakeDesktop::default());
             let (post, jobs) = channel::<Job>();
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let folder = std::env::temp_dir().join(format!(
+                "veyron-consoles-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
             let consoles = Consoles {
                 entries: Arc::default(),
                 endpoint: Arc::new({
@@ -1411,6 +1777,7 @@ mod tests {
                     stable: Duration::ZERO,
                 },
                 host: Arc::clone(&desktop) as Arc<dyn Host>,
+                captures: Some(folder.join("console-capture.json")),
             };
             Self {
                 consoles,
@@ -1422,6 +1789,7 @@ mod tests {
                 main,
                 operations,
                 _notice: notice,
+                folder,
             }
         }
 
@@ -1467,6 +1835,31 @@ mod tests {
         fn key(&self, scancode: u32, keysym: u32, pressed: bool) -> bool {
             let key = HostKey { scancode, keysym };
             self.consoles.key(self.serial(), key, pressed, false)
+        }
+
+        fn confined(&self) -> bool {
+            self.area().is_some()
+        }
+
+        fn area(&self) -> Option<Area> {
+            *self.desktop.area.lock().unwrap()
+        }
+
+        /// What the desktop reports. Returns whether the window must not see it.
+        fn reports(&self, event: HostEvent) -> bool {
+            self.consoles.host_event(self.serial(), event)
+        }
+
+        /// Where the pointer was put since the last call.
+        fn pulled(&self) -> Vec<(f64, f64)> {
+            std::mem::take(&mut *self.desktop.pulled.lock().unwrap())
+        }
+
+        /// Choose from the list in the console window.
+        fn choose(&self, window: &ConsoleWindow, index: i32) {
+            window.set_capture_mode(index);
+            window.invoke_capture_mode_selected(index);
+            slint::platform::update_timers_and_animations();
         }
 
         fn tap_right_control_as_ordinary_key(&self, window: &ConsoleWindow) {
@@ -1616,15 +2009,14 @@ mod tests {
 
     #[test]
     fn a_console_that_never_answers_fails_after_a_while() {
-        let closed = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let mut test = Test::new(move || {
+        // Nothing listens there. A port that was free a moment ago can be given
+        // to another test, or to this connection itself.
+        const CLOSED: u16 = 1;
+        let mut test = Test::new(|| {
             Ok(ConsoleEndpoint {
                 protocol: ConsoleProtocol::Vnc,
                 host: None,
-                port: Some(closed.port()),
+                port: Some(CLOSED),
                 tls_port: None,
                 socket: None,
                 password_protected: false,
@@ -1685,9 +2077,9 @@ mod tests {
         test.consoles.open(guest());
         let window = test.connected();
         server.drop_connection();
-        test.until("second connection", || {
-            server.connections() == 2 && window.get_connected()
-        });
+        test.until("first end", || !window.get_connected());
+        test.until("second connection", || window.get_connected());
+        assert_eq!(server.connections(), 2);
 
         test.answer(|| Err(Error::InvalidState("powered off".into())));
         server.drop_connection();
@@ -1704,9 +2096,10 @@ mod tests {
         test.consoles.open(guest());
         let window = test.connected();
         server.drop_connection();
-        test.until("second connection", || {
-            server.connections() == 2 && window.get_connected()
-        });
+        // The window still shows the first connection until it notices.
+        test.until("first end", || !window.get_connected());
+        test.until("second connection", || window.get_connected());
+        assert_eq!(server.connections(), 2);
         server.drop_connection();
         test.until("end", || window.get_status_label() == "Connection failed");
         assert!(window.get_status_message().contains("Another viewer"));
@@ -1794,6 +2187,7 @@ mod tests {
         assert_eq!(server.next(), Received::Pointer(100, 50, 0));
         assert!(server.received.try_recv().is_err());
 
+        test.choose(&window, 1);
         click(&window, "Ctrl+Alt+Del");
         for (keysym, pressed) in [
             (0xffe3, true),
@@ -1850,6 +2244,156 @@ mod tests {
         test.key(0x2a, 0xffe1, false);
         server.expect_keys(&[(0xffe1, true), (0xffe1, false)]);
         server.assert_quiet();
+    }
+
+    /// Scancode and keysym of F1 to F12.
+    fn function_keys() -> impl Iterator<Item = (u32, u32)> {
+        (0x3b..=0x44).chain(0x57..=0x58).zip(0xffbe..)
+    }
+
+    const CONTROL: (u32, u32) = (0x1d, 0xffe3);
+    const SHIFT: (u32, u32) = (0x2a, 0xffe1);
+    const ALT: (u32, u32) = (0x38, 0xffe9);
+
+    #[test]
+    fn function_keys_reach_the_guest_with_every_modifier() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.consoles.open(guest());
+        let window = test.connected();
+        // Ctrl+Alt+F keys must also get through if the shortcut begins like them.
+        for host_key in [
+            ConsoleHostKey::RightAltEnter,
+            ConsoleHostKey::ControlAlt,
+            ConsoleHostKey::ControlShiftAlt,
+        ] {
+            *test.host_key.lock().unwrap() = host_key;
+            for modifiers in [
+                &[][..],
+                &[CONTROL],
+                &[SHIFT],
+                &[ALT],
+                &[CONTROL, SHIFT],
+                &[ALT, SHIFT],
+            ] {
+                for key in function_keys() {
+                    let pressed: Vec<_> = modifiers.iter().copied().chain([key]).collect();
+                    for (scancode, keysym) in &pressed {
+                        assert!(test.key(*scancode, *keysym, true));
+                    }
+                    for (scancode, keysym) in pressed.iter().rev() {
+                        assert!(test.key(*scancode, *keysym, false));
+                    }
+                    let sent: Vec<_> = pressed.iter().map(|key| (key.1, true)).collect();
+                    server.expect_keys(&sent);
+                    let sent: Vec<_> = pressed.iter().rev().map(|key| (key.1, false)).collect();
+                    server.expect_keys(&sent);
+                }
+            }
+            assert!(window.get_captured());
+        }
+        server.assert_quiet();
+    }
+
+    #[test]
+    fn function_keys_belong_to_the_host_unless_captured() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.consoles.open(guest());
+        let window = test.connected();
+        let grabs = || test.desktop.grabs.load(Ordering::SeqCst);
+        let host_gets_them = || {
+            assert!(!window.get_captured());
+            assert_eq!(grabs(), 0);
+            assert!(!test.key(CONTROL.0, CONTROL.1, true));
+            for (scancode, keysym) in function_keys() {
+                assert!(!test.key(scancode, keysym, true));
+                assert!(!test.key(scancode, keysym, false));
+            }
+            assert!(!test.key(CONTROL.0, CONTROL.1, false));
+            server.assert_quiet();
+        };
+        assert_eq!(grabs(), 1);
+        // A held key is released in the guest together with the capture.
+        test.key(0x3f, 0xffc2, true);
+        test.tap_host_key();
+        server.expect_keys(&[(0xffc2, true), (0xffc2, false)]);
+        test.key(0x3f, 0xffc2, false);
+        host_gets_them();
+
+        test.tap_host_key();
+        assert_eq!(grabs(), 1);
+        test.key(CONTROL.0, CONTROL.1, true);
+        test.key(0x3c, 0xffbf, true);
+        test.consoles.focus_changed(test.serial(), false);
+        server.expect_keys(&[
+            (0xffe3, true),
+            (0xffbf, true),
+            (0xffbf, false),
+            (0xffe3, false),
+        ]);
+        host_gets_them();
+        // Coming back does not capture by itself.
+        test.consoles.focus_changed(test.serial(), true);
+        host_gets_them();
+
+        // The button works in both states. With automatic release it leaves the
+        // keyboard to the host.
+        test.choose(&window, 1);
+        for captured in [false, true] {
+            if captured {
+                test.tap_host_key();
+            }
+            click(&window, "Ctrl+Alt+Del");
+            server.expect_keys(&[
+                (0xffe3, true),
+                (0xffe9, true),
+                (0xffff, true),
+                (0xffff, false),
+                (0xffe9, false),
+                (0xffe3, false),
+            ]);
+            host_gets_them();
+        }
+
+        // Neither does a closed window keep the shortcuts of the desktop.
+        test.tap_host_key();
+        assert_eq!(grabs(), 1);
+        test.consoles.close(test.serial());
+        assert_eq!(grabs(), 0);
+    }
+
+    #[test]
+    fn a_symbol_instead_of_a_function_key_is_explained() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.consoles.open(guest());
+        let window = test.connected();
+        let send = |event| test.consoles.host_event(test.serial(), event);
+        let explained = || window.get_capture_text().contains("is not a function key");
+        let brightness = || HostEvent::Symbol("Brightness down");
+        // Nothing the guest could get.
+        send(brightness());
+        server.assert_quiet();
+        assert_eq!(
+            window.get_capture_text(),
+            "Brightness down is not a function key · For F1–F12 hold Fn or switch Fn lock (often Fn+Esc) · Right Ctrl releases"
+        );
+        // Until a key works again.
+        test.key(0x3f, 0xffc2, true);
+        assert!(!explained());
+        test.key(0x3f, 0xffc2, false);
+        server.expect_keys(&[(0xffc2, true), (0xffc2, false)]);
+
+        // Released, the key is none of our business.
+        send(brightness());
+        assert!(explained());
+        test.tap_host_key();
+        assert!(!explained());
+        send(brightness());
+        assert!(!explained());
+        test.tap_host_key();
+        assert!(!explained());
     }
 
     #[test]
@@ -2123,9 +2667,10 @@ mod tests {
     }
 
     #[test]
-    fn a_click_outside_the_screen_releases_and_one_inside_captures() {
+    fn a_click_outside_the_screen_releases_an_automatic_capture() {
         let server = Server::start();
         let (test, window) = with_default_shortcut(&server);
+        test.choose(&window, 1);
         let dispatch = |event| window.window().dispatch_event(event);
         let button = PointerEventButton::Left;
         let click_at = |x, y| {
@@ -2170,9 +2715,10 @@ mod tests {
     }
 
     #[test]
-    fn the_title_bar_and_other_programs_release_the_capture() {
+    fn the_title_bar_and_other_programs_release_an_automatic_capture() {
         let server = Server::start();
         let (test, window) = with_default_shortcut(&server);
+        test.choose(&window, 1);
         let serial = test.serial();
         let button = PointerEventButton::Left;
         let position = LogicalPosition::new(400.0, 300.0 + BARS);
@@ -2182,6 +2728,8 @@ mod tests {
             dispatch(WindowEvent::PointerPressed { position, button });
             while server.next() != Received::Pointer(100, 50, 1) {}
             assert!(window.get_captured() && window.get_pointer_hidden());
+            // The mouse can leave the window at any time.
+            assert!(!test.confined());
         };
         for event in [
             // To the title bar, also if that moves or resizes the window.
@@ -2215,6 +2763,455 @@ mod tests {
         assert!(window.get_captured());
         assert!(test.key(0x1e, 0x61, true));
         server.expect_keys(&[(0x61, true)]);
+    }
+
+    fn move_to(window: &ConsoleWindow, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn click_at(window: &ConsoleWindow, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        move_to(window, x, y);
+        for event in [
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            window.window().dispatch_event(event);
+        }
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn click_button(window: &ConsoleWindow, label: &str) {
+        let element = button(window, label);
+        let (at, size) = (element.absolute_position(), element.size());
+        click_at(window, at.x + size.width / 2.0, at.y + size.height / 2.0);
+    }
+
+    #[test]
+    fn a_locked_capture_is_the_default_and_only_the_shortcut_ends_it() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        assert_eq!(window.get_capture_mode(), 0);
+        assert!(!test.confined());
+        click_at(&window, 400.0, 300.0 + BARS);
+        assert!(window.get_captured() && test.confined());
+        while server.next() != Received::Pointer(100, 50, 1) {}
+        assert_eq!(server.next(), Received::Pointer(100, 50, 0));
+
+        // Neither the bars of the window nor the black ones beside the picture.
+        for (x, y) in [
+            (300.0, 2.0),
+            (400.0, 57.0),
+            (400.0, 20.0 + BARS),
+            (400.0, 590.0 + BARS),
+        ] {
+            click_at(&window, x, y);
+            assert!(window.get_captured() && test.confined(), "{x} {y}");
+        }
+        // Nor what the desktop reports, should it let the pointer leave.
+        for event in [
+            HostEvent::Left { through_top: true },
+            HostEvent::Left { through_top: false },
+            HostEvent::Arranged,
+        ] {
+            test.consoles.host_event(test.serial(), event);
+            assert!(window.get_captured() && test.confined());
+        }
+        // No click arrived in the guest, and keys still do.
+        test.settle();
+        while let Ok(received) = server.received.try_recv() {
+            assert!(matches!(received, Received::Pointer(_, _, 0)));
+        }
+        assert!(test.key(0x1e, 0x61, true));
+        test.key(0x1e, 0x61, false);
+        server.expect_keys(&[(0x61, true), (0x61, false)]);
+
+        // Ctrl+Alt+Del does its work without ending the capture.
+        click_button(&window, "Ctrl+Alt+Del");
+        while server.next() != Received::Key(0xffff, true) {}
+        server.expect_keys(&[(0xffff, false), (0xffe9, false), (0xffe3, false)]);
+        assert!(window.get_captured() && test.confined());
+
+        press_default_shortcut(&test);
+        assert!(!window.get_captured() && !test.confined());
+        assert_eq!(test.desktop.grabs.load(Ordering::SeqCst), 0);
+        press_default_shortcut(&test);
+        assert!(window.get_captured() && test.confined());
+        // Another program has the keyboard now, so holding the mouse is wrong.
+        test.consoles
+            .host_event(test.serial(), HostEvent::Focus(false));
+        assert!(!window.get_captured() && !test.confined());
+    }
+
+    fn area(left: i32, top: i32, right: i32, bottom: i32) -> Option<Area> {
+        Some(Area {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    /// The window has 800x670, and the picture of 200x100 is shown with 800x400.
+    #[test]
+    fn a_locked_capture_holds_the_mouse_in_the_picture() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        // The bars of the window end at 70, the black ones at 170.
+        let picture = area(0, 170, 800, 570);
+        assert_eq!(test.area(), None);
+        assert!(!test.reports(HostEvent::Moved(400.0, 20.0)));
+        click_at(&window, 400.0, 300.0 + BARS);
+        assert_eq!(test.area(), picture);
+        // Captured by the shortcut with the pointer over the buttons: it goes to
+        // the picture at once, and a click there does nothing.
+        assert_eq!(test.pulled().last(), Some(&(400.0, 170.0)));
+        assert!(test.reports(HostEvent::Clicked));
+
+        for (stray, inside) in [
+            ((400.0, 169.9), (400.0, 170.0)),
+            ((760.0, 20.0), (760.0, 170.0)),
+            ((400.0, 570.0), (400.0, 569.5)),
+            ((-5.0, 300.0), (0.0, 300.0)),
+            ((800.0, 300.0), (799.5, 300.0)),
+            ((900.0, -30.0), (799.5, 170.0)),
+        ] {
+            assert!(test.reports(HostEvent::Moved(stray.0, stray.1)));
+            assert!(test.reports(HostEvent::Clicked));
+            assert_eq!(test.pulled(), [inside]);
+            assert!(!test.reports(HostEvent::Moved(inside.0, inside.1)));
+            assert!(!test.reports(HostEvent::Clicked));
+            assert_eq!(test.pulled(), []);
+        }
+
+        // The outermost position is still a click on the first row of the guest.
+        while server.received.try_recv().is_ok() {}
+        click_at(&window, 400.0, 169.5);
+        while server.next() != Received::Pointer(100, 0, 1) {}
+        assert_eq!(server.next(), Received::Pointer(100, 0, 0));
+        assert!(window.get_pointer_hidden());
+
+        // Free at once, then the same again.
+        press_default_shortcut(&test);
+        assert_eq!(test.area(), None);
+        assert!(!test.reports(HostEvent::Moved(760.0, 20.0)));
+        assert!(!test.reports(HostEvent::Clicked));
+        assert_eq!(test.pulled(), []);
+        press_default_shortcut(&test);
+        assert_eq!(test.area(), picture);
+        // Again until the desktop reports it there.
+        let pulled = test.pulled();
+        assert!(!pulled.is_empty() && pulled.iter().all(|to| *to == (760.0, 170.0)));
+
+        // Automatic release holds nothing back.
+        test.choose(&window, 1);
+        assert!(window.get_captured());
+        assert_eq!(test.area(), None);
+        assert!(!test.reports(HostEvent::Moved(760.0, 20.0)));
+        assert!(!test.reports(HostEvent::Clicked));
+        test.consoles.mouse_moved(0.0, -500.0);
+        assert_eq!(test.pulled(), []);
+    }
+
+    #[test]
+    fn a_fast_mouse_reaches_the_edges_of_the_picture() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        test.reports(HostEvent::Moved(400.0, 300.0));
+        test.consoles.mouse_moved(0.0, -500.0);
+        assert_eq!(test.pulled(), [], "not captured");
+        click_at(&window, 400.0, 300.0);
+        for (movement, edge) in [
+            ((0.0, -500.0), (400.0, 170.0)),
+            ((10.0, 500.0), (410.0, 569.5)),
+            ((-900.0, 0.0), (0.0, 300.0)),
+            ((900.0, 0.0), (799.5, 300.0)),
+        ] {
+            test.consoles.mouse_moved(movement.0, movement.1);
+            assert_eq!(test.pulled(), [edge]);
+        }
+        // Within the picture, and at an edge already.
+        test.consoles.mouse_moved(-20.0, 20.0);
+        test.reports(HostEvent::Moved(400.0, 170.0));
+        test.consoles.mouse_moved(5.0, -40.0);
+        test.reports(HostEvent::Moved(799.0, 300.0));
+        test.consoles.mouse_moved(40.0, 0.0);
+        assert_eq!(test.pulled(), []);
+    }
+
+    #[test]
+    fn the_mouse_stays_in_the_picture_when_that_moves() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        full_screen(&test, &window);
+        click_at(&window, 400.0, 300.0);
+        assert_eq!(test.area(), area(0, 100, 800, 500));
+        // Back in a window, which has the bars again.
+        window.window().set_fullscreen(false);
+        window
+            .window()
+            .set_size(LogicalSize::new(800.0, 400.0 + BARS));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(test.area(), area(0, 70, 800, 470));
+        // Black bars at the sides.
+        window
+            .window()
+            .set_size(LogicalSize::new(801.0, 300.0 + BARS));
+        slint::platform::update_timers_and_animations();
+        let held = test.area().unwrap();
+        assert_eq!((held.top, held.bottom), (70, 370));
+        assert!(held.left >= 100 && held.right <= 701, "{held:?}");
+        press_default_shortcut(&test);
+        assert_eq!(test.area(), None);
+    }
+
+    #[test]
+    fn the_mouse_is_free_when_the_connection_or_the_window_is_gone() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        click_at(&window, 400.0, 300.0 + BARS);
+        assert!(test.confined());
+        click_button(&window, "Disconnect");
+        test.until("end", || !window.get_connected());
+        assert!(!window.get_captured() && !test.confined());
+
+        test.desktop.has_no_focus.store(true, Ordering::SeqCst);
+        click_button(&window, "Reconnect");
+        test.connected();
+        click_at(&window, 400.0, 300.0 + BARS);
+        assert!(test.confined());
+        test.consoles.close(test.serial());
+        assert!(!test.confined());
+    }
+
+    #[test]
+    fn a_minimized_idle_console_stays_connected_and_sends_nothing() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        while server.received.try_recv().is_ok() {}
+        window.window().set_minimized(true);
+        for _ in 0..60 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(60));
+            slint::platform::update_timers_and_animations();
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        window.window().set_minimized(false);
+        assert!(window.get_connected());
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+        let sent = server.received.try_recv();
+        assert!(sent.is_err(), "{sent:?}");
+        drop(test);
+    }
+
+    #[test]
+    fn a_desktop_that_cannot_confine_the_mouse_is_named() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        test.desktop
+            .refuses_confinement
+            .store(true, Ordering::SeqCst);
+        click_at(&window, 400.0, 300.0 + BARS);
+        assert!(window.get_captured());
+        let text = window.get_capture_text();
+        assert!(text.contains("lets the mouse leave the screen"), "{text}");
+        assert!(text.contains("Right Alt+Enter releases"), "{text}");
+    }
+
+    #[test]
+    fn the_mode_changes_at_once_and_without_a_new_connection() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        click_at(&window, 400.0, 300.0 + BARS);
+        assert!(test.confined());
+        test.choose(&window, 1);
+        assert!(window.get_captured() && !test.confined());
+        test.choose(&window, 0);
+        assert!(window.get_captured() && test.confined());
+        test.choose(&window, 1);
+        click_at(&window, 300.0, 57.0);
+        assert!(!window.get_captured());
+        test.choose(&window, 0);
+        assert!(!test.confined(), "only a capture holds the mouse");
+        assert_eq!(server.connections(), 1);
+
+        // The list itself, which has a name for everybody.
+        let list = ElementQuery::from_root(&window)
+            .match_accessible_role(AccessibleRole::Combobox)
+            .find_first()
+            .unwrap();
+        assert_eq!(
+            list.accessible_label().as_deref(),
+            Some("Mouse and keyboard capture")
+        );
+        assert_eq!(list.accessible_value().as_deref(), Some("Locked capture"));
+        let (at, size) = (list.absolute_position(), list.size());
+        assert!(at.y >= 44.0 && at.y + size.height <= BARS);
+    }
+
+    #[test]
+    fn each_machine_keeps_its_mode() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        test.choose(&window, 1);
+        test.consoles.close(test.serial());
+        test.consoles.open(guest());
+        assert_eq!(test.window().get_capture_mode(), 1);
+        let mode = |consoles: &Consoles| consoles.entries()[0].mode;
+        assert_eq!(mode(&test.consoles), ConsoleCapture::Automatic);
+        test.consoles.close(test.serial());
+
+        let other = Machine {
+            id: "2".into(),
+            ..guest()
+        };
+        test.consoles.open(other);
+        assert_eq!(test.window().get_capture_mode(), 0);
+        assert_eq!(mode(&test.consoles), ConsoleCapture::Locked);
+    }
+
+    #[test]
+    fn a_locked_capture_survives_a_change_of_the_pointing_device() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        let locked = || test.desktop.locked.load(Ordering::SeqCst);
+        click_at(&window, 400.0, 300.0 + BARS);
+        server.set_absolute(false);
+        test.until("relative mode", || !test.consoles.entries()[0].absolute);
+        assert!(test.confined() && !locked());
+        click_at(&window, 400.0, 300.0 + BARS);
+        assert!(!test.confined() && locked());
+        // The bars do not end it either.
+        test.consoles
+            .host_event(test.serial(), HostEvent::Left { through_top: true });
+        assert!(window.get_captured() && locked());
+        server.set_absolute(true);
+        test.until("absolute mode", || test.consoles.entries()[0].absolute);
+        assert!(window.get_captured() && test.confined() && !locked());
+        press_default_shortcut(&test);
+        assert!(!test.confined() && !locked());
+    }
+
+    /// The time in which the bars of a full screen go away.
+    fn wait_for_the_bars() {
+        for _ in 0..10 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(100));
+        }
+    }
+
+    /// A full screen of 800x600 that shows only the machine.
+    fn full_screen(test: &Test, window: &ConsoleWindow) {
+        click_button(window, "Fullscreen");
+        assert!(window.window().is_fullscreen());
+        window.window().set_size(LogicalSize::new(800.0, 600.0));
+        move_to(window, 400.0, 300.0);
+        wait_for_the_bars();
+        assert!(!window.get_bars_visible());
+        test.settle();
+    }
+
+    #[test]
+    fn a_full_screen_shows_only_the_machine() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        assert!(window.get_bars_visible());
+        assert_eq!(window.get_screen_height(), 600);
+        full_screen(&test, &window);
+        // All of it, and the position in the guest is still right.
+        assert_eq!(
+            (window.get_screen_width(), window.get_screen_height()),
+            (800, 600)
+        );
+        while server.received.try_recv().is_ok() {}
+        click_at(&window, 400.0, 300.0);
+        while server.next() != Received::Pointer(100, 50, 1) {}
+        assert_eq!(server.next(), Received::Pointer(100, 50, 0));
+        assert!(window.get_captured() && test.confined());
+
+        // While captured, the top edge belongs to the guest.
+        move_to(&window, 400.0, 0.0);
+        move_to(&window, 401.0, 0.0);
+        wait_for_the_bars();
+        assert!(!window.get_bars_visible());
+        // Released where the mouse already is.
+        press_default_shortcut(&test);
+        slint::platform::update_timers_and_animations();
+        assert!(window.get_bars_visible());
+    }
+
+    #[test]
+    fn the_bars_of_a_full_screen_come_at_the_top_edge_and_go_again() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        full_screen(&test, &window);
+        let height = window.get_screen_height();
+        move_to(&window, 400.0, 40.0);
+        assert!(!window.get_bars_visible(), "only the edge");
+        move_to(&window, 400.0, 0.0);
+        assert!(window.get_bars_visible());
+        // They stay while they are used, and do not resize the guest.
+        move_to(&window, 400.0, 57.0);
+        wait_for_the_bars();
+        wait_for_the_bars();
+        assert!(window.get_bars_visible());
+        assert_eq!(window.get_screen_height(), height);
+
+        // A short way out and back is no reason to go.
+        move_to(&window, 400.0, 100.0);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(400));
+        assert!(window.get_bars_visible());
+        move_to(&window, 400.0, 57.0);
+        wait_for_the_bars();
+        assert!(window.get_bars_visible());
+        move_to(&window, 400.0, 100.0);
+        wait_for_the_bars();
+        assert!(!window.get_bars_visible());
+
+        // The shortcut captures, and nothing covers the screen any more.
+        move_to(&window, 400.0, 0.0);
+        assert!(window.get_bars_visible());
+        press_default_shortcut(&test);
+        slint::platform::update_timers_and_animations();
+        assert!(!window.get_bars_visible());
+    }
+
+    #[test]
+    fn the_bars_lead_out_of_a_full_screen() {
+        let server = Server::start();
+        let (test, window) = with_default_shortcut(&server);
+        full_screen(&test, &window);
+        move_to(&window, 400.0, 0.0);
+        click_button(&window, "Exit Fullscreen");
+        assert!(!window.window().is_fullscreen());
+        window
+            .window()
+            .set_size(LogicalSize::new(800.0, 600.0 + BARS));
+        move_to(&window, 400.0, 400.0);
+        wait_for_the_bars();
+        assert!(window.get_bars_visible());
+        assert_eq!(window.get_screen_height(), 600);
+
+        // As the desktop does it with its own shortcut.
+        window.window().set_fullscreen(true);
+        window.window().set_size(LogicalSize::new(800.0, 600.0));
+        slint::platform::update_timers_and_animations();
+        assert!(window.get_bars_visible(), "for a moment");
+        wait_for_the_bars();
+        assert!(!window.get_bars_visible());
+
+        // Without a connection there is nothing else to see, and a way out.
+        move_to(&window, 400.0, 0.0);
+        click_button(&window, "Disconnect");
+        test.until("end", || !window.get_connected());
+        move_to(&window, 400.0, 500.0);
+        wait_for_the_bars();
+        assert!(window.get_bars_visible());
+        click_button(&window, "Exit Fullscreen");
+        assert!(!window.window().is_fullscreen());
     }
 
     #[test]
@@ -2371,6 +3368,64 @@ mod tests {
         }
         test.settle();
         server.assert_quiet();
+    }
+
+    #[test]
+    fn the_guest_is_asked_for_the_size_of_the_window() {
+        let server = Server::start();
+        let test = Test::serving(&server);
+        test.consoles.open(guest());
+        let window = test.connected();
+        let resize = |scale_factor, width, height: f32| {
+            let slint = window.window();
+            slint.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+            slint.set_size(LogicalSize::new(width, height + BARS));
+            slint::platform::update_timers_and_animations();
+        };
+        // This server has not offered it. A guest without support is left alone.
+        resize(1.0, 900.0, 700.0);
+        std::thread::sleep(Duration::from_millis(300));
+        server.assert_quiet();
+        server.accept_sizes();
+        assert_eq!(server.next(), Received::Size(900, 700));
+
+        // Only the last of many sizes, in pixels of the screen.
+        for width in 0..20 {
+            resize(1.5, 1000.0 + width as f32, 600.0);
+        }
+        resize(1.5, 1280.0, 720.0);
+        assert_eq!(server.next(), Received::Size(1920, 1080));
+        server.assert_quiet();
+
+        // Again after the guest or its console was restarted.
+        server.drop_connection();
+        test.until("new connection", || server.connections() == 2);
+        test.connected();
+        server.accept_sizes();
+        assert_eq!(server.next(), Received::Size(1920, 1080));
+        std::thread::sleep(Duration::from_millis(300));
+        server.assert_quiet();
+    }
+
+    #[test]
+    fn a_guest_that_follows_the_window_is_not_scaled() {
+        // On a display with 150 %, pixel by pixel and on whole pixels.
+        for (guest_width, guest_height, x, y) in [
+            (1561, 1125, 0.0, 0.0),
+            (1560, 1120, 0.0, 2.0),
+            (1545, 1124, 8.0, 0.0),
+        ] {
+            let view = view(1041.0, 750.0, 1.5, guest_width, guest_height);
+            assert!((view.width * 1.5 - guest_width as f32).abs() < 0.01);
+            assert!((view.height * 1.5 - guest_height as f32).abs() < 0.01);
+            assert!((view.offset_x * 1.5 - x).abs() < 0.01, "{view:?}");
+            assert!((view.offset_y * 1.5 - y).abs() < 0.01, "{view:?}");
+        }
+        // Any other size still fills the window.
+        for (guest_width, guest_height) in [(1280, 800), (1562, 1125), (3840, 2160)] {
+            let view = view(1041.0, 750.0, 1.5, guest_width, guest_height);
+            assert!((view.width - 1041.0).abs() < 0.1 || (view.height - 750.0).abs() < 0.1);
+        }
     }
 
     #[test]

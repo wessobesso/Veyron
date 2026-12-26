@@ -11,10 +11,14 @@
 # amd, nvidia) choose the hardware; the default is Intel + Intel + NVIDIA. The
 # file "primary" in the state folder overrides the primary GPU's address, as
 # if the roles had been confirmed again.
+# The file "moved-by-scripts" in the state folder stands for a GPU that the
+# transfer scripts put on vfio-pci, without this program's record.
+# SIMULATION_USERS is the JSON list of processes that have the primary GPU open.
 # SIMULATION chooses what happens:
-#   (empty)         verified hardware; every switch works
-#   unverified      never verified here, so a switch needs --trial
-#   normal-build    the normal build, which cannot switch
+#   (empty)         verified hardware; every switch of an NVIDIA GPU works.
+#                   AMD and Intel GPUs are "experimental": only --trial moves them
+#   unverified      an NVIDIA GPU on a computer that was never verified
+#   earlier-build   a build from before the first release, which cannot switch
 #   unconfirmed     the GPU roles are not confirmed
 #   busy            another DynamicGPU command holds the lock
 #   ruled-out       the switch finds the hardware ruled out
@@ -59,7 +63,7 @@ name_of() {
     case $1 in nvidia) echo "NVIDIA GPU" ;; amd) echo "AMD GPU" ;; intel) echo "Intel GPU" ;; esac
 }
 
-build="hardware test build"
+build=
 status=verified
 confirmed=true
 reasons='[]'
@@ -67,20 +71,26 @@ case $scenario in
     unverified)
         status=unverified
         reasons='["The Rust implementation has not been verified on this hardware combination."]' ;;
-    normal-build)
-        build="normal build" status=not_implemented
+    earlier-build)
+        build=" (normal build)" status=not_implemented
         reasons='["The switching implementation has passed simulated tests only, so it is switched off."]' ;;
     unconfirmed)
         confirmed=false status=roles_unconfirmed
         reasons='["The suggested GPU roles have not been confirmed."]' ;;
     garbled) status=maybe ;;
 esac
+if [ "$primary" != nvidia ] && [ "$status" = verified ]; then
+    status=experimental
+    reasons="[\"Moving $primary GPUs is not supported yet. The code for it has only run in simulation, never on real hardware.\"]"
+fi
 if [ "$host" = nvidia ] && [ "$primary" = nvidia ]; then
     status=unsupported
     reasons='["Two NVIDIA GPUs are not supported: their driver shares its control device between both, so DynamicGPU cannot tell whether the desktop is using the primary GPU."]'
 fi
 available=true
-[ "$build" = "normal build" ] && available=false
+[ -n "$build" ] && available=false
+untested=false
+[ "$primary" = nvidia ] || untested=true
 role=primary hostrole=host
 [ "$confirmed" = true ] || role=unconfirmed hostrole=unconfirmed
 
@@ -103,6 +113,10 @@ load() {
         needs_attention) gpu_driver=vfio-pci owner=mixed ;;
         moving|reboot_required) gpu_driver= owner=nobody ;;
     esac
+    # The transfer scripts moved the GPU, which the record does not know.
+    if [ -e "$state/moved-by-scripts" ]; then
+        gpu_driver=vfio-pci audio_driver=vfio-pci owner=vfio
+    fi
     switching_now=false
     [ "$scenario" = busy ] && switching_now=true
     advice='[]'
@@ -122,7 +136,7 @@ status_json() {
     {"address": "$HOSTGPU", "name": "Simulated $(name_of "$host")", "role": "$hostrole", "owner": "linux",
      "drivers": [["$HOSTGPU", "GPU", "$(driver_of "$host")"]], "users": [], "usage_complete": false},
     {"address": "$GPU", "name": "Simulated $(name_of "$primary")", "role": "$role", "owner": "$owner",
-     "drivers": $(drivers), "users": [], "usage_complete": false}
+     "drivers": $(drivers), "users": ${SIMULATION_USERS:-[]}, "usage_complete": false}
   ],
   "switching_now": $switching_now,
   "recorded": $(str "$position"),
@@ -240,7 +254,7 @@ switch() {
             respond unauthorized 3 ;;
     esac
     R_AUTH=not_checked R_AUTH_MESSAGE="DynamicGPU stopped before the GPU could be compared."
-    if [ "$build" != "hardware test build" ]; then
+    if [ -n "$build" ]; then
         R_ERROR=not_available R_MESSAGE="This build cannot change devices: switching has only been tested in simulation."
         respond refused 1
     fi
@@ -272,8 +286,11 @@ switch() {
             R_HARDWARE=unsupported
             refuse not_allowed "This GPU's firmware has a known defect that can hang the host."
         fi
-        [ "$status" = verified ] || [ "$trial" = true ] \
-            || refuse not_allowed "$(echo "$reasons" | tr -d '[]"')"
+        case $status in
+            verified|unverified) ;;
+            experimental) [ "$trial" = true ] || refuse not_allowed "$(echo "$reasons" | tr -d '[]"')" ;;
+            *) refuse not_allowed "$(echo "$reasons" | tr -d '[]"')" ;;
+        esac
         [ "$scenario" = refused ] && refuse preflight "The GPU is in use by game (PID 42, /dev/dri/renderD129)."
         [ -n "${SIMULATION_DELAY:-}" ] && sleep "$SIMULATION_DELAY"
         milestone "ready to move"
@@ -347,7 +364,7 @@ switch() {
 load
 case ${1:-} in
 --version)
-    echo "dynamicgpu 0.1.0-simulated ($build)" ;;
+    echo "dynamicgpu 0.1.0-simulated$build" ;;
 check)
     cat <<EOF
 {
@@ -356,9 +373,9 @@ check)
   "primary": "$GPU",
   "roles_confirmed": $confirmed,
   "matches": [
-    {"part": "platform", "implementation": "$cpu", "available": $available, "simulated": true, "roadmap_step": 2},
-    {"part": "host", "implementation": "$host", "available": $available, "simulated": true, "roadmap_step": 2},
-    {"part": "switching", "implementation": "$primary", "available": $available, "simulated": true, "roadmap_step": 2}
+    {"part": "platform", "implementation": "$cpu", "available": $available, "simulated": false, "roadmap_step": 2},
+    {"part": "host", "implementation": "$host", "available": $available, "simulated": false, "roadmap_step": 2},
+    {"part": "switching", "implementation": "$primary", "available": $available, "simulated": $untested, "roadmap_step": 2}
   ],
   "reasons": $reasons,
   "changes": [],
@@ -382,6 +399,10 @@ discover)
 EOF
     ;;
 switch-to-vm|switch-to-host)
+    if [ "${2:-}" = --help ]; then
+        echo "      --authorize <AUTHORIZATION>  With --json: allow the switch of this GPU without a terminal"
+        exit 0
+    fi
     switch "$@" ;;
 run)
     shift

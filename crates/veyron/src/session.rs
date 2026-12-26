@@ -104,6 +104,7 @@ pub fn power_state_label(state: VmPowerState) -> &'static str {
         VmPowerState::ShutOff => "Powered off",
         VmPowerState::Running => "Running",
         VmPowerState::Paused => "Paused",
+        VmPowerState::Asleep => "Asleep",
         VmPowerState::Saved => "Saved",
         VmPowerState::Crashed => "Crashed",
     }
@@ -114,7 +115,7 @@ pub fn power_state_kind(state: VmPowerState) -> &'static str {
         VmPowerState::Undefined => "undefined",
         VmPowerState::ShutOff => "shut-off",
         VmPowerState::Running => "running",
-        VmPowerState::Paused => "paused",
+        VmPowerState::Paused | VmPowerState::Asleep => "paused",
         VmPowerState::Saved => "saved",
         VmPowerState::Crashed => "crashed",
     }
@@ -192,7 +193,16 @@ pub fn details_entries(details: &VmDetails) -> Vec<(String, String)> {
         format!("{} — {}", details.os_type, details.description)
     };
 
-    vec![
+    let mut entries = Vec::new();
+    if !details.reason.describe().is_empty() {
+        entries.push(("State".into(), details.reason.describe().into()));
+    }
+    let sleep = if details.guest_sleep {
+        "Allowed. A guest that is left alone may go to sleep, and with a passed-through GPU it may not wake up again. Turn this off in Settings, Advanced."
+    } else {
+        "Off. The guest cannot suspend itself."
+    };
+    entries.extend([
         ("UUID".into(), details.id.as_str().to_string()),
         ("Title".into(), details.title.clone()),
         ("Operating system".into(), os),
@@ -207,7 +217,9 @@ pub fn details_entries(details: &VmDetails) -> Vec<(String, String)> {
         ("Audio".into(), details.audio.clone()),
         ("USB".into(), details.usb.clone()),
         ("TPM".into(), details.tpm.clone()),
-    ]
+        ("Guest sleep".into(), sleep.into()),
+    ]);
+    entries
 }
 
 /// Rows reported by a running guest. Values come from inside the guest, so
@@ -276,6 +288,7 @@ mod tests {
             id: VmId::new("vm-1"),
             name: "Example".into(),
             state: VmPowerState::Paused,
+            reason: Default::default(),
         };
         let row = machine_row(&summary);
         assert_eq!(row.name, "Example");
@@ -333,6 +346,7 @@ mod tests {
             title: "Windows 11".into(),
             description: String::new(),
             state: VmPowerState::ShutOff,
+            reason: veyron_core::vm::StateReason::Unexplained,
             memory_mib: 8192,
             vcpus: 8,
             os_type: "hvm".into(),
@@ -345,6 +359,7 @@ mod tests {
             audio: "spice".into(),
             usb: "USB 3".into(),
             tpm: "Present".into(),
+            guest_sleep: true,
         };
         let entries = details_entries(&details);
         assert!(entries
@@ -354,6 +369,11 @@ mod tests {
             .iter()
             .any(|(label, value)| label == "Memory" && value.contains("8192")));
         assert!(entries.iter().any(|(label, _)| label == "TPM"));
+        assert_eq!(entries[0].0, "State");
+        assert!(entries[0].1.contains("QEMU log"));
+        assert!(entries
+            .iter()
+            .any(|(label, value)| label == "Guest sleep" && value.contains("Settings")));
     }
 
     #[test]

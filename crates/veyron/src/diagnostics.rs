@@ -10,6 +10,9 @@ use veyron_virt::{collect_host_checks, collect_viewer_checks};
 
 use crate::session::ConnectionChoice;
 
+/// The check that `dynamicgpu setup install` adds to libvirt.
+const VM_GUARD: &str = "/etc/libvirt/hooks/qemu.d/50-dynamicgpu";
+
 pub fn collect_report(
     runtime: Option<&AppRuntime>,
     connection: ConnectionChoice,
@@ -54,7 +57,20 @@ pub fn collect_report(
             Err(error) => (false, error.to_string()),
         };
         checks.push(DiagnosticCheck::new("Storage pools", available, detail));
-        let (available, detail) = match runtime.list_networks() {
+        let networks = runtime.list_networks();
+        for network in networks.iter().flatten() {
+            if !network.health.is_good() {
+                checks.push(DiagnosticCheck::new(
+                    format!("Guests on network {}", network.name),
+                    false,
+                    format!(
+                        "{}\n\nOpen Networks to repair it.",
+                        network.health.summary()
+                    ),
+                ));
+            }
+        }
+        let (available, detail) = match networks {
             Ok(networks) => names(
                 networks
                     .iter()
@@ -162,18 +178,47 @@ fn gpu_checks(runtime: &AppRuntime) -> Vec<DiagnosticCheck> {
         availability,
         veyron_core::integration::DynamicGpuAvailability::Absent { .. }
     );
+    // Installed is one question, able to move a GPU another: the roles may be
+    // unconfirmed, or the GPU of a vendor that DynamicGPU cannot move yet.
+    let program = dynamicgpu.offload();
+    let describe_found = match &program {
+        veyron_core::integration::OffloadAvailability::Available { program, .. } => program.clone(),
+        _ => availability.describe(),
+    };
     checks.push(DiagnosticCheck::optional(
         "DynamicGPU",
-        availability.is_usable(),
+        found,
         if found {
-            availability.describe()
+            format!("Found: {describe_found}.")
         } else {
             format!(
-                "{} DynamicGPU is a separate, optional project, needed only to move a GPU between Linux and a running machine. Veyron finds it in PATH, in the usual folders, or in the folder chosen in Preferences > GPU.",
+                "{} The Veyron package installs DynamicGPU as /usr/bin/dynamicgpu; a build from source may not have it. DynamicGPU is needed only for GPU roles, Run on GPU, and moving a GPU between Linux and a running machine. Veyron finds it in PATH, in /usr/bin, in the usual folders, or in the folder chosen in Preferences > GPU.",
                 availability.describe()
             )
         },
     ));
+    if found {
+        let selection = dynamicgpu.selection();
+        let can_switch = availability.is_usable()
+            && selection
+                .as_ref()
+                .is_none_or(|selection| selection.status.may_switch());
+        checks.push(DiagnosticCheck::optional(
+            "Runtime GPU switching",
+            can_switch,
+            if can_switch {
+                availability.describe()
+            } else if let Some(selection) = selection.filter(|_| availability.is_usable()) {
+                format!(
+                    "Not on this computer now: {}. {} DynamicGPU moves NVIDIA GPUs only; AMD and Intel GPUs are not supported yet.",
+                    selection.status.label(),
+                    selection.reasons.join(" ")
+                )
+            } else {
+                format!("{} See INSTALL.md, Moving a GPU.", availability.describe())
+            },
+        ));
+    }
     if found {
         if let Some(selection) = dynamicgpu.selection() {
             let detail = match (
@@ -193,6 +238,16 @@ fn gpu_checks(runtime: &AppRuntime) -> Vec<DiagnosticCheck> {
                 detail,
             ));
         }
+        let guard = std::path::Path::new(VM_GUARD).is_file();
+        checks.push(DiagnosticCheck::optional(
+            "GPU check before a machine starts",
+            guard,
+            if guard {
+                format!("DynamicGPU's libvirt hook is installed ({VM_GUARD}). libvirt refuses to start a machine whose GPU has not been moved, whichever program starts it.")
+            } else {
+                "DynamicGPU's libvirt hook is not installed. Veyron itself never starts a machine whose GPU is not available, but other programs could. Open DynamicGPU from the application menu; its setup offers to install the hook.".into()
+            },
+        ));
         let offload = dynamicgpu.offload();
         checks.push(DiagnosticCheck::optional(
             "Programs on the primary GPU",

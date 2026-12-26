@@ -227,7 +227,7 @@ fn lookup(conn: &Connect, name: &str) -> Result<Network> {
 }
 
 fn summary_from_network(
-    _conn: &Connect,
+    conn: &Connect,
     network: &Network,
     guests: &[GuestAttachment],
 ) -> Result<VirtualNetworkSummary> {
@@ -270,6 +270,21 @@ fn summary_from_network(
             running: guest.running,
         })
         .collect();
+    // Only there does libvirt run its networks on this computer.
+    if conn.uri().is_ok_and(|uri| uri == "qemu:///system") {
+        let macs = guests
+            .iter()
+            .filter(|guest| guest.running)
+            .flat_map(|guest| {
+                let own = guest
+                    .interfaces
+                    .iter()
+                    .filter(|(source, _)| *source == summary.name);
+                own.map(|(_, mac)| (guest.name.clone(), mac.clone()))
+            })
+            .collect::<Vec<_>>();
+        summary.health = crate::network_health::Host::default().check(&summary, &macs);
+    }
     Ok(summary)
 }
 
@@ -279,6 +294,8 @@ struct GuestAttachment {
     running: bool,
     networks: Vec<String>,
     bridges: Vec<String>,
+    /// Network and MAC address of each interface.
+    interfaces: Vec<(String, String)>,
 }
 
 fn domain_attachments(conn: &Connect) -> Result<Vec<GuestAttachment>> {
@@ -291,12 +308,7 @@ fn domain_attachments(conn: &Connect) -> Result<Vec<GuestAttachment>> {
         let uuid = domain.uuid_string().unwrap_or_default();
         let running = domain
             .state()
-            .map(|(state, _)| {
-                matches!(
-                    map_domain_state(state, false),
-                    veyron_core::vm::VmPowerState::Running | veyron_core::vm::VmPowerState::Paused
-                )
-            })
+            .map(|(state, _)| map_domain_state(state, false).is_active())
             .unwrap_or(false);
         let xml = domain
             .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
@@ -304,6 +316,7 @@ fn domain_attachments(conn: &Connect) -> Result<Vec<GuestAttachment>> {
             .unwrap_or_default();
         let mut networks = Vec::new();
         let mut bridges = Vec::new();
+        let mut interfaces = Vec::new();
         for nic in parse_nics(&xml) {
             match nic.attachment {
                 veyron_core::vm::config::NetworkAttachment::Bridged
@@ -314,6 +327,7 @@ fn domain_attachments(conn: &Connect) -> Result<Vec<GuestAttachment>> {
                 }
                 _ => {
                     if !nic.source.is_empty() {
+                        interfaces.push((nic.source.clone(), nic.mac_address));
                         networks.push(nic.source);
                     }
                 }
@@ -325,6 +339,7 @@ fn domain_attachments(conn: &Connect) -> Result<Vec<GuestAttachment>> {
             running,
             networks,
             bridges,
+            interfaces,
         });
     }
     Ok(guests)

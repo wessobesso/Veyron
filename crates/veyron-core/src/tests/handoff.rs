@@ -142,6 +142,10 @@ enum Fault {
     OtherScript,
     /// The password dialog for the return was cancelled.
     ReturnCancelled,
+    /// DynamicGPU's own state is not settled, whatever the drivers are.
+    Unsettled,
+    /// DynamicGPU cannot say who has the GPU.
+    NoOwner,
 }
 
 /// What the fake `dynamicgpu run` was asked to start.
@@ -179,7 +183,27 @@ impl DynamicGpuIntegration for Transfers {
     }
 
     fn ownership(&self, _: &[PciAddress]) -> Result<OwnershipReport> {
-        Err(Error::Unimplemented("ownership"))
+        let fault = *self.fault.lock().unwrap();
+        if fault == Fault::NoOwner {
+            return Err(Error::DynamicGpuUnavailable("no answer".into()));
+        }
+        let bound: Vec<_> = self.host.lock().unwrap().gpus[1]
+            .functions
+            .iter()
+            .map(|function| function.driver.clone().unwrap_or_default())
+            .collect();
+        Ok(OwnershipReport {
+            owner: if bound == HOST {
+                ObservedGpuOwner::Host
+            } else if bound == GUEST {
+                ObservedGpuOwner::Guest
+            } else {
+                ObservedGpuOwner::Unknown
+            },
+            detail: bound.join(", "),
+            unsettled: matches!(fault, Fault::Unsettled | Fault::Hangs)
+                .then(|| "a switch is not finished".into()),
+        })
     }
 
     fn selection(&self) -> Option<DynamicGpuSelection> {
@@ -209,6 +233,16 @@ impl DynamicGpuIntegration for Transfers {
             ended_early: None,
             confirmed: true,
         })
+    }
+
+    /// As DynamicGPU does with the sound server.
+    fn releases(&self, _: &[PciAddress]) -> Vec<u32> {
+        self.host.lock().unwrap().gpus[1]
+            .processes
+            .iter()
+            .filter(|process| process.name == "wireplumber")
+            .map(|process| process.pid)
+            .collect()
     }
 
     fn preflight(&self, _: &TransferRequest) -> Result<TransferPreflight> {
@@ -269,6 +303,28 @@ impl DynamicGpuIntegration for Transfers {
     }
 }
 
+/// How many setups exist. While a program is being started, it holds a copy of
+/// every open file for a moment, and with it the lock of a transfer that has
+/// just ended. So a test of this process that starts programs waits for zero
+/// and keeps this locked meanwhile.
+static SETUPS: Mutex<usize> = Mutex::new(0);
+
+fn setups() -> std::sync::MutexGuard<'static, usize> {
+    SETUPS.lock().unwrap_or_else(|failed| failed.into_inner())
+}
+
+/// For tests that start programs: no transfer is tested while this is kept.
+pub(crate) fn without_transfers() -> std::sync::MutexGuard<'static, usize> {
+    loop {
+        let count = setups();
+        if *count == 0 {
+            return count;
+        }
+        drop(count);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 struct Setup {
     runtime: AppRuntime,
     host: Host,
@@ -284,6 +340,7 @@ struct Setup {
 impl Drop for Setup {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.folder);
+        *setups() -= 1;
     }
 }
 
@@ -308,6 +365,7 @@ fn machine(id: &str, role: GpuRole) -> VmPciAssignment {
 
 fn setup_with(fault: Fault, change: impl FnOnce(&mut MemoryVms)) -> Setup {
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    *setups() += 1;
     let folder = std::env::temp_dir().join(format!(
         "veyron-handoff-{}-{}",
         std::process::id(),
@@ -528,8 +586,14 @@ fn unverified_ends_stay_open_and_start_nothing() {
         let test = setup(fault);
         let error = test.start().unwrap_err().to_string();
         assert!(error.contains("not verified"), "{fault:?}: {error}");
-        assert!(test.needs_attention(), "{fault:?}");
         assert!(!test.running());
+        if fault == Fault::Lies {
+            // Nothing ever left the host, and that can be verified.
+            assert_eq!(test.runtime.open_transfer(), OpenTransfer::None);
+            assert_eq!(drivers(&test.host), HOST);
+            continue;
+        }
+        assert!(test.needs_attention(), "{fault:?}");
         // Nothing else may use this GPU now.
         let again = test.runtime.review_gpu_start(&test.id()).unwrap();
         assert!(!again.allowed());
@@ -541,6 +605,130 @@ fn unverified_ends_stay_open_and_start_nothing() {
         assert_eq!(drivers(&test.host), HOST);
         assert_eq!(test.runtime.open_transfer(), OpenTransfer::None);
     }
+}
+
+/// The GPU went to a machine that is off again, as before a return.
+fn with_a_stopped_guest() -> Setup {
+    let test = setup(Fault::None);
+    test.start().unwrap();
+    test.runtime.shutdown_vm(&test.id()).unwrap();
+    assert!(matches!(
+        test.runtime.open_transfer(),
+        OpenTransfer::WithGuest(_)
+    ));
+    test
+}
+
+/// As `dynamicgpu` in a terminal does it, which Veyron is not told about.
+#[test]
+fn a_return_without_veyron_closes_the_record() {
+    let test = with_a_stopped_guest();
+    bind(&test.host, HOST);
+    assert_eq!(test.runtime.open_transfer(), OpenTransfer::None);
+    assert!(TransferJournal::new(&test.folder).load().unwrap().is_none());
+    // The machine can have the GPU again at once.
+    test.start().unwrap();
+    assert_eq!(test.transfers(), 2);
+
+    // The same for a record that an earlier Veyron marked after it tried to
+    // return a GPU that was already back.
+    let test = with_a_stopped_guest();
+    let journal = TransferJournal::new(&test.folder);
+    let mut record = journal.load().unwrap().unwrap();
+    record.stage = TransferStage::Attention;
+    record.detail = "the transfer failed: GPU not vfio-pci (nvidia)".into();
+    journal.store(&record).unwrap();
+    assert!(test.needs_attention());
+    bind(&test.host, HOST);
+    assert!(test.runtime.review_gpu_start(&test.id()).unwrap().allowed());
+    assert!(journal.load().unwrap().is_none());
+}
+
+#[test]
+fn a_gpu_that_is_already_back_is_not_moved_again() {
+    let test = with_a_stopped_guest();
+    bind(&test.host, HOST);
+    let message = test.runtime.return_gpu(&mut |_| {}).unwrap();
+    assert!(message.contains("nothing was moved"), "{message}");
+    assert_eq!(test.transfers(), 1, "only the start");
+    assert_eq!(test.runtime.open_transfer(), OpenTransfer::None);
+}
+
+/// Every doubt keeps the record, and with it all refusals.
+#[test]
+fn a_return_that_cannot_be_verified_keeps_the_record() {
+    let kept = |test: &Setup, why: &str| {
+        assert_ne!(test.runtime.open_transfer(), OpenTransfer::None, "{why}");
+        assert!(
+            TransferJournal::new(&test.folder).load().unwrap().is_some(),
+            "{why}"
+        );
+        assert!(
+            test.runtime.require_no_open_transfer(&addresses()).is_err(),
+            "{why}"
+        );
+    };
+    for drivers in [
+        GUEST,
+        ["vfio-pci", HOST[1]],
+        [HOST[0], "vfio-pci"],
+        // A host driver, but not the one from before.
+        ["nouveau", HOST[1]],
+    ] {
+        let test = with_a_stopped_guest();
+        bind(&test.host, drivers);
+        kept(&test, &drivers.join(" + "));
+    }
+
+    let test = with_a_stopped_guest();
+    bind(&test.host, HOST);
+    test.host.lock().unwrap().gpus[1].functions[1].driver = None;
+    kept(&test, "a function without a driver");
+    test.host.lock().unwrap().gpus[1].functions.pop();
+    kept(&test, "a missing function");
+
+    for fault in [Fault::Unsettled, Fault::NoOwner, Fault::Absent] {
+        let test = with_a_stopped_guest();
+        bind(&test.host, HOST);
+        *test.fault.lock().unwrap() = fault;
+        kept(&test, &format!("{fault:?}"));
+    }
+
+    // The machine still runs, whatever the drivers seem to be.
+    let test = setup(Fault::None);
+    test.start().unwrap();
+    bind(&test.host, HOST);
+    kept(&test, "a running machine");
+    assert!(test.runtime.return_gpu(&mut |_| {}).is_err());
+    assert_eq!(test.transfers(), 1);
+
+    // Another connection cannot tell whether the machine is off.
+    let test = with_a_stopped_guest();
+    let journal = TransferJournal::new(&test.folder);
+    let mut record = journal.load().unwrap().unwrap();
+    record.connection = "other:///system".into();
+    journal.store(&record).unwrap();
+    bind(&test.host, HOST);
+    kept(&test, "another connection");
+
+    // A record that names vfio-pci as the host driver proves nothing.
+    let test = with_a_stopped_guest();
+    let mut record = journal_of(&test).load().unwrap().unwrap();
+    record.functions[0].driver = "vfio-pci".into();
+    journal_of(&test).store(&record).unwrap();
+    bind(&test.host, ["vfio-pci", HOST[1]]);
+    kept(&test, "vfio-pci in the record");
+
+    // A transfer is running.
+    let test = with_a_stopped_guest();
+    bind(&test.host, HOST);
+    let lock = journal_of(&test).lock().unwrap();
+    assert_eq!(test.runtime.open_transfer(), OpenTransfer::Running);
+    drop(lock);
+}
+
+fn journal_of(test: &Setup) -> TransferJournal {
+    TransferJournal::new(&test.folder)
 }
 
 #[test]
@@ -645,17 +833,25 @@ fn an_interrupted_transfer_is_found_again() {
 
 #[test]
 fn permanent_and_runtime_modes_do_not_mix() {
-    // A permanent machine is never transferred.
-    let test = setup_with(Fault::None, |vms| {
-        vms.assignments = vec![machine("mem-1", GpuRole::PermanentPassthrough)];
-    });
-    assert!(test.runtime.review_gpu_start(&test.id()).is_err());
-    // Its normal start needs the GPU on the passthrough driver and does not
-    // ask DynamicGPU.
-    assert!(test.runtime.start_vm(&test.id()).is_err());
+    // With the GPU on the passthrough driver since the boot, the start is the
+    // ordinary one, and DynamicGPU is not asked.
+    let test = permanent(Fault::None);
     bind(&test.host, GUEST);
+    assert_eq!(
+        test.runtime.start_mode(&test.id()).unwrap(),
+        StartMode::Normal
+    );
+    let review = test.runtime.review_gpu_start(&test.id()).unwrap();
+    assert!(!review.allowed());
     test.runtime.start_vm(&test.id()).unwrap();
     assert_eq!(test.transfers(), 0);
+
+    // While the host has it, the ordinary start stays refused.
+    let test = permanent(Fault::None);
+    let refused = test.runtime.start_vm(&test.id()).unwrap_err();
+    assert!(refused.to_string().contains("Start with GPU"), "{refused}");
+    assert_eq!(test.transfers(), 0);
+    assert!(!test.running());
 
     // Runtime switching can be set up only with a DynamicGPU that transfers.
     let test = setup(Fault::Absent);
@@ -668,6 +864,246 @@ fn permanent_and_runtime_modes_do_not_mix() {
         .checks
         .iter()
         .any(|check| check.blocks && check.title == "DynamicGPU"));
+}
+
+/// A machine that Veyron saved for permanent passthrough, with managed='no',
+/// before DynamicGPU was used.
+fn permanent(fault: Fault) -> Setup {
+    setup_with(fault, |vms| {
+        vms.assignments = vec![machine("mem-1", GpuRole::PermanentPassthrough)];
+    })
+}
+
+#[test]
+fn an_existing_assignment_makes_a_round_trip_without_a_change() {
+    let test = permanent(Fault::None);
+    assert_eq!(
+        test.runtime.start_mode(&test.id()).unwrap(),
+        StartMode::WithGpu
+    );
+    test.start().unwrap();
+    assert!(test.running());
+    assert_eq!(drivers(&test.host), GUEST);
+    assert!(matches!(
+        test.runtime.open_transfer(),
+        OpenTransfer::WithGuest(_)
+    ));
+
+    test.runtime.shutdown_vm(&test.id()).unwrap();
+    // The GPU is still away, so this is no machine for the ordinary start.
+    assert_eq!(
+        test.runtime.start_mode(&test.id()).unwrap(),
+        StartMode::WithGpu
+    );
+    test.runtime.return_gpu(&mut |_| {}).unwrap();
+    assert_eq!(drivers(&test.host), HOST);
+    assert_eq!(test.runtime.open_transfer(), OpenTransfer::None);
+    assert_eq!(test.transfers(), 2);
+
+    // A switch that only claims success is not believed.
+    let test = permanent(Fault::Lies);
+    assert!(test.start().is_err());
+    assert!(!test.running());
+}
+
+#[test]
+fn an_existing_assignment_needs_a_dynamicgpu_for_this_gpu() {
+    let normal = |test: &Setup| {
+        assert_eq!(
+            test.runtime.start_mode(&test.id()).unwrap(),
+            StartMode::Normal
+        );
+        assert!(test.runtime.start_vm(&test.id()).is_err());
+        assert!(!test.running());
+        assert_eq!(test.transfers(), 0);
+    };
+    let absent = permanent(Fault::Absent);
+    normal(&absent);
+    assert!(!absent
+        .runtime
+        .review_gpu_start(&absent.id())
+        .unwrap()
+        .allowed());
+
+    for status in [
+        SelectionStatus::Unsupported,
+        SelectionStatus::NotImplemented,
+        SelectionStatus::Experimental,
+    ] {
+        let test = permanent(Fault::None);
+        test.selection.lock().unwrap().as_mut().unwrap().status = status;
+        normal(&test);
+    }
+
+    // Only half of the GPU is in the definition.
+    let half = setup_with(Fault::None, |vms| {
+        let mut machine = machine("mem-1", GpuRole::PermanentPassthrough);
+        machine.devices.truncate(1);
+        vms.assignments = vec![machine];
+    });
+    normal(&half);
+
+    // DynamicGPU knows real hardware, and this host is simulated.
+    let simulated = permanent(Fault::None);
+    simulated.host.lock().unwrap().simulated = true;
+    normal(&simulated);
+}
+
+#[test]
+fn an_existing_assignment_is_adopted_but_never_doubled() {
+    let review = |test: &Setup, mode| {
+        test.runtime
+            .review_gpu_assignment(&test.id(), &addresses()[0], mode)
+            .unwrap()
+    };
+    let test = permanent(Fault::None);
+    let adopted = review(&test, AssignmentMode::Runtime);
+    assert!(adopted.adopts(), "{:?}", adopted.checks);
+    test.runtime.apply_gpu_review(&adopted).unwrap();
+    assert_eq!(test.transfers(), 0);
+    assert_eq!(drivers(&test.host), HOST);
+    let again = review(&test, AssignmentMode::Permanent);
+    assert!(again.is_pointless() && again.preview.is_none());
+
+    // It is set up already.
+    let test = setup(Fault::None);
+    assert!(review(&test, AssignmentMode::Runtime).is_pointless());
+
+    let refused = |change: fn(&mut VmPciAssignment), words: &str| {
+        let test = setup_with(Fault::None, |vms| {
+            let mut machine = machine("mem-1", GpuRole::PermanentPassthrough);
+            change(&mut machine);
+            vms.assignments = vec![machine];
+        });
+        let review = review(&test, AssignmentMode::Runtime);
+        assert!(review.preview.is_none());
+        assert!(
+            review
+                .checks
+                .iter()
+                .any(|check| check.blocks && check.detail.contains(words)),
+            "{words}: {:?}",
+            review.checks
+        );
+    };
+    refused(
+        |machine| {
+            machine
+                .devices
+                .iter_mut()
+                .for_each(|item| item.managed = true)
+        },
+        "managed='yes'",
+    );
+    refused(|machine| machine.devices.truncate(1), "a part of this GPU");
+    refused(
+        |machine| {
+            let mut extra = machine.devices[0].clone();
+            extra.address = PciAddress::new(0, 0x55, 0, 0);
+            machine.devices.push(extra);
+        },
+        "other host PCI devices",
+    );
+}
+
+#[test]
+fn what_dynamicgpu_releases_does_not_block_and_the_rest_does() {
+    let process = |pid, name: &str| GpuProcess {
+        pid,
+        name: name.into(),
+        device_nodes: Vec::new(),
+    };
+    let test = permanent(Fault::None);
+    test.host.lock().unwrap().gpus[1].processes = vec![process(1654, "wireplumber")];
+    let review = test.runtime.review_gpu_start(&test.id()).unwrap();
+    assert!(review.allowed(), "{:?}", review.checks);
+    let check = review
+        .checks
+        .iter()
+        .find(|check| check.title == "Host programs")
+        .unwrap();
+    assert!(check.detail.contains("wireplumber (1654)"), "{check:?}");
+    assert!(check.detail.contains("let go"), "{check:?}");
+
+    test.host.lock().unwrap().gpus[1]
+        .processes
+        .push(process(7, "game"));
+    let review = test.runtime.review_gpu_start(&test.id()).unwrap();
+    assert!(!review.allowed());
+    let check = review
+        .checks
+        .iter()
+        .find(|check| check.title == "Host programs")
+        .unwrap();
+    assert!(check.blocks && check.detail.contains("game (7)"));
+    assert!(!check.detail.contains("wireplumber"), "{check:?}");
+}
+
+/// The GPU never leaves the host for a machine that cannot open its files.
+#[test]
+fn files_are_prepared_before_the_gpu_moves() {
+    let with = |change: fn(&mut MemoryFiles)| {
+        let files = Arc::new(Mutex::new(MemoryFiles::default()));
+        change(&mut files.lock().unwrap());
+        let copy = Arc::clone(&files);
+        (setup_with(Fault::None, |vms| vms.files = copy), files)
+    };
+    let grant = |files: &mut MemoryFiles| {
+        files.review.account = "libvirt-qemu".into();
+        files.review.grants = vec!["enter /home/someone".into()];
+    };
+    let check = |test: &Setup| {
+        let review = test.runtime.review_gpu_start(&test.id()).unwrap();
+        let check = review
+            .checks
+            .iter()
+            .find(|check| check.title == "Files of the machine")
+            .unwrap()
+            .clone();
+        (review, check)
+    };
+    let unmoved = |test: &Setup| {
+        assert_eq!(test.transfers(), 0);
+        assert_eq!(drivers(&test.host), HOST);
+        assert_eq!(test.runtime.open_transfer(), OpenTransfer::None);
+        assert!(!test.running());
+    };
+
+    // The review says what will be allowed, and to whom.
+    let (test, files) = with(grant);
+    let (review, shown) = check(&test);
+    assert!(review.allowed());
+    assert!(shown.detail.contains("libvirt-qemu"), "{shown:?}");
+    assert!(shown.detail.contains("enter /home/someone"), "{shown:?}");
+    assert_eq!(files.lock().unwrap().prepared, 0);
+    test.runtime.start_with_gpu(&review, &mut |_| {}).unwrap();
+    assert!(test.running());
+    assert_eq!(files.lock().unwrap().prepared, 1);
+
+    // The password dialog was cancelled.
+    let (test, files) = with(grant);
+    files.lock().unwrap().declined = Some("the authorization was cancelled".into());
+    let error = test.start().unwrap_err().to_string();
+    assert!(error.contains("authorization was cancelled"), "{error}");
+    assert!(error.contains("GPU was not moved"), "{error}");
+    unmoved(&test);
+
+    // It cannot be granted at all.
+    let (test, _files) = with(|files| {
+        files.review.problems = vec!["/home/other/a.iso belongs to another user".into()];
+    });
+    let (review, shown) = check(&test);
+    assert!(shown.blocks && !review.allowed());
+    assert!(test.runtime.start_with_gpu(&review, &mut |_| {}).is_err());
+    unmoved(&test);
+
+    // The file disappeared after the review.
+    let (test, files) = with(|_| {});
+    let (review, _) = check(&test);
+    files.lock().unwrap().review.problems = vec!["a.iso does not exist".into()];
+    let error = test.runtime.start_with_gpu(&review, &mut |_| {});
+    assert!(error.unwrap_err().to_string().contains("does not exist"));
+    unmoved(&test);
 }
 
 #[test]
@@ -746,7 +1182,7 @@ fn each_machine_is_offered_the_start_that_fits() {
     );
     assert_eq!(
         mode(vec![machine("mem-1", GpuRole::PermanentPassthrough)]),
-        StartMode::Normal
+        StartMode::WithGpu
     );
     // Another kind of device is not a GPU that DynamicGPU could move.
     let mut card = machine("mem-1", GpuRole::PermanentPassthrough);
@@ -1037,4 +1473,170 @@ fn an_empty_command_starts_nothing() {
         assert!(error.to_string().contains("no program"), "{error}");
     }
     assert_eq!(test.launched(), 0);
+}
+
+/// An import with these devices, on a host with this fault. Returns what the
+/// review said, the note of the import, and the assignments that were saved.
+fn import(
+    fault: Fault,
+    change: impl FnOnce(&mut Vec<gpu::restore::PassthroughRecord>),
+    prepare: impl FnOnce(&Host),
+) -> (String, String, Vec<gpu::passthrough::GpuChange>) {
+    use crate::portability::{ImportInspectRequest, ImportRequest, NoopControl};
+    let mut records: Vec<_> = addresses()
+        .iter()
+        .map(|address| gpu::restore::PassthroughRecord {
+            address: address.to_string(),
+            managed: true,
+            ..Default::default()
+        })
+        .collect();
+    gpu::restore::describe(&mut records, &host());
+    // On the original computer the card was in another slot.
+    for record in &mut records {
+        record.address = record.address.replace("e2", "01");
+        record.gpu = record.gpu.replace("e2", "01");
+    }
+    change(&mut records);
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let test = setup_with(fault, |vms| {
+        vms.imported = records;
+        vms.gpu_changes = Arc::clone(&saved);
+        vms.assignments[0].devices.clear();
+        vms.assignments[0].role = GpuRole::Emulated;
+    });
+    prepare(&test.host);
+    let inspect = ImportInspectRequest {
+        source_path: std::env::temp_dir().display().to_string(),
+        name: String::new(),
+        pool: "default".into(),
+        destination_dir: String::new(),
+        dest_format: vm::DiskFormat::Qcow2,
+        copy_disks: true,
+        generate_new_identity: false,
+    };
+    let review = test.runtime.inspect_import(inspect.clone()).unwrap();
+    assert!(saved.lock().unwrap().is_empty(), "a review changes nothing");
+    let request = ImportRequest {
+        inspect,
+        confirmed: true,
+    };
+    let outcome = test.runtime.import_vm(request, &NoopControl).unwrap();
+    assert_eq!(test.transfers(), 0, "an import never moves a GPU");
+    let saved = saved.lock().unwrap().clone();
+    (review.gpu_plan, outcome.notes.join(" "), saved)
+}
+
+#[test]
+fn an_import_assigns_the_same_gpu_again() {
+    let (plan, note, saved) = import(Fault::None, |_| {}, |_| {});
+    assert!(plan.contains("same GPU"), "{plan}");
+    assert!(note.contains("assigned again"), "{note}");
+    // At the address of this computer, not at the original one.
+    assert_eq!(
+        saved,
+        [gpu::passthrough::GpuChange::Assign {
+            vm_id: VmId::new("imported"),
+            devices: addresses(),
+            mode: AssignmentMode::Runtime,
+        }]
+    );
+    // A GPU that is reserved for machines stays a permanent assignment.
+    let (_, note, saved) = import(Fault::Absent, |_| {}, |host| bind(host, GUEST));
+    assert!(note.contains("permanently"), "{note}");
+    assert!(matches!(
+        saved.as_slice(),
+        [gpu::passthrough::GpuChange::Assign {
+            mode: AssignmentMode::Permanent,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn an_import_never_assigns_a_gpu_that_may_not_fit() {
+    let refuse = |expected: &str, result: (String, String, Vec<gpu::passthrough::GpuChange>)| {
+        let (plan, note, saved) = result;
+        assert!(plan.contains(expected), "{expected}: {plan}");
+        assert_eq!(plan, note);
+        assert!(saved.is_empty());
+    };
+    // Another model.
+    refuse(
+        "no such GPU",
+        import(
+            Fault::None,
+            |records| records[0].device_id = Some(9),
+            |_| {},
+        ),
+    );
+    // Only a part of the card, and only the processor's own GPU is like it.
+    refuse(
+        "no such GPU",
+        import(
+            Fault::None,
+            |records| records.truncate(1),
+            |host| host.lock().unwrap().gpus[0].integrated = true,
+        ),
+    );
+    // A package that does not say what the devices were.
+    refuse(
+        "does not say",
+        import(Fault::None, |records| records[1].vendor_id = None, |_| {}),
+    );
+    // Not a GPU, or more than one.
+    refuse(
+        "single GPU",
+        import(
+            Fault::None,
+            |records| records[1].gpu = "other".into(),
+            |_| {},
+        ),
+    );
+    // Two equal cards.
+    refuse(
+        "does not choose",
+        import(
+            Fault::None,
+            |_| {},
+            |host| {
+                let mut host = host.lock().unwrap();
+                let mut twin = host.gpus[1].clone();
+                twin.pci_address = PciAddress::new(0, 0xe5, 0, 0);
+                twin.functions[0].address = twin.pci_address.clone();
+                twin.functions[1].address = PciAddress::new(0, 0xe5, 0, 1);
+                host.gpus.push(twin);
+            },
+        ),
+    );
+    // The same card, but nothing can take it from Linux.
+    refuse("cannot move it now", import(Fault::Absent, |_| {}, |_| {}));
+}
+
+#[test]
+fn an_export_records_what_the_assigned_devices_are() {
+    use crate::portability::{ExportKind, ExportRequest, NoopControl};
+    let exported = Arc::new(Mutex::new(Vec::new()));
+    let test = setup_with(Fault::None, |vms| vms.exported = Arc::clone(&exported));
+    let request = ExportRequest {
+        vm_id: test.id(),
+        destination: "/tmp/anywhere".into(),
+        kind: ExportKind::Definition,
+        disks: Vec::new(),
+        convert_format: None,
+        passthrough: Vec::new(),
+        confirmed: true,
+    };
+    let _ = test.runtime.export_vm(request, &NoopControl);
+    let exported = exported.lock().unwrap();
+    let records = &exported[0].passthrough;
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|record| record.runtime
+        && record.vendor_id == Some(1)
+        && record.device_id == Some(2)
+        && record.gpu == addresses()[0].to_string()));
+    assert_eq!(
+        (records[0].kind.as_str(), records[1].kind.as_str()),
+        ("display", "audio")
+    );
 }

@@ -89,6 +89,63 @@ pub struct HostBridge {
     pub name: String,
 }
 
+/// Whether guests of a network can get an address and reach the internet.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkHealth {
+    /// What stops them, with the way out.
+    pub problems: Vec<String>,
+    /// What may be normal, but helps to find a problem in the guest.
+    pub notes: Vec<String>,
+    /// The commands that let the guests through the firewall of the host.
+    /// Veyron can run exactly these after an administrator agreed.
+    pub missing_rules: Vec<String>,
+}
+
+impl NetworkHealth {
+    pub fn is_good(&self) -> bool {
+        self.problems.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = self.problems.clone();
+        if !self.missing_rules.is_empty() {
+            parts.push(format!(
+                "These rules are missing:\n{}",
+                self.missing_rules.join("\n")
+            ));
+        }
+        parts.extend(self.notes.iter().cloned());
+        if parts.is_empty() {
+            "No problem found".into()
+        } else {
+            parts.join("\n\n")
+        }
+    }
+}
+
+/// What the user should know about the networks that a machine uses.
+pub fn guest_network_warning(
+    networks: &[VirtualNetworkSummary],
+    interfaces: &[VmNicInfo],
+) -> Option<String> {
+    let affected = networks
+        .iter()
+        .filter(|network| !network.health.is_good())
+        .find(|network| {
+            interfaces.iter().any(|nic| {
+                nic.source == network.name
+                    && matches!(
+                        nic.attachment,
+                        NetworkAttachment::Nat | NetworkAttachment::HostOnly
+                    )
+            })
+        })?;
+    Some(format!(
+        "The guest will have no working network. {} Open Networks to repair it.",
+        affected.health.problems.join(" ")
+    ))
+}
+
 /// Inventory row and details for a libvirt virtual network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualNetworkSummary {
@@ -110,6 +167,7 @@ pub struct VirtualNetworkSummary {
     pub reservations: Vec<DhcpReservation>,
     pub dns: DnsConfig,
     pub connected_guests: Vec<ConnectedGuest>,
+    pub health: NetworkHealth,
 }
 
 impl VirtualNetworkSummary {
@@ -1057,9 +1115,8 @@ mod tests {
         assert!(require_inactive_network(true).is_err());
     }
 
-    #[test]
-    fn connected_guests_block_delete_and_running_guests_block_stop() {
-        let mut network = VirtualNetworkSummary {
+    fn summary() -> VirtualNetworkSummary {
+        VirtualNetworkSummary {
             name: "veyron-nat".into(),
             uuid: "11111111-1111-1111-1111-111111111111".into(),
             state: VirtualNetworkState::Active,
@@ -1085,7 +1142,13 @@ mod tests {
                 name: "guest".into(),
                 running: true,
             }],
-        };
+            health: Default::default(),
+        }
+    }
+
+    #[test]
+    fn connected_guests_block_delete_and_running_guests_block_stop() {
+        let mut network = summary();
         assert!(refuse_network_with_guests(&network).is_err());
         assert!(refuse_stop_with_running_guests(&network).is_err());
         network.connected_guests[0].running = false;
@@ -1093,5 +1156,35 @@ mod tests {
         assert!(refuse_stop_with_running_guests(&network).is_ok());
         network.connected_guests.clear();
         refuse_network_with_guests(&network).unwrap();
+    }
+
+    #[test]
+    fn a_machine_is_warned_only_about_its_own_network() {
+        let nic = |source: &str, attachment| VmNicInfo {
+            index: 1,
+            mac_address: "52:54:00:00:00:01".into(),
+            model: NetworkModel::Virtio,
+            attachment,
+            source: source.into(),
+        };
+        let mut network = summary();
+        let name = network.name.clone();
+        let own = [nic(&name, NetworkAttachment::Nat)];
+        assert_eq!(guest_network_warning(&[network.clone()], &own), None);
+        network.health.notes = vec!["no address yet".into()];
+        assert_eq!(guest_network_warning(&[network.clone()], &own), None);
+        network.health.problems = vec!["The firewall drops DHCP.".into()];
+        network.health.missing_rules = vec!["ufw allow x".into()];
+        assert!(network.health.summary().contains("ufw allow x"));
+        let networks = [network];
+        let warning = guest_network_warning(&networks, &own).unwrap();
+        assert!(warning.contains("firewall") && warning.contains("Open Networks"));
+        for other in [
+            nic("other", NetworkAttachment::Nat),
+            nic("", NetworkAttachment::Isolated),
+            nic(&name, NetworkAttachment::Bridged),
+        ] {
+            assert_eq!(guest_network_warning(&networks, &[other]), None);
+        }
     }
 }

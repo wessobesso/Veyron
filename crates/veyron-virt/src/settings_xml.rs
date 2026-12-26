@@ -3,6 +3,7 @@ use veyron_core::hardware::{
     ClockTimerSettings, CpuPin, InputSettings, NumaCell, TpmSettings, WatchdogSettings,
 };
 use veyron_core::ids::VmId;
+use veyron_core::secure_boot::SecureBootKeys;
 use veyron_core::usb::{display_usb_id, AssignedUsbDevice};
 use veyron_core::vm::config::{
     BootDevice, Chipset, DisplayChannel, FirmwareKind, NetworkAttachment, NetworkModel,
@@ -14,8 +15,10 @@ use veyron_core::vm::settings::{
     UsbSettings, VmSettings,
 };
 
-use crate::domain_xml::escape;
-use crate::firmware::{existing_nvram_path, resolve_firmware, FirmwareFiles};
+use crate::domain_xml::{driver_drive_xml, escape, DRIVER_DRIVE};
+use crate::firmware::{existing_nvram_path, FirmwareFiles};
+use crate::host_fit::unescape;
+use crate::storage_xml::next_target;
 use crate::usb::parse_assigned_usb;
 use crate::xml::ParsedDomain;
 use crate::xml::{audio_enabled, sound_model};
@@ -44,12 +47,15 @@ pub fn parse_settings(xml: &str, id: VmId) -> Result<VmSettings> {
             readonly: disk.readonly,
         })
         .collect::<Vec<_>>();
-    let iso_path = parsed
-        .disks
-        .iter()
-        .find(|disk| disk.device == "cdrom" && disk.path != "unspecified")
-        .map(|disk| disk.path.clone())
-        .unwrap_or_default();
+    let disc = |for_drivers| {
+        elements(xml, "disk")
+            .into_iter()
+            .filter(|disk| attr_of(disk, "device").as_deref() == Some("cdrom"))
+            .filter(|disk| is_driver_drive(disk) == for_drivers)
+            .find_map(disc_in)
+            .unwrap_or_default()
+    };
+    let (iso_path, driver_iso_path) = (disc(false), disc(true));
 
     Ok(VmSettings {
         id,
@@ -73,12 +79,18 @@ pub fn parse_settings(xml: &str, id: VmId) -> Result<VmSettings> {
             ballooning: parse_ballooning(xml),
             chipset: parsed.chipset,
             firmware: parsed.firmware,
+            secure_boot_keys: SecureBootKeys::Unknown,
+            enroll_secure_boot_keys: false,
             boot_order: parse_boot_order(xml),
             scsi_controller: has_controller(xml, "scsi"),
             sata_controller: has_controller(xml, "sata"),
         },
         display: parse_display_settings(xml, parsed.display, &parsed.video),
-        storage: StorageSettings { disks, iso_path },
+        storage: StorageSettings {
+            disks,
+            iso_path,
+            driver_iso_path,
+        },
         audio: AudioSettings {
             enabled: audio_present,
             backend: if !audio_present {
@@ -107,6 +119,7 @@ pub fn parse_settings(xml: &str, id: VmId) -> Result<VmSettings> {
             parallel_ports: count_devices(xml, "parallel"),
             watchdog: parse_watchdog(xml),
             rng: first_element(xml, "rng").is_some(),
+            guest_sleep: guest_sleep(xml),
         },
         unsupported: unsupported_settings(xml, &parsed),
     })
@@ -175,6 +188,9 @@ pub fn apply_settings(
     if original.advanced.on_crash != edited.advanced.on_crash {
         xml = set_child_text(&xml, "on_crash", &edited.advanced.on_crash)?;
     }
+    if original.advanced.guest_sleep != edited.advanced.guest_sleep {
+        xml = set_guest_sleep(&xml, edited.advanced.guest_sleep)?;
+    }
     if original.advanced.clock != edited.advanced.clock {
         xml = set_clock(&xml, &edited.advanced.clock)?;
     }
@@ -191,6 +207,32 @@ pub fn apply_settings(
     preserve_unsupported(original_xml, &xml)?;
     preserve_tpm_and_nvram(original_xml, &xml, original, edited)?;
     Ok(xml)
+}
+
+/// Whether the guest can sleep (S3) or hibernate (S4). Without a word about it
+/// in the definition, QEMU offers both.
+pub(crate) fn guest_sleep(xml: &str) -> bool {
+    let Some(pm) = first_top_level(xml, "pm") else {
+        return true;
+    };
+    ["suspend-to-mem", "suspend-to-disk"].iter().any(|kind| {
+        first_element(pm, kind)
+            .and_then(|element| attr_of(element, "enabled"))
+            .is_none_or(|enabled| enabled != "no")
+    })
+}
+
+pub(crate) fn guest_sleep_xml(allowed: bool) -> String {
+    let enabled = if allowed { "yes" } else { "no" };
+    format!("<pm>\n    <suspend-to-mem enabled='{enabled}'/>\n    <suspend-to-disk enabled='{enabled}'/>\n  </pm>")
+}
+
+fn set_guest_sleep(xml: &str, allowed: bool) -> Result<String> {
+    let pm = guest_sleep_xml(allowed);
+    match first_top_level(xml, "pm") {
+        Some(block) => Ok(xml.replacen(block, &pm, 1)),
+        None => insert_before(xml, "<devices>", &format!("{pm}\n  ")),
+    }
 }
 
 fn cpu_changed(original: &VmSettings, edited: &VmSettings) -> bool {
@@ -866,8 +908,9 @@ fn set_cpu_pins(xml: &str, pins: &[CpuPin]) -> Result<String> {
 
 fn ensure_smm(xml: &str) -> Result<String> {
     if let Some(features) = first_element(xml, "features") {
-        if first_element(features, "smm").is_some() {
-            return Ok(xml.to_string());
+        if let Some(smm) = first_element(features, "smm") {
+            let on = features.replacen(smm, &set_attr_on_open(smm, "state", "on"), 1);
+            return Ok(xml.replacen(features, &on, 1));
         }
         let updated = insert_before_close(features, "features", "    <smm state='on'/>\n")?;
         return Ok(xml.replacen(features, &updated, 1));
@@ -907,7 +950,7 @@ fn set_os(
             updated = updated.replacen(os_type, &rewritten, 1);
         }
     }
-    if original.system.firmware != edited.system.firmware {
+    if original.system.firmware != edited.system.firmware || edited.system.enroll_secure_boot_keys {
         updated = rewrite_firmware(&updated, edited.system.firmware, firmware, nvram_path)?;
     }
     if original.system.boot_order != edited.system.boot_order {
@@ -923,7 +966,10 @@ fn rewrite_firmware(
     nvram_path: Option<&str>,
 ) -> Result<String> {
     let mut updated = os.to_string();
-    for tag in ["loader", "nvram"] {
+    // libvirt adds its own description of the firmware: `firmware='efi'` and a
+    // list of features. With files of another build they contradict each other.
+    updated = without_attr_on_open(&updated, "firmware");
+    for tag in ["loader", "nvram", "firmware"] {
         while let Some(block) = first_element(&updated, tag) {
             updated = updated.replacen(block, "", 1);
         }
@@ -1006,6 +1052,9 @@ fn set_devices(
     if original.storage.iso_path != edited.storage.iso_path {
         updated = set_iso(&updated, &edited.storage.iso_path)?;
     }
+    if original.storage.driver_iso_path != edited.storage.driver_iso_path {
+        updated = set_driver_disc(&updated, &edited.storage.driver_iso_path)?;
+    }
     if original.network != edited.network {
         updated = set_networks(&updated, original, edited, session)?;
     }
@@ -1065,20 +1114,28 @@ fn set_disk_buses(devices: &str, original: &VmSettings, edited: &VmSettings) -> 
             "the disk list could not be matched to the original definition",
         ));
     }
-    for (index, (block, (original_disk, disk))) in disk_blocks
+    for (block, (original_disk, disk)) in disk_blocks
         .iter()
         .zip(original.storage.disks.iter().zip(&edited.storage.disks))
-        .enumerate()
     {
         if original_disk.bus == disk.bus {
             continue;
         }
         if let Some(target) = first_element(block, "target") {
+            let others = updated.replacen(block, "", 1);
+            let name = next_target(&others, disk.bus, false)?;
             let rewritten = set_attr_on_open(target, "bus", bus_name(disk.bus));
-            let target_device = settings_target_for_bus(disk.bus, index);
-            let rewritten = set_attr_on_open(&rewritten, "dev", &target_device);
-            let new_block = block.replacen(target, &rewritten, 1);
+            let rewritten = set_attr_on_open(&rewritten, "dev", &name);
+            let mut new_block = block.replacen(target, &rewritten, 1);
+            // The place on the old controller. libvirt assigns a new one.
+            let source = first_element(&new_block, "source").unwrap_or_default();
+            let properties = new_block.replacen(source, "", 1);
+            if let Some(address) = first_element(&properties, "address") {
+                new_block = new_block.replacen(address, "", 1);
+            }
             updated = updated.replacen(block, &new_block, 1);
+            // Without a model, libvirt chooses one that Windows does not know.
+            updated = crate::storage_xml::ensure_controller(&updated, disk.bus)?;
         }
     }
     if edited
@@ -1101,61 +1158,102 @@ fn set_disk_buses(devices: &str, original: &VmSettings, edited: &VmSettings) -> 
     Ok(updated)
 }
 
-fn settings_target_for_bus(bus: StorageControllerKind, index: usize) -> String {
-    match bus {
-        StorageControllerKind::Nvme => format!("nvme0n{}", index + 1),
-        StorageControllerKind::Virtio => format!("vd{}", target_suffix(index)),
-        StorageControllerKind::Ide => format!("hd{}", target_suffix(index)),
-        StorageControllerKind::Sata | StorageControllerKind::Scsi => {
-            format!("sd{}", target_suffix(index))
+/// The drive with the drivers for Windows: the one that Veyron added, or one
+/// whose file is named like the published disc.
+fn is_driver_drive(disk: &str) -> bool {
+    if attr_of(disk, "device").as_deref() != Some("cdrom") {
+        return false;
+    }
+    let marked = first_element(disk, "alias").and_then(|alias| attr_of(alias, "name"));
+    marked.as_deref() == Some(DRIVER_DRIVE)
+        || disc_in(disk).is_some_and(|path| {
+            let name = path.rsplit('/').next().unwrap_or_default();
+            name.to_ascii_lowercase().contains("virtio")
+        })
+}
+
+fn disc_in(disk: &str) -> Option<String> {
+    first_element(disk, "source")
+        .and_then(|source| attr_of(source, "file"))
+        .map(|path| unescape(&path))
+}
+
+fn drive(devices: &str, for_drivers: bool) -> Option<String> {
+    elements(devices, "disk")
+        .into_iter()
+        .filter(|disk| attr_of(disk, "device").as_deref() == Some("cdrom"))
+        .find(|disk| is_driver_drive(disk) == for_drivers)
+        .map(str::to_string)
+}
+
+/// Put a disc into a drive. Other properties of the drive stay.
+fn insert_disc(drive: &str, path: &str) -> String {
+    match first_element(drive, "source") {
+        Some(source) if attr_of(source, "file").is_some() => {
+            drive.replacen(source, &set_attr_on_open(source, "file", path), 1)
+        }
+        Some(source) => drive.replacen(source, &format!("<source file='{}'/>", escape(path)), 1),
+        None => drive.replace(
+            "</disk>",
+            &format!("      <source file='{}'/>\n    </disk>", escape(path)),
+        ),
+    }
+}
+
+fn set_iso(devices: &str, path: &str) -> Result<String> {
+    let path = path.trim();
+    match (drive(devices, false), path.is_empty()) {
+        (Some(drive), true) => Ok(devices.replacen(&drive, "", 1)),
+        (Some(drive), false) => Ok(devices.replacen(&drive, &insert_disc(&drive, path), 1)),
+        (None, true) => Ok(devices.to_string()),
+        (None, false) => {
+            // The firmware starts only from the first drive, so the drivers
+            // have to move behind the installation media.
+            let drivers = drive(devices, true);
+            let mut updated = devices.to_string();
+            if let Some(drivers) = &drivers {
+                updated = updated.replacen(drivers, "", 1);
+            }
+            let name = next_target(&updated, StorageControllerKind::Sata, true)?;
+            updated = insert_into_devices(
+                &updated,
+                &format!(
+                    "    <disk type='file' device='cdrom'>\n      <driver name='qemu' type='raw'/>\n      <source file='{}'/>\n      <target dev='{name}' bus='sata'/>\n      <readonly/>\n    </disk>\n",
+                    escape(path)
+                ),
+            )?;
+            match drivers.as_deref().and_then(disc_in) {
+                Some(disc) => set_driver_disc(&updated, &disc),
+                None => Ok(updated),
+            }
         }
     }
 }
 
-fn target_suffix(index: usize) -> String {
-    let mut value = index + 1;
-    let mut suffix = String::new();
-    while value > 0 {
-        value -= 1;
-        suffix.insert(0, (b'a' + (value % 26) as u8) as char);
-        value /= 26;
-    }
-    suffix
-}
-
-fn set_iso(devices: &str, iso_path: &str) -> Result<String> {
-    let existing = elements(devices, "disk")
-        .into_iter()
-        .find(|disk| attr_of(disk, "device").as_deref() == Some("cdrom"))
-        .map(str::to_string);
-    let iso_path = iso_path.trim();
-    match (existing, iso_path.is_empty()) {
-        (Some(block), true) => Ok(devices.replacen(&block, "", 1)),
-        (Some(block), false) => {
-            let updated = if let Some(source) = first_element(&block, "source") {
-                let rewritten = if attr_of(source, "file").is_some() {
-                    set_attr_on_open(source, "file", iso_path)
-                } else {
-                    format!("<source file='{}'/>", escape(iso_path))
-                };
-                block.replacen(source, &rewritten, 1)
-            } else {
-                block.replace(
-                    "</disk>",
-                    &format!("      <source file='{}'/>\n    </disk>", escape(iso_path)),
-                )
-            };
-            Ok(devices.replacen(&block, &updated, 1))
+fn set_driver_disc(devices: &str, path: &str) -> Result<String> {
+    let path = path.trim();
+    match (drive(devices, true), path.is_empty()) {
+        (Some(drive), true) => Ok(devices.replacen(&drive, "", 1)),
+        (Some(drive), false) => {
+            Ok(devices.replacen(&drive, &mark_driver_drive(&insert_disc(&drive, path)), 1))
         }
         (None, true) => Ok(devices.to_string()),
         (None, false) => {
-            let block = format!(
-                "    <disk type='file' device='cdrom'>\n      <driver name='qemu' type='raw'/>\n      <source file='{}'/>\n      <target dev='sda' bus='sata'/>\n      <readonly/>\n    </disk>\n",
-                escape(iso_path)
-            );
-            insert_into_devices(devices, &block)
+            let name = next_target(devices, StorageControllerKind::Sata, true)?;
+            insert_into_devices(devices, &driver_drive_xml(path, &name))
         }
     }
+}
+
+/// Recognize the drive again, whatever its file is called.
+fn mark_driver_drive(drive: &str) -> String {
+    if first_element(drive, "alias").is_some() {
+        return drive.to_string();
+    }
+    drive.replace(
+        "</disk>",
+        &format!("  <alias name='{DRIVER_DRIVE}'/>\n    </disk>"),
+    )
 }
 
 fn set_networks(
@@ -1741,7 +1839,9 @@ fn set_controller(
             "scsi" => disk.bus == StorageControllerKind::Scsi,
             "sata" => disk.bus == StorageControllerKind::Sata,
             _ => false,
-        }) || (kind == "sata" && !original.storage.iso_path.trim().is_empty());
+        }) || (kind == "sata"
+            && !(original.storage.iso_path.trim().is_empty()
+                && original.storage.driver_iso_path.trim().is_empty()));
         if bus_in_use {
             return Err(Error::InvalidConfig(format!(
                 "the {kind} controller is still used by a disk or optical drive"
@@ -1905,7 +2005,8 @@ fn preserve_tpm_and_nvram(
         existing_nvram_path(original_xml),
         existing_nvram_path(updated_xml),
     ) {
-        if before != after {
+        // Enrolled keys go into a new file. The old one is not touched.
+        if before != after && !edited.system.enroll_secure_boot_keys {
             return Err(preservation_error(
                 "the existing firmware variable file path would change",
             ));
@@ -2017,6 +2118,12 @@ pub(crate) fn insert_into_devices(devices: &str, insertion: &str) -> Result<Stri
             "domain XML has a malformed <devices> block".into(),
         ))
     }
+}
+
+fn without_attr_on_open(block: &str, attr: &str) -> String {
+    let open_end = block.find('>').unwrap_or(block.len());
+    let (open, rest) = block.split_at(open_end);
+    format!("{}{rest}", crate::portability::strip_attr(open, attr))
 }
 
 fn set_attr_on_open(block: &str, attr: &str, value: &str) -> String {
@@ -2147,17 +2254,6 @@ pub(crate) fn elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     found
 }
 
-pub fn firmware_files_for_change(
-    original: FirmwareKind,
-    edited: FirmwareKind,
-) -> Result<Option<FirmwareFiles>> {
-    if original == edited {
-        Ok(None)
-    } else {
-        resolve_firmware(edited)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2209,6 +2305,53 @@ mod tests {
   </devices>
 </domain>
 "#;
+
+    #[test]
+    fn a_disk_moves_to_another_bus_without_its_old_place() {
+        let guest = GUEST.replace(
+            "<target dev='vda' bus='virtio'/>\n    </disk>",
+            "<target dev='vda' bus='virtio'/>\n      <address type='pci' domain='0x0000' bus='0x03' slot='0x00' function='0x0'/>\n    </disk>\n    <disk type='file' device='cdrom'>\n      <source file='/isos/windows.iso'/>\n      <target dev='sda' bus='sata'/>\n    </disk>",
+        );
+        let original = parse_settings(&guest, VmId::new("x")).unwrap();
+        assert_eq!(original.storage.iso_path, "/isos/windows.iso");
+        assert_eq!(original.storage.driver_iso_path, "");
+        let mut edited = original.clone();
+        edited.storage.disks[0].bus = StorageControllerKind::Sata;
+        let xml = apply_settings(&guest, &original, &edited, None, None, true).unwrap();
+        assert!(xml.contains("<target dev='sdb' bus='sata'/>"), "{xml}");
+        assert!(xml.contains("<target dev='sda' bus='sata'/>"));
+        assert!(!xml.contains("bus='0x03'"));
+        assert!(xml.contains("bus='0x02'"), "the GPU keeps its address");
+    }
+
+    #[test]
+    fn discs_with_drivers_are_recognized() {
+        let drive = |path: &str, name: &str, more: &str| {
+            format!("    <disk type='file' device='cdrom'>\n      <source file='{path}'/>\n      <target dev='{name}' bus='sata'/>{more}\n    </disk>\n")
+        };
+        let with =
+            |drives: &str| GUEST.replace("    <controller", &format!("{drives}    <controller"));
+        let read = |drives: &str| {
+            let storage = parse_settings(&with(drives), VmId::new("x"))
+                .unwrap()
+                .storage;
+            (storage.iso_path, storage.driver_iso_path)
+        };
+        let pair = |iso: &str, drivers: &str| (iso.to_string(), drivers.to_string());
+        let windows = drive("/a/virtio-win/w.iso", "sda", "");
+        let named = drive("/a/VirtIO-win-0.1.302.iso", "sdb", "");
+        assert_eq!(
+            read(&format!("{windows}{named}")),
+            pair("/a/virtio-win/w.iso", "/a/VirtIO-win-0.1.302.iso")
+        );
+        let marked = drive("/a/d.iso", "sdb", "<alias name='ua-veyron-drivers'/>");
+        assert_eq!(
+            read(&format!("{windows}{marked}")),
+            pair("/a/virtio-win/w.iso", "/a/d.iso")
+        );
+        assert_eq!(read(&marked), pair("", "/a/d.iso"));
+        assert_eq!(read(""), pair("", ""));
+    }
 
     #[test]
     fn parse_reads_supported_and_unsupported_settings() {
@@ -2477,5 +2620,28 @@ mod tests {
     fn incomplete_xml_is_refused() {
         let error = parse_settings("<name>demo</name>", VmId::new("x")).unwrap_err();
         assert!(matches!(error, Error::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn guest_sleep_is_read_changed_and_otherwise_left_alone() {
+        assert!(guest_sleep(GUEST));
+        let original = parse_settings(GUEST, VmId::new("a")).unwrap();
+        let mut edited = original.clone();
+        let save = |xml: &str, original: &VmSettings, edited: &VmSettings| {
+            apply_settings(xml, original, edited, None, None, false).unwrap()
+        };
+        assert!(!save(GUEST, &original, &edited).contains("<pm>"));
+        edited.advanced.guest_sleep = false;
+        let off = save(GUEST, &original, &edited);
+        assert!(!guest_sleep(&off));
+        assert!(off.contains("<suspend-to-mem enabled='no'/>"));
+        assert_eq!(
+            off.replace(&format!("{}\n  ", guest_sleep_xml(false)), ""),
+            GUEST
+        );
+        let on = save(&off, &edited, &original);
+        assert!(guest_sleep(&on));
+        assert_eq!(on.matches("<pm>").count(), 1);
+        assert!(guest_sleep(&off.replacen("'no'", "'yes'", 1)));
     }
 }

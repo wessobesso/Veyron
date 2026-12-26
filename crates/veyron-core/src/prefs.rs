@@ -1,12 +1,13 @@
 //! Persistent manager preferences that are independent of libvirt domains.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::vm::ConsoleHostKey;
+use crate::vm::{ConsoleCapture, ConsoleHostKey};
 
 /// Appearance and connection preferences stored by the desktop manager.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,18 +114,63 @@ pub fn load_preferences() -> AppPreferences {
 }
 
 pub fn save_preferences(prefs: &AppPreferences) -> Result<()> {
-    let path = preferences_path()?;
+    write_json(&preferences_path()?, &prefs.clone().normalized())
+}
+
+/// Connection, then machine. Only machines that differ from the default.
+type ConsoleCaptures = BTreeMap<String, BTreeMap<String, ConsoleCapture>>;
+
+/// How the consoles of single machines capture keyboard and mouse.
+pub fn console_captures_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("console-capture.json"))
+}
+
+fn load_console_captures(path: &Path) -> ConsoleCaptures {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The choice for one machine, or the default without a readable one.
+pub fn console_capture(path: &Path, connection: &str, machine: &str) -> ConsoleCapture {
+    load_console_captures(path)
+        .get(connection)
+        .and_then(|machines| machines.get(machine))
+        .copied()
+        .unwrap_or_default()
+}
+
+pub fn save_console_capture(
+    path: &Path,
+    connection: &str,
+    machine: &str,
+    capture: ConsoleCapture,
+) -> Result<()> {
+    let mut captures = load_console_captures(path);
+    let machines = captures.entry(connection.into()).or_default();
+    if capture == ConsoleCapture::default() {
+        machines.remove(machine);
+    } else {
+        machines.insert(machine.into(), capture);
+    }
+    captures.retain(|_, machines| !machines.is_empty());
+    write_json(path, &captures)
+}
+
+/// Replace the file at once, so that a crash leaves the old or the new one.
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
             Error::InvalidConfig(format!("could not create {}: {err}", parent.display()))
         })?;
     }
-    let contents = serde_json::to_string_pretty(&prefs.clone().normalized())
+    let contents = serde_json::to_string_pretty(value)
         .map_err(|err| Error::InvalidConfig(format!("could not serialize preferences: {err}")))?;
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, contents)
         .map_err(|err| Error::InvalidConfig(format!("could not write {}: {err}", tmp.display())))?;
-    fs::rename(&tmp, &path).map_err(|err| {
+    fs::rename(&tmp, path).map_err(|err| {
         Error::InvalidConfig(format!("could not replace {}: {err}", path.display()))
     })?;
     Ok(())
@@ -168,6 +214,28 @@ pub(crate) mod tests {
             };
             save_preferences(&prefs).unwrap();
             assert_eq!(load_preferences(), prefs);
+        });
+    }
+
+    #[test]
+    fn each_machine_keeps_its_own_console_capture() {
+        with_temp_config(|| {
+            let path = console_captures_path().unwrap();
+            let read = |uri, id| console_capture(&path, uri, id);
+            // Existing and new machines.
+            assert_eq!(read("qemu:///system", "a"), ConsoleCapture::Locked);
+            let save = |uri, id, capture| save_console_capture(&path, uri, id, capture).unwrap();
+            save("qemu:///system", "a", ConsoleCapture::Automatic);
+            assert_eq!(read("qemu:///system", "a"), ConsoleCapture::Automatic);
+            assert_eq!(read("qemu:///system", "b"), ConsoleCapture::Locked);
+            assert_eq!(read("qemu:///session", "a"), ConsoleCapture::Locked);
+            save("qemu:///session", "b", ConsoleCapture::Automatic);
+            save("qemu:///system", "a", ConsoleCapture::Locked);
+            assert_eq!(read("qemu:///system", "a"), ConsoleCapture::Locked);
+            assert_eq!(read("qemu:///session", "b"), ConsoleCapture::Automatic);
+            // A damaged file, or a value of another version, is the default.
+            fs::write(&path, r#"{"qemu:///session":{"b":"other"}}"#).unwrap();
+            assert_eq!(read("qemu:///session", "b"), ConsoleCapture::Locked);
         });
     }
 

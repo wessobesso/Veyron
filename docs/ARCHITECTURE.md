@@ -13,7 +13,7 @@ Related documents:
 - The hypervisor path is QEMU/KVM through libvirt.
 - Both `qemu:///session` and `qemu:///system` are supported.
 - Veyron saves permanent GPU assignments in VM definitions. Host GPU isolation and driver binding are not managed here, and Veyron refuses to start guests whose GPU is not ready.
-- Runtime switching is done by DynamicGPU, which Veyron runs as a separate program: its transfer scripts, unchanged, or its `dynamicgpu` program. DynamicGPU detects the hardware, selects the GPU roles and the vendor implementations, and checks compatibility; Veyron shows the result and keeps the VM lifecycle.
+- Runtime switching is done by DynamicGPU, which Veyron runs as a separate program. The package installs its release as `/usr/bin/dynamicgpu`; its older transfer scripts are used only from a DynamicGPU checkout. DynamicGPU detects the hardware, selects the GPU roles and the vendor implementations, and checks compatibility; Veyron shows the result and keeps the VM lifecycle.
 - New VMs default to Q35 and UEFI, with advanced configuration available.
 - Console support includes SPICE and VNC. Looking Glass remains a separate future feature for guests that have independently configured passthrough and shared memory.
 - The UI follows familiar VirtualBox desktop patterns and is implemented independently.
@@ -203,15 +203,27 @@ Definitions that will be saved again are read with `VIR_DOMAIN_XML_SECURE`. With
 
 ### Export and import
 
-A complete export needs a powered-off VM. Each disk is copied as a standalone image, so data from a backing file is included. Package disk paths are relative, and import resolves them against the package directory. A converted disk gets the matching driver type in the definition. A cancelled or failed copy removes the files and folders it created and defines nothing.
+The code is in `veyron-virt`: `package.rs` writes and reads packages, `import.rs` plans and runs an import, `host_fit.rs` adapts a definition to this computer, and `transfer.rs` copies, hashes, and converts files.
 
-A package never refers to a disk file of the original computer. A data disk that is left out is removed from the exported definition, left-out media leaves an empty drive, and both are listed in `metadata.json` and shown at import. Leaving out the boot disk is refused, as are disks that cannot be copied, such as block devices, network disks, and encrypted images. The definition is checked again before the package is finished. Import refuses a package that names a disk outside of itself when that file is missing. ISO files of a package are copied. The ISO of a plain domain XML stays where it is.
+**Export** needs a powered-off VM. It writes to `<name>-export.partial`, together with a journal of finished files. Each disk becomes a standalone image, so data from a backing file is included. A disk that needs no conversion is copied sparsely, or shares its blocks with the original where the file system can. Disks that the user cannot read are fetched through libvirt. Every image is checked with `qemu-img check`, and size and SHA-256 are written to `manifest.json`. The folder is renamed as the last step, so a folder without `.partial` is always complete.
 
-Exporting only the domain definition copies no disks and still refers to the original files.
+A package never refers to a disk file of the original computer. A data disk that is left out is removed from the definition, left-out media leaves an empty drive, and both are listed in the manifest. Leaving out the boot disk is refused, as are block devices, network disks, and encrypted images. UEFI variables are included; TPM contents and passwords are not. Exporting only the definition copies no disks.
+
+**Import** has two halves. `inspect_import` reads everything, changes nothing, and returns the plan, including conflicts, problems, and disks that an earlier attempt finished. `import_vm` runs the same plan again and then carries it out:
+
+1. Create the destination, directly or as a libvirt pool folder, and a journal (`.veyron-import.json`) in it.
+2. Copy or convert each disk to a `.part` file, check it, rename it, and note it in the journal. A finished disk is reused if the source and the file are unchanged.
+3. Write the UEFI variables.
+4. Define the machine on a fresh connection, read it back, and compare it. Dry-run its conversion to a QEMU command.
+5. Delete the journal and report success. If step 4 fails, the definition is removed and the disks stay for the next attempt.
+
+A name, UUID, or MAC address that is in use is replaced. The replacement is derived from the package and this computer, so that a resumed import gets the same one.
+
+**Connections.** libvirt may stop its daemon when it is idle, which leaves a connection that looks open. Veyron therefore asks the daemon a small question before it uses a cached connection, and connects again if there is no answer.
 
 ### Cancelling copies
 
-Clone, export, and import copy disks with a `qemu-img` process that Veyron can stop at any point. A clone into storage that `qemu-img` cannot write directly is copied by libvirt, which can stop only after the current disk. Quitting Veyron cancels running copies and waits for their cleanup.
+Copies, checks, and `qemu-img` processes can be stopped at any point. A clone into storage that `qemu-img` cannot write directly is copied by libvirt, which can stop only after the current disk. A cancelled clone removes its files; a cancelled export or import keeps its finished disks for the next attempt, until they are discarded. Quitting Veyron cancels running copies and waits for them.
 
 ### Feedback
 
@@ -243,19 +255,24 @@ Three states are reported separately: the channel is configured, the agent answe
 
 The embedded SPICE and VNC client is a `veyron-virt` library component. `console_ui.rs` shows it in one window for each VM, and `console_worker.rs` runs the blocking client on its own thread: it waits for the endpoint, reconnects after a lost connection as long as the VM runs, and gives up when another viewer takes the console again.
 
+Size of the console: the window reports the pixels that it has for the picture, in pixels of the display and not in logical units. `console_worker.rs` waits until the size has not changed for a moment, sends the last one, and repeats it for every new connection. For SPICE it is a message to the guest agent, which needs the `com.redhat.spice.0` channel; QEMU passes it on to a VirtIO GPU as its preferred mode. For VNC it is sent only to servers that offer it. A guest that follows is drawn pixel by pixel; any other picture is scaled into the window.
+
 Input of the console:
 
 - **Pointer** — Absolute positions are used whenever the server offers them. SPICE only announces this when the guest starts its tablet driver, so the client asks again at that time. Otherwise the pointer is locked and raw movement is sent, never a difference between positions. The guest gets input from the mouse only while it is captured.
 - **Shape of the pointer** — Most emulated graphics cards leave the pointer in the picture. Others, such as virtio and QXL, send it separately, over the cursor channel of SPICE or as the cursor encoding of VNC. The window then draws it where the mouse is. Without absolute positions it is drawn where SPICE reports it; VNC does not report a position, so such a guest has no visible pointer.
 - **Capture shortcut** — The modifiers that begin the shortcut are withheld until another key, a click, or their release shows that something else was meant. Combinations with AltGr therefore still work.
-- **Title bar** — KWin draws it and does not tell the window about clicks on it. Veyron releases the capture when the pointer leaves through the top edge, and when the window is resized or moved while the pointer is outside.
+- **Title bar** — KWin draws it and does not tell the window about clicks on it. With automatic release Veyron releases the capture when the pointer leaves through the top edge, and when the window is resized or moved while the pointer is outside.
+- **Capture mode** — `ConsoleCapture`, one for each machine, in `console-capture.json` beside the preferences; only machines that differ from the default are in it. A locked capture confines the pointer to the picture of the guest with the Wayland protocol pointer-constraints, and nothing outside of the screen of the guest ends it except the loss of the keyboard. There is no global hook. The compositor applies the confinement only to the active window. winit can only confine to the whole surface, which includes the bars of the window, so `WaylandConfinement` in `console_host.rs` uses the protocol itself, with a region that follows the picture. A region has an effect only once the pointer is inside. A pointer that is elsewhere, for example over the bars when the shortcut captures, is put there with the position hint of a short lock, and the window does not see its events until then. KWin also drops a movement that would end outside of the region instead of shortening it; the same way brings a fast pointer to the edge. On X11 the pointer is confined to the window and put back into the picture (not tested). If the desktop has no such protocol, the line above the screen says so.
+- **Full screen** — The screen of the guest fills the window and the bars lie over it, so showing them does not resize the guest. They appear when the free pointer touches the top edge.
 - **Delay** — The worker sleeps until the server or the window has something for it, so input is sent at once. One update of the picture is shown before the next one is read.
 - **Keys** — `console_host.rs` reads physical keys from winit and sends scancodes, so the guest applies its own layout. VNC uses the key extension of QEMU if the server has it.
-- **Desktop shortcuts** — While the keyboard is captured, Veyron asks the compositor for them with the Wayland protocol keyboard-shortcuts-inhibit. Only the compositor can decide this. Without its agreement the Super key is not sent to the guest. X11 sessions have no such grab in Veyron.
+- **Desktop shortcuts** — While the keyboard is captured, Veyron asks the compositor for them with the Wayland protocol keyboard-shortcuts-inhibit. Only the compositor can decide this. Without its agreement the Super key is not sent to the guest. X11 sessions have no such grab in Veyron. KWin handles Ctrl+Alt+F1 to F12 before it looks at this request.
+- **Function keys** — F1 to F12 are ordinary keys here. A laptop may send others for the same keys (Fn layer), such as brightness, for which PC keyboards have no scancode. `symbol_key_name` knows them, and the window explains them while it is captured.
 
 libvirt prints each error before the caller sees it. Veyron therefore does not ask for a current snapshot or a guest agent that the known state already rules out. `report.rs` keeps "not found" quiet for lookups that expect it. All other errors are still printed.
 
-The external viewer remains available for consoles that the client cannot open, such as TLS-only ones. The window does not use clipboard sharing and resizing of the guest yet. Windows and Wayland guests were not tested.
+The external viewer remains available for consoles that the client cannot open, such as TLS-only ones. The window does not use clipboard sharing yet. Resizing was tested with Windows 11 and a VirtIO GPU, and not with Wayland guests.
 
 ### Start sequence
 
@@ -294,7 +311,7 @@ The guest uses a virtual adapter. Console access is SPICE or VNC. This is the de
 
 The GPU is dedicated to passthrough use. Veyron inventories the device, checks isolation, and adds the PCI functions to the domain. Veyron does not become a second runtime GPU-rebinding service. DynamicGPU is not required for this mode.
 
-**Checks.** Each check reports *Supported*, *Not verified*, *Requires configuration*, or *Unsupported*. These prevent an assignment: no active IOMMU, an IOMMU group with foreign devices (PCI bridges are allowed), a GPU that shows the host display, missing VFIO support, a GPU that another VM has, and a VM that is not powered off or already has host devices. Conflicts are searched on both libvirt connections; the one that is not in use is opened read-only. Reset support is never better than *Not verified*, because only a real guest can prove it.
+**Checks.** Each check reports *Supported*, *Not verified*, *Requires configuration*, or *Unsupported*. These prevent an assignment: no active IOMMU, an IOMMU group with foreign devices (PCI bridges are allowed), a GPU that shows the host display, missing VFIO support, a GPU that another VM has, and a VM that is not powered off or already has host devices, the same GPU included. Conflicts are searched on both libvirt connections; the one that is not in use is opened read-only. Reset support is never better than *Not verified*, because only a real guest can prove it.
 
 **Functions.** The display function and the functions that belong to it, such as audio and USB controllers, are assigned together. On Q35 they share one slot of a PCIe root port with `multifunction='on'`. A free port is reused before one is added.
 
@@ -304,13 +321,63 @@ The GPU is dedicated to passthrough use. Veyron inventories the device, checks i
 
 **Saved and working are different.** A saved assignment is a verified definition. It does not show that the guest driver accepts the GPU, that the GPU has a usable firmware image, or that it survives a guest restart. No physical GPU has been passed to a guest with Veyron so far.
 
-Clones, imports, and VMs made from templates do not inherit the GPU.
+Clones and VMs made from templates do not inherit the GPU. An import assigns an equal GPU of this computer again if every check passes (`veyron-core::gpu::restore`); see [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md#exported-and-imported-machines).
 
 ### Runtime switching
 
-The host has the GPU while the VM is off, and the guest has it while the VM runs. The definition is the same as for permanent passthrough, with `managed='no'`, and carries the note `dynamic-handoff`. A VM that already contains the GPU works too, and its definition is not changed. DynamicGPU owns the transition; Veyron keeps the start, the stop, and the proof of the result. Failures, recovery, and what has been verified are in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
+The host has the GPU while the VM is off, and the guest has it while the VM runs. The definition is the same as for permanent passthrough, with `managed='no'`, and carries the note `dynamic-handoff`. A VM that already contains exactly this GPU works too, also with the note `permanent-passthrough`, and its definition is not changed: `passthrough::starts_with_transfer` decides from the devices, the present drivers, and what DynamicGPU can move. DynamicGPU owns the transition; Veyron keeps the start, the stop, and the proof of the result. Failures, recovery, and what has been verified are in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 
-Runtime switching is never implied by permanent passthrough, and never enabled globally for every VM.
+A permanently assigned GPU that is bound to `vfio-pci` starts without DynamicGPU. Runtime switching always needs the reviewed **Start with GPU**, and is never enabled globally for every VM.
+
+## Files of system machines
+
+QEMU of `qemu:///system` runs as an account of its own (`libvirt-qemu` on Arch Linux). libvirt's DAC driver gives it the disks and ISOs of a machine while the machine runs, but never the folders above them, so a file in a home folder with the usual mode `0700` cannot be opened. `veyron-virt::file_access` closes that gap and changes no path:
+
+- **Account.** Its number and groups come from libvirt: the label of the machine, or the base label in the capabilities. Names are never guessed.
+- **Check.** Every folder on the way, through symbolic links too, and each file are judged by the kernel's rules for modes and access lists. Files are the disks, backing files, ISOs, firmware, kernels, ROMs, and files in extra QEMU options.
+- **Grant.** What stops the account gets one POSIX access list entry for it: `--x` on a folder (pass, not list), `r--` on an ISO or a file of a QEMU option. A mask that has to widen gives other entries nothing, because they are first reduced to what they really allowed. Modes for others, owners, and libvirt's settings are never changed.
+- **Who.** Objects of the user are changed by Veyron itself. Folders of root under `/run/media`, `/media`, `/mnt`, and `/srv` need an administrator: `pkexec` runs a fixed launcher, which opens each object once, compares device, inode, owner, and access list with the reviewed ones, writes only the access list, and undoes its part if anything fails. Everything else is refused with a reason: objects of other users, file systems without access lists, and private FUSE mounts.
+- **When.** Before a definition with a new ISO or disk is saved, and before every start. **Start with GPU** shows it in the review and does it before the transfer; if it fails, the GPU does not move.
+- **Withdrawal.** Each grant is recorded in `$XDG_STATE_HOME/veyron/file-access/grants.json` before it is made. When an ISO or disk is replaced or detached, or a machine is removed, Veyron reads the definitions of all system machines and withdraws what none of them needs. If a definition cannot be read, or an object is not the user's at that moment, the entry stays recorded for the next time.
+
+`qemu:///session` runs QEMU as the user, so none of this applies.
+
+## Firmware and Secure Boot
+
+**Discovery** (`veyron-virt/src/firmware.rs`). Firmware is found through the descriptions that distributions install for QEMU and libvirt (`firmware.json` of QEMU, in `~/.config/qemu/firmware`, `/etc/qemu/firmware`, and `/usr/share/qemu/firmware`, with the same rules for order and overriding). Used are x86-64 builds in raw format with a separate variable template, whose files exist. Well-known file names are the fallback. For an existing machine only builds with a template of the same size as its variables qualify.
+
+**Secure Boot is more than `secure='yes'`.** That attribute only protects the variables from the guest, together with SMM. Signatures are checked once a platform key is in the variables. Arch's `edk2-ovmf` has a build with Secure Boot, but one variable template without keys, and libvirt reports `enrolledKeys` as `no`. A machine with `secure='yes'` and this template is in setup mode. Veyron therefore shows the state from the variables (`varstore.rs`), and adds the keys itself: Microsoft's PK, KEK, and db certificates, unchanged from its `secureboot_objects` repository, in `assets/secure-boot`.
+
+**Existing variables are never written.** The file belongs to the account that QEMU runs as, with mode 0600, so in `qemu:///system` only libvirt can read it. Veyron reads and creates variable files through libvirt's storage API, which needs no password and no change of the folder:
+
+1. Read the present variables. libvirt only reads files that a storage pool lists, and a pool lists what was there when it was last read. The variables of a machine appear at its first start without the pool noticing, so Veyron refreshes the pool of the folder and looks again. A second pool for the same folder is not possible (*Storage source conflict*); a temporary one is used only for a folder without a pool.
+2. Add the keys to the copy in memory, and check that every other variable is still there.
+3. Create a new file with an unused name beside the old one, for the account that libvirt names for QEMU (the DAC label), with mode 0600. Read it back and compare.
+4. Save the definition with the new path, and check what libvirt stored. If it differs, the previous definition is restored.
+5. If anything fails, the new file is deleted again. Until step 4 the machine is unchanged.
+
+A new machine with Secure Boot gets its file the same way, from the template of the firmware with keys added. That template is kept in `$XDG_DATA_HOME/veyron/firmware` for libvirt to create the file again if it gets lost. Switching Secure Boot without enrolling only changes the loader. The path of the variables stays, and the check before saving refuses a definition where it does not.
+
+A definition whose firmware changes loses libvirt's own description of it (`firmware='efi'` and its features), which would contradict the new files. Variables that are not a plain file are refused.
+
+## Connectivity of guests
+
+`veyron-virt::network_health` checks the NAT and isolated networks of `qemu:///system` whenever they are listed. It only reads files that every user can read: the process of dnsmasq, the sockets on port 67, IP forwarding, the leases, and the configuration of UFW.
+
+- With its nftables backend, the default, libvirt keeps its rules in a table of its own. Accepting a packet there does not overrule a drop in another table, so a firewall that drops by default stops DHCP, DNS, and forwarding. With the iptables backend libvirt puts its rules first, and with firewalld it uses a zone.
+- The rules of UFW are read from `user.rules`, in their order, and compared with what guests need. A rule that forbids it is reported and never overruled. Files that cannot be read are not judged.
+- The repair adds up to three rules, limited to the bridge and the subnet from the definition of the network. The launcher runs through `pkexec`, takes only the bridge, subnet, gateway, and the kinds of rules, and takes its rules back if one of them fails. It changes no policy, and never switches UFW on or off.
+
+## Windows installation media
+
+`veyron_core::windows_media` decides whether Windows Setup can see the disk of a new machine. Windows has drivers for SATA and NVMe, but not for a VirtIO block device (`viostor`) or VirtIO SCSI (`vioscsi`).
+
+- A small ISO 9660 reader looks only at the header and the directories. Microsoft's discs are recognized by their publisher or label. A driver disc must contain the `inf`, `sys`, and `cat` file of the needed driver for the version of Windows, and be as long as its header says.
+- **VirtIO with a driver disc** is the faster choice, but the driver has to be loaded once in Setup. **SATA** needs nothing, but QEMU imitates a real controller. *Automatic* takes VirtIO if a usable disc is attached, and SATA otherwise, and the window says which and why.
+- `VmCreateRequest::validate` refuses a Windows installation to a disk without a driver, unless `accept_missing_drivers` is set. So no caller can create one unnoticed.
+- The driver disc is a second SATA drive with the alias `ua-veyron-drivers`, always behind the installation media, because the firmware starts only from the first drive. `startupPolicy='optional'` lets the machine start if the file is gone.
+- Both discs get access for QEMU's account in one step, as described in *Files of system machines*.
+- Nothing is downloaded. The window can open the download page in the browser.
 
 ## Veyron and DynamicGPU boundary
 
@@ -324,18 +391,19 @@ Runtime switching is never implied by permanent passthrough, and never enabled g
 | Detection, GPU roles, vendor implementations, compatibility | Shows them | Owns |
 | Licensing | GPL-3.0-or-later | MIT, separate project |
 | Source tree | This repository | Separate repository |
+| Distribution | Arch package `veyron` | Part of the `veyron` package (`/usr/bin/dynamicgpu`), built from a pinned release; also its own `dynamicgpu` package, as an alternative |
 
 Integration rules:
 
 - Veyron must function fully without DynamicGPU.
 - Veyron looks for DynamicGPU at startup by reading files only.
-- DynamicGPU is run only by the GPUs window, to show its state, and for VMs with runtime switching.
+- DynamicGPU is run only to show its state (GPUs window, System Check), for VMs with runtime switching, and to start a program with **Run on GPU**.
 - `veyron-ipc` is the only crate that speaks DynamicGPU’s interface.
 - Unknown scripts, unknown JSON values, and incomplete results are refused.
 - DynamicGPU's terminal interface is not used.
 - DynamicGPU is not linked into the Veyron binary.
 
-DynamicGPU today: transfer scripts that are physically verified on one computer (Intel + Intel iGPU + NVIDIA), and a program that detects the hardware, selects the GPU roles and a platform, host GPU, and switching implementation for Intel, AMD, and NVIDIA, and switches in its hardware test build. Its Rust switching modules have passed simulated tests only.
+DynamicGPU today: a program that detects the hardware, selects the GPU roles and a platform, host GPU, and switching implementation, and moves NVIDIA GPUs. Its AMD and Intel switching modules are experimental, and Veyron does not use them. According to DynamicGPU's own records, the program has completed two round trips between Linux and the VM side on one laptop (Intel Arrow Lake with its integrated GPU, NVIDIA RTX 5060 Laptop GPU), without a machine running in between.
 
 ## Guest display and console plan
 
@@ -356,7 +424,7 @@ New VMs default to:
 - chipset Q35
 - firmware UEFI
 - host CPU passthrough where appropriate
-- virtio storage and networking when the guest OS supports them
+- virtio storage and networking when the guest OS supports them; for Windows without a driver disc, SATA and an e1000 adapter
 - SPICE display
 - emulated GPU
 - NAT networking
@@ -397,25 +465,25 @@ Veyron is `GPL-3.0-or-later`. Slint is used under GNU GPLv3. DynamicGPU (MIT) re
 3. Connections: both `qemu:///session` and `qemu:///system`.
 4. Permanent passthrough is independent of DynamicGPU.
 5. Runtime switching is opt-in per VM.
-6. DynamicGPU stays separate. Veyron runs its scripts or its program and does not repeat their steps. The program runs through its non-interactive interface (`--json --authorize`); Veyron's review is the confirmation, and the JSON answer, not text, decides the result.
+6. DynamicGPU stays a separate program, shipped in Veyron's package but built from its own repository. Veyron runs its scripts or its program and does not repeat their steps. The program runs through its non-interactive interface (`--json --authorize`); Veyron's review is the confirmation, and the JSON answer, not text, decides the result.
 7. Default machine: Q35 + UEFI.
 8. Consoles: SPICE, VNC, and optional Looking Glass.
 
 ## Distribution
 
-Veyron is distributed as an Arch Linux package (`packaging/arch/PKGBUILD`), published on the AUR and optionally as a release `.pkg.tar.zst`. The package installs one binary, a desktop entry, AppStream metadata, and an icon under the application id `io.github.wessobesso.Veyron`, which the binary also sets as its Wayland app id. It installs no service, polkit rule, sudo rule, or setuid file: the GUI always runs as the logged-in user, and the only privileged step, a GPU transfer, goes through `pkexec` with a fixed launcher and a checksum-verified private copy of DynamicGPU. Configuration, state, and data stay in the XDG folders of the user, so upgrades and removal never touch them. A System Check (`veyron-virt::probe` and `veyron::diagnostics`) reports missing dependencies on the first start and names the Arch package or command that fixes each; it changes nothing. See [INSTALL.md](INSTALL.md) and [RELEASING.md](RELEASING.md).
+Veyron is distributed as an Arch Linux package (`packaging/arch/PKGBUILD`), published on the AUR and optionally as a release `.pkg.tar.zst`. The package installs one binary, a desktop entry, AppStream metadata, and an icon under the application id `io.github.wessobesso.Veyron`, which the binary also sets as its Wayland app id. It installs no service, polkit rule, sudo rule, or setuid file: the GUI always runs as the logged-in user, and only two steps are privileged, both through `pkexec` with a fixed launcher: a GPU transfer, with a checksum-verified private copy of DynamicGPU, and access of QEMU to the folder of a removable drive that belongs to root (see [Files of system machines](#files-of-system-machines)). Configuration, state, and data stay in the XDG folders of the user, so upgrades and removal never touch them. A System Check (`veyron-virt::probe` and `veyron::diagnostics`) reports missing dependencies on the first start and names the Arch package or command that fixes each; it changes nothing. See [INSTALL.md](INSTALL.md) and [RELEASING.md](RELEASING.md).
 
 ## Unresolved decisions
 
 1. Default libvirt URI on first launch: `qemu:///session` is the safer desktop default; `qemu:///system` is more convenient for passthrough.
 2. Copyright holder name for GPL notices and the About box.
 3. Whether Looking Glass is launched by Veyron or only documented as an external viewer.
-4. Whether a privileged helper will be needed for system libvirt or VFIO checks on the target distributions.
+4. Whether a privileged helper will be needed for VFIO checks on the target distributions.
 
 ## Remaining work
 
 1. **Live changes** — limited to verified VirtIO disk and user-mode NIC attachment. Live removal, USB, CPU, and memory changes are not available.
-2. **Console and guest integration** — connect clipboard sharing and guest resizing to the console window, and test them with Windows and Wayland guests. `veyron-virt` contains guest agent commands that change a guest; they stay unused until they have a reviewed workflow.
+2. **Console and guest integration** — connect clipboard sharing to the console window, and test it and resizing with Wayland guests. `veyron-virt` contains guest agent commands that change a guest; they stay unused until they have a reviewed workflow.
 3. **General usability** — address concrete gaps in VM workflows and operation feedback; retain unavailable states for unverified functionality.
 4. **GPU management** — a guest start with a permanently assigned physical GPU still has to be tested on suitable hardware.
-5. **DynamicGPU integration** — Veyron runs the scripts that transferred the physical GPU, and DynamicGPU's program for other hardware. The program's real read-only JSON and its switch refusals were read on real hardware, and Veyron's `pkexec` launcher was run for real against a normal build, which refused as designed. A full round trip with the transfer scripts, started and ended from Veyron, has been verified on the one tested computer. No switch by the program has been verified on real hardware, and no other hardware combination.
+5. **DynamicGPU integration** — Veyron switches with DynamicGPU 0.1.0's program. Round trips with a Windows 11 guest were verified on one computer; other hardware, and recovery from a failed switch, still have to be tried on real hardware.

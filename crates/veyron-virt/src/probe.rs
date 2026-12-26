@@ -153,16 +153,16 @@ fn in_group(group: &str, etc_group: &str) -> bool {
     current == gid || (count > 0 && groups[..count as usize].contains(&gid))
 }
 
-/// GPU switching asks for a password through polkit.
+/// GPU switching, and access to drives of root, ask for a password through polkit.
 fn pkexec_check() -> DiagnosticCheck {
     let found = Path::new("/usr/bin/pkexec").is_file();
     DiagnosticCheck::optional(
         "pkexec",
         found,
         if found {
-            "/usr/bin/pkexec asks for your confirmation before each GPU switch, in a dialog of your desktop's polkit agent.".to_string()
+            "/usr/bin/pkexec asks for your confirmation before each GPU switch, and before QEMU may enter a drive that belongs to the system, in a dialog of your desktop's polkit agent.".to_string()
         } else {
-            "/usr/bin/pkexec is missing. It is needed only for runtime GPU switching with DynamicGPU.".to_string()
+            "/usr/bin/pkexec is missing. It is needed only for runtime GPU switching with DynamicGPU, and for ISO images on some removable drives.".to_string()
         },
     )
 }
@@ -300,7 +300,16 @@ fn cpu_virt_check() -> DiagnosticCheck {
 
 fn ovmf_check() -> DiagnosticCheck {
     if let Some(loader) = discovered_ovmf_loader() {
-        DiagnosticCheck::optional("OVMF", true, loader.display().to_string())
+        let secure_boot = if crate::firmware::find_firmware(true, None).is_ok() {
+            "with"
+        } else {
+            "without"
+        };
+        DiagnosticCheck::optional(
+            "OVMF",
+            true,
+            format!("{}, {secure_boot} Secure Boot", loader.display()),
+        )
     } else {
         DiagnosticCheck::optional(
             "OVMF",

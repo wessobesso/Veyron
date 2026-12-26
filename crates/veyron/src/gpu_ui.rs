@@ -10,12 +10,12 @@ use veyron_core::gpu::device::{FunctionKind, GpuDevice, GpuInventory, GpuRole, I
 use veyron_core::gpu::handoff::{HandoffReview, OpenTransfer};
 use veyron_core::gpu::offload::{self, OffloadSituation};
 use veyron_core::gpu::passthrough::{
-    check_gpu, first_blocker, overall, AssignmentMode, Check, GpuChange, GpuReview, PciAssignments,
-    Support, VmPciAssignment,
+    can_be_switched, check_gpu, first_blocker, overall, starts_with_transfer, AssignmentMode,
+    Check, Departure, GpuChange, GpuReview, PciAssignments, Support, VmPciAssignment,
 };
 use veyron_core::integration::{
-    DynamicGpuAvailability, DynamicGpuSelection, OffloadAvailability, OffloadEnd, OffloadStarted,
-    OwnershipReport, RoleGpu, TransferDirection,
+    DynamicGpuAvailability, DynamicGpuSelection, ObservedGpuOwner, OffloadAvailability, OffloadEnd,
+    OffloadStarted, OwnershipReport, RoleGpu, TransferDirection,
 };
 use veyron_core::vm::{VmPowerState, VmSummary};
 use veyron_core::{AppRuntime, BackendReadiness};
@@ -43,9 +43,22 @@ struct Loaded {
     selection: Option<DynamicGpuSelection>,
     /// What DynamicGPU says about each GPU, in the order of the inventory.
     owners: Vec<Option<OwnershipReport>>,
+    /// The processes that DynamicGPU makes let go of each GPU, in the same
+    /// order. `None` for a GPU that it cannot move.
+    releases: Vec<Option<Vec<u32>>>,
     open: OpenTransfer,
     /// Whether DynamicGPU can start programs on its primary GPU.
     offload: OffloadAvailability,
+}
+
+impl Loaded {
+    /// How this GPU, by its place in the inventory, leaves the host.
+    fn departure(&self, index: usize) -> Departure<'_> {
+        match self.releases.get(index) {
+            Some(Some(releases)) => Departure::Switched { releases },
+            _ => Departure::AtBoot,
+        }
+    }
 }
 
 /// What the review dialog shows. Only this can be confirmed.
@@ -64,6 +77,8 @@ struct Watched {
     seen_running: bool,
 }
 
+/// The GPU came back without Veyron, for example with `dynamicgpu`.
+const RETURNED: &str = "Linux already has the GPU, and no transfer is open. Nothing was moved.";
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -285,6 +300,14 @@ impl GpuManagerWindow {
                             .ok()
                     })
                     .collect();
+                let releases = inventory
+                    .gpus
+                    .iter()
+                    .map(|gpu| {
+                        can_be_switched(&inventory, gpu, &dynamicgpu, selection.as_ref())
+                            .then(|| runtime.dynamic_gpu().releases(&gpu.passthrough_addresses()))
+                    })
+                    .collect();
                 Ok(Loaded {
                     uri,
                     inventory,
@@ -293,6 +316,7 @@ impl GpuManagerWindow {
                     dynamicgpu,
                     selection,
                     owners,
+                    releases,
                     open: runtime.open_transfer(),
                     offload,
                 })
@@ -354,7 +378,7 @@ impl GpuManagerWindow {
         self.review("Checking the assignment…", move |runtime| {
             runtime
                 .review_gpu_assignment(&veyron_core::ids::VmId::new(machine), &gpu, mode)
-                .map(Pending::Definition)
+                .map(|review| Some(Pending::Definition(review)))
         });
     }
 
@@ -365,7 +389,7 @@ impl GpuManagerWindow {
         self.review("Preparing the removal…", move |runtime| {
             runtime
                 .review_gpu_removal(&veyron_core::ids::VmId::new(machine))
-                .map(Pending::Definition)
+                .map(|review| Some(Pending::Definition(review)))
         });
     }
 
@@ -377,14 +401,20 @@ impl GpuManagerWindow {
             runtime.dynamic_gpu().probe();
             runtime
                 .review_gpu_start(&veyron_core::ids::VmId::new(machine))
-                .map(Pending::Transfer)
+                .map(|review| Some(Pending::Transfer(review)))
         });
     }
 
     fn review_return(&self) {
         self.review("Checking the return…", |runtime| {
             runtime.dynamic_gpu().probe();
-            runtime.review_gpu_return().map(Pending::Transfer)
+            // Reading the record also notices a return without Veyron.
+            if runtime.open_transfer() == OpenTransfer::None {
+                return Ok(None);
+            }
+            runtime
+                .review_gpu_return()
+                .map(|review| Some(Pending::Transfer(review)))
         });
     }
 
@@ -459,7 +489,7 @@ impl GpuManagerWindow {
     fn review(
         &self,
         status: &str,
-        read: impl FnOnce(&AppRuntime) -> veyron_core::error::Result<Pending> + Send + 'static,
+        read: impl FnOnce(&AppRuntime) -> veyron_core::error::Result<Option<Pending>> + Send + 'static,
     ) {
         let shown = self.state().loaded.as_ref().map(|load| load.uri.clone());
         let uri = (self.context)().uri;
@@ -477,7 +507,8 @@ impl GpuManagerWindow {
                     .map_err(|error| error_message(&error))
             },
             |manager, result| match result {
-                Ok(review) => {
+                Ok(None) => manager.load(RETURNED),
+                Ok(Some(review)) => {
                     manager.show_review(&review);
                     let mut state = manager.state();
                     state.status = if review.allowed() {
@@ -625,7 +656,11 @@ impl GpuManagerWindow {
         });
         self.run_transfer(&detail, uri, started, move |runtime, progress| {
             if to_guest {
-                runtime.start_with_gpu(&review, progress)
+                let message = runtime.start_with_gpu(&review, progress)?;
+                Ok(match runtime.guest_network_warning(&review.vm_id) {
+                    Some(warning) => format!("{message} {warning}"),
+                    None => message,
+                })
             } else {
                 runtime.return_gpu(progress)
             }
@@ -712,6 +747,29 @@ impl GpuManagerWindow {
         });
     }
 
+    /// Nothing is left to return for this machine.
+    fn returned_elsewhere(&self, machine: &veyron_core::ids::VmId) {
+        let busy = {
+            let mut state = self.state();
+            state.watch_busy = false;
+            if state
+                .watched
+                .as_ref()
+                .is_some_and(|watched| watched.machine == *machine)
+            {
+                state.watched = None;
+            }
+            state.busy
+        };
+        let visible = self
+            .window
+            .upgrade()
+            .is_some_and(|window| window.window().is_visible());
+        if visible && !busy {
+            self.load(RETURNED);
+        }
+    }
+
     /// Return the GPU once after the machine stopped.
     fn watch(&self) {
         let watched = {
@@ -732,7 +790,14 @@ impl GpuManagerWindow {
             let power = (runtime.hypervisor_uri().as_ref() == Some(&watched.connection))
                 .then(|| runtime.power_state(&watched.machine).ok())
                 .flatten();
+            // The user may have returned it in a terminal.
+            let returned = power == Some(VmPowerState::ShutOff)
+                && runtime.open_transfer() == OpenTransfer::None;
             let _ = slint::invoke_from_event_loop(move || {
+                if returned {
+                    manager.returned_elsewhere(&watched.machine);
+                    return;
+                }
                 let stopped = {
                     let mut state = manager.state();
                     state.watch_busy = false;
@@ -819,26 +884,38 @@ impl GpuManagerWindow {
             .position(|gpu| Some(&gpu.pci_address) == state.gpu.as_ref());
         window.set_connection_uri(loaded.uri.as_str().into());
         window.set_host_summary(host_summary(&loaded.inventory).into());
-        window.set_gpus(ModelRc::new(VecModel::from_iter(gpus.iter().map(|gpu| {
-            let row = gpu_row(&loaded.inventory, gpu, &loaded.assignments);
-            let display = match role_line(loaded.selection.as_ref(), &gpu.pci_address) {
-                Some(role) => format!("{role} · {}", row.display),
-                None => row.display,
-            };
-            GpuItem {
-                title: row.title.into(),
-                address: gpu.pci_address.to_string().into(),
-                summary: row.summary.into(),
-                display: display.into(),
-                assignment: row.assignment.into(),
-                status: row.status.into(),
-            }
-        }))));
+        window.set_gpus(ModelRc::new(VecModel::from_iter(
+            gpus.iter().enumerate().map(|(index, gpu)| {
+                let row = gpu_row(
+                    &loaded.inventory,
+                    gpu,
+                    &loaded.assignments,
+                    loaded.departure(index),
+                );
+                let display = match role_line(loaded.selection.as_ref(), &gpu.pci_address) {
+                    Some(role) => format!("{role} · {}", row.display),
+                    None => row.display,
+                };
+                GpuItem {
+                    title: row.title.into(),
+                    address: gpu.pci_address.to_string().into(),
+                    summary: row.summary.into(),
+                    display: display.into(),
+                    assignment: row.assignment.into(),
+                    status: row.status.into(),
+                }
+            }),
+        )));
         window.set_selected_gpu(index(selected));
-        if let Some(gpu) = selected.map(|index| &gpus[index]) {
-            let checks = check_gpu(&loaded.inventory, gpu, &loaded.assignments);
+        if let Some((position, gpu)) = selected.map(|index| (index, &gpus[index])) {
+            let departure = loaded.departure(position);
+            let checks = check_gpu(&loaded.inventory, gpu, &loaded.assignments, departure);
             window.set_gpu_checks(checks_model(&checks));
-            window.set_gpu_machines(entries(machine_entries(gpu, &loaded.assignments)));
+            window.set_gpu_machines(entries(machine_entries(
+                gpu,
+                &loaded.assignments,
+                departure,
+            )));
             window.set_gpu_functions(entries(function_entries(gpu)));
             window.set_gpu_details(entries(detail_entries(gpu)));
             window.set_runtime_details(entries(runtime_entries(
@@ -889,21 +966,19 @@ impl GpuManagerWindow {
                 .find(|item| item.vm_id == machine.id && item.connection == loaded.uri)
         });
         let offline = machine.is_some_and(|machine| machine.state == VmPowerState::ShutOff);
+        let actions = runtime_actions(
+            loaded,
+            selected.map(|index| &gpus[index]),
+            machine,
+            assignment,
+        );
         let removable = assignment.is_some_and(|item| item.saved_by_veyron);
         window.set_assign_enabled(machine.is_some() && selected.is_some());
         window.set_remove_enabled(offline && removable);
-        let usable = loaded.dynamicgpu.is_usable();
-        let switching = assignment.is_some_and(VmPciAssignment::is_switchable);
-        let away = matches!(
-            loaded.open,
-            OpenTransfer::WithGuest(_) | OpenTransfer::Attention(_)
-        );
-        window.set_runtime_visible(usable || switching || away);
-        window.set_runtime_assign_enabled(
-            usable && offline && assignment.is_none() && selected.is_some(),
-        );
-        window.set_runtime_start_enabled(offline && switching && usable && !away);
-        window.set_runtime_return_enabled(away);
+        window.set_runtime_visible(actions.visible);
+        window.set_runtime_assign_enabled(actions.assign);
+        window.set_runtime_start_enabled(actions.start);
+        window.set_runtime_return_enabled(actions.give_back);
         window.set_machine_hint(
             machine_hint(
                 machine,
@@ -911,6 +986,7 @@ impl GpuManagerWindow {
                 &loaded.uri,
                 loaded.machines.len(),
                 &loaded.dynamicgpu,
+                actions,
             )
             .into(),
         );
@@ -926,6 +1002,51 @@ impl Pending {
     }
 }
 
+/// The parts of runtime switching that are possible now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeActions {
+    visible: bool,
+    assign: bool,
+    start: bool,
+    give_back: bool,
+}
+
+fn runtime_actions(
+    loaded: &Loaded,
+    gpu: Option<&GpuDevice>,
+    machine: Option<&VmSummary>,
+    assignment: Option<&VmPciAssignment>,
+) -> RuntimeActions {
+    let usable = loaded.dynamicgpu.is_usable();
+    let offline = machine.is_some_and(|machine| machine.state == VmPowerState::ShutOff);
+    let switching = assignment.is_some_and(|assignment| {
+        starts_with_transfer(
+            &loaded.inventory,
+            assignment,
+            &loaded.dynamicgpu,
+            loaded.selection.as_ref(),
+        )
+    });
+    let away = matches!(
+        loaded.open,
+        OpenTransfer::WithGuest(_) | OpenTransfer::Attention(_)
+    );
+    // A machine that has exactly this GPU can be adopted without a new device.
+    let assignable = gpu.is_some_and(|gpu| {
+        assignment.is_none_or(|assignment| {
+            assignment.role != GpuRole::DynamicHandoff
+                && assignment.is_exactly(gpu)
+                && !assignment.devices.iter().any(|device| device.managed)
+        })
+    });
+    RuntimeActions {
+        visible: usable || switching || away,
+        assign: usable && offline && assignable && !away,
+        start: usable && offline && switching && !away,
+        give_back: away,
+    }
+}
+
 struct ReviewTexts {
     heading: String,
     summary: String,
@@ -937,6 +1058,15 @@ fn review_texts(review: &GpuReview) -> ReviewTexts {
     let name = &review.vm_name;
     let runtime = is_runtime(review);
     match (&review.gpu, &review.preview) {
+        (Some(gpu), Some(_)) if review.adopts() => ReviewTexts {
+            heading: format!("Use GPU {gpu} of {name} for runtime switching?"),
+            summary: format!(
+                "{name} already has this GPU. This only changes Veyron's note in the definition of {name} on {}, not the devices. Afterwards {name} always starts with Start with GPU.",
+                review.connection
+            ),
+            acknowledgement: format!("{name} may receive this GPU through DynamicGPU"),
+            confirm: "Save Assignment".into(),
+        },
         (Some(gpu), Some(_)) if runtime => ReviewTexts {
             heading: format!("Assign GPU {gpu} to {name} for runtime switching?"),
             summary: format!(
@@ -958,6 +1088,12 @@ fn review_texts(review: &GpuReview) -> ReviewTexts {
                 format!("I understand that {name} cannot start until the host is prepared")
             },
             confirm: "Save Assignment".into(),
+        },
+        (Some(gpu), None) if review.is_pointless() => ReviewTexts {
+            heading: format!("{name} already has GPU {gpu}"),
+            summary: "There is nothing to assign. Nothing was changed.".into(),
+            acknowledgement: String::new(),
+            confirm: String::new(),
         },
         (Some(gpu), None) => ReviewTexts {
             heading: format!("GPU {gpu} cannot be assigned to {name}"),
@@ -1060,6 +1196,12 @@ fn runtime_entries(
     entries.push((
         "Open transfer".into(),
         match open {
+            // Moved in a terminal, for example.
+            OpenTransfer::None
+                if owner.is_some_and(|owner| owner.owner == ObservedGpuOwner::Guest) =>
+            {
+                "None by Veyron, which did not move this GPU. Return it with dynamicgpu switch-to-host.".into()
+            }
             OpenTransfer::None => "None".into(),
             OpenTransfer::Running => "A transfer is running".into(),
             OpenTransfer::WithGuest(record) => {
@@ -1121,18 +1263,7 @@ fn selection_entries(selection: &DynamicGpuSelection, gpu: &GpuDevice) -> Vec<(S
             item.describe(),
         )
     }));
-    entries.push((
-        "DynamicGPU status".into(),
-        format!(
-            "{}{}",
-            selection.status.label(),
-            if selection.status.needs_trial() {
-                "; a switch runs as a supervised trial"
-            } else {
-                ""
-            }
-        ),
-    ));
+    entries.push(("DynamicGPU status".into(), selection.status.label().into()));
     entries.extend(
         selection
             .reasons
@@ -1331,6 +1462,9 @@ fn split_command(text: &str, home: Option<&str>) -> Result<Vec<String>, String> 
 fn saved_message(review: &GpuReview) -> String {
     let name = &review.vm_name;
     match &review.gpu {
+        Some(gpu) if review.adopts() => format!(
+            "{name} is set up for runtime switching with GPU {gpu}. Its devices were not changed. The host still has the GPU, and no transfer has been tested."
+        ),
         Some(gpu) if is_runtime(review) => format!(
             "GPU {gpu} is saved in the definition of {name} for runtime switching and was read back correctly. The host still has the GPU, and no transfer has been tested."
         ),
@@ -1352,7 +1486,12 @@ struct GpuRowText {
     status: String,
 }
 
-fn gpu_row(inventory: &GpuInventory, gpu: &GpuDevice, assignments: &PciAssignments) -> GpuRowText {
+fn gpu_row(
+    inventory: &GpuInventory,
+    gpu: &GpuDevice,
+    assignments: &PciAssignments,
+    departure: Departure,
+) -> GpuRowText {
     let users: Vec<&str> = assignments
         .machines
         .iter()
@@ -1386,7 +1525,7 @@ fn gpu_row(inventory: &GpuInventory, gpu: &GpuDevice, assignments: &PciAssignmen
         } else {
             format!("Assigned to {}", users.join(", "))
         },
-        status: overall(&check_gpu(inventory, gpu, assignments))
+        status: overall(&check_gpu(inventory, gpu, assignments, departure))
             .label()
             .into(),
     }
@@ -1436,7 +1575,11 @@ fn host_summary(inventory: &GpuInventory) -> String {
     text
 }
 
-fn machine_entries(gpu: &GpuDevice, assignments: &PciAssignments) -> Vec<(String, String)> {
+fn machine_entries(
+    gpu: &GpuDevice,
+    assignments: &PciAssignments,
+    departure: Departure,
+) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = assignments
         .machines
         .iter()
@@ -1444,7 +1587,11 @@ fn machine_entries(gpu: &GpuDevice, assignments: &PciAssignments) -> Vec<(String
         .map(|machine| {
             (
                 machine.vm_name.clone(),
-                format!("{}: {}", machine.connection, assignment_state(gpu, machine)),
+                format!(
+                    "{}: {}",
+                    machine.connection,
+                    assignment_state(gpu, machine, departure)
+                ),
             )
         })
         .collect();
@@ -1458,8 +1605,12 @@ fn machine_entries(gpu: &GpuDevice, assignments: &PciAssignments) -> Vec<(String
 }
 
 /// Say what is known. Veyron never sees whether the guest can use the GPU.
-fn assignment_state(gpu: &GpuDevice, machine: &VmPciAssignment) -> &'static str {
-    let running = matches!(machine.state, VmPowerState::Running | VmPowerState::Paused);
+fn assignment_state(
+    gpu: &GpuDevice,
+    machine: &VmPciAssignment,
+    departure: Departure,
+) -> &'static str {
+    let running = machine.state.is_active();
     if machine.role == GpuRole::DynamicHandoff {
         if running {
             "Runtime switching. The running machine has the GPU in its definition. Veyron does not know whether the guest can use it."
@@ -1474,6 +1625,8 @@ fn assignment_state(gpu: &GpuDevice, machine: &VmPciAssignment) -> &'static str 
         "Set up outside Veyron. The ordinary start is refused, because libvirt would take the GPU from the host. With DynamicGPU, Start with GPU transfers it first."
     } else if gpu.is_ready_for_passthrough() {
         "Saved. vfio-pci has the GPU, but passthrough is not tested."
+    } else if machine.is_exactly(gpu) && matches!(departure, Departure::Switched { .. }) {
+        "In the definition. The host has the GPU now, and Start with GPU moves it to the machine first."
     } else {
         "Saved. The host still owns the GPU, so the machine cannot start."
     }
@@ -1579,6 +1732,7 @@ fn machine_hint(
     uri: &str,
     count: usize,
     dynamicgpu: &DynamicGpuAvailability,
+    actions: RuntimeActions,
 ) -> String {
     let Some(machine) = machine else {
         return if count == 0 {
@@ -1604,6 +1758,9 @@ fn machine_hint(
         }
         Some(item) if item.saved_by_veyron && item.role == GpuRole::DynamicHandoff => format!(
             "{name} uses runtime switching. Start with GPU transfers the GPU and starts it."
+        ),
+        Some(item) if item.saved_by_veyron && actions.start => format!(
+            "{name} already has a GPU, and the host is using it. Start with GPU transfers it and starts {name}; the definition stays as it is."
         ),
         Some(item) if item.saved_by_veyron => {
             format!("{name} already has a GPU assignment, which can be removed.")
@@ -1726,6 +1883,196 @@ mod tests {
             role_line(Some(&selection), &address(2)),
             Some("Role not confirmed in DynamicGPU")
         );
+    }
+
+    /// A host whose second GPU DynamicGPU can move, and one machine with it.
+    fn loaded(driver: &str, usable: bool) -> Loaded {
+        use veyron_core::gpu::device::{FunctionKind, IommuState, PciFunction, VfioState};
+        use veyron_core::gpu::passthrough::AssignedPciDevice;
+        use veyron_core::integration::{DynamicGpuInfo, TransferEngine};
+
+        let addresses = [PciAddress::new(0, 2, 0, 0), PciAddress::new(0, 2, 0, 1)];
+        let function = |address: &PciAddress, kind| PciFunction {
+            address: address.clone(),
+            vendor_id: 0x10de,
+            device_id: 0x2d19,
+            kind,
+            name: "Device".into(),
+            driver: Some(driver.into()),
+            driver_override: None,
+            available_drivers: Vec::new(),
+            iommu_group: Some(12),
+            reset_methods: Vec::new(),
+            linked_to_gpu: false,
+        };
+        let gpu = GpuDevice {
+            pci_address: addresses[0].clone(),
+            vendor: "NVIDIA".into(),
+            product: "Test".into(),
+            current_driver: Some(driver.into()),
+            iommu_group: Some(12),
+            vendor_id: 0x10de,
+            device_id: 0x2d19,
+            integrated: false,
+            boot_display: false,
+            functions: vec![
+                function(&addresses[0], FunctionKind::Display),
+                function(&addresses[1], FunctionKind::Audio),
+            ],
+            group_neighbours: Vec::new(),
+            outputs: Vec::new(),
+            processes: Vec::new(),
+            started: Vec::new(),
+            device_nodes: Vec::new(),
+            capabilities: Vec::new(),
+        };
+        Loaded {
+            uri: "qemu:///system".into(),
+            inventory: GpuInventory {
+                iommu: IommuState::Active,
+                iommu_groups: 20,
+                vfio: VfioState::Loaded,
+                gpus: vec![gpu],
+                hidden_processes: 0,
+                simulated: false,
+            },
+            assignments: PciAssignments {
+                machines: vec![VmPciAssignment {
+                    vm_id: VmId::new("a"),
+                    vm_name: "guest".into(),
+                    connection: "qemu:///system".into(),
+                    state: VmPowerState::ShutOff,
+                    role: GpuRole::PermanentPassthrough,
+                    saved_by_veyron: true,
+                    devices: addresses
+                        .iter()
+                        .map(|address| AssignedPciDevice {
+                            address: address.clone(),
+                            in_definition: true,
+                            managed: false,
+                        })
+                        .collect(),
+                }],
+                unchecked: Vec::new(),
+            },
+            machines: vec![VmSummary {
+                id: VmId::new("a"),
+                name: "guest".into(),
+                state: VmPowerState::ShutOff,
+                reason: Default::default(),
+            }],
+            dynamicgpu: if usable {
+                DynamicGpuAvailability::Connected(DynamicGpuInfo {
+                    version: "0.1.0".into(),
+                    program: "test".into(),
+                    devices: addresses.to_vec(),
+                    simulated: false,
+                    engines: vec![TransferEngine::Program],
+                })
+            } else {
+                DynamicGpuAvailability::Absent {
+                    reason: "not installed".into(),
+                }
+            },
+            selection: None,
+            owners: vec![None],
+            releases: vec![usable.then(Vec::new)],
+            open: OpenTransfer::None,
+            offload: OffloadAvailability::Unavailable {
+                reason: String::new(),
+            },
+        }
+    }
+
+    fn actions(loaded: &Loaded) -> RuntimeActions {
+        runtime_actions(
+            loaded,
+            loaded.inventory.gpus.first(),
+            loaded.machines.first(),
+            loaded.assignments.machines.first(),
+        )
+    }
+
+    /// The buttons (assign, start, return).
+    fn buttons(loaded: &Loaded) -> (bool, bool, bool) {
+        let actions = actions(loaded);
+        (actions.assign, actions.start, actions.give_back)
+    }
+
+    #[test]
+    fn an_existing_assignment_can_start_with_its_gpu() {
+        let mut state = loaded("nvidia", true);
+        assert_eq!(buttons(&state), (true, true, false));
+        let hint = |state: &Loaded| {
+            machine_hint(
+                state.machines.first(),
+                state.assignments.machines.first(),
+                &state.uri,
+                1,
+                &state.dynamicgpu,
+                actions(state),
+            )
+        };
+        assert!(hint(&state).contains("Start with GPU"));
+        let row = |state: &Loaded| {
+            machine_entries(
+                &state.inventory.gpus[0],
+                &state.assignments,
+                state.departure(0),
+            )
+        };
+        assert!(row(&state)
+            .iter()
+            .any(|(_, value)| value.contains("Start with GPU")));
+
+        // Saved for runtime switching: nothing is left to assign.
+        state.assignments.machines[0].role = GpuRole::DynamicHandoff;
+        assert_eq!(buttons(&state), (false, true, false));
+
+        // A running machine.
+        state.machines[0].state = VmPowerState::Running;
+        assert_eq!(buttons(&state), (false, false, false));
+
+        // Without DynamicGPU, and with the GPU bound at boot.
+        let absent = loaded("nvidia", false);
+        assert_eq!(buttons(&absent), (false, false, false));
+        assert!(!hint(&absent).contains("Start with GPU"));
+        assert!(row(&absent)
+            .iter()
+            .any(|(_, value)| value.contains("cannot start")));
+        assert!(!buttons(&loaded("vfio-pci", true)).1);
+
+        // Managed by libvirt: not adopted. Without a GPU: assignable.
+        let mut managed = loaded("nvidia", true);
+        for device in &mut managed.assignments.machines[0].devices {
+            device.managed = true;
+        }
+        assert!(!buttons(&managed).0);
+        let mut empty = loaded("nvidia", true);
+        empty.assignments.machines.clear();
+        assert_eq!(buttons(&empty), (true, false, false));
+    }
+
+    #[test]
+    fn the_gpu_can_return_only_while_it_is_away() {
+        use veyron_core::gpu::journal::{TransferRecord, TransferStage};
+        let mut state = loaded("vfio-pci", true);
+        assert!(!buttons(&state).2);
+        let record = TransferRecord {
+            operation: "test".into(),
+            boot: "boot".into(),
+            vm_id: "a".into(),
+            vm_name: "guest".into(),
+            connection: "qemu:///system".into(),
+            gpu: "0000:02:00.0".into(),
+            functions: Vec::new(),
+            stage: TransferStage::WithGuest,
+            detail: String::new(),
+        };
+        state.open = OpenTransfer::WithGuest(record.clone());
+        assert_eq!(buttons(&state), (false, false, true));
+        state.open = OpenTransfer::Attention(record);
+        assert_eq!(buttons(&state), (false, false, true));
     }
 
     fn review(steps: &[&str]) -> GpuReview {

@@ -1,7 +1,8 @@
 //! libvirt connection privilege explanations.
 //!
 //! Veyron never elevates privileges, invokes `sudo`, or silently retries a
-//! failed connection with a more privileged URI.
+//! failed connection with a more privileged URI. The two operations that ask an
+//! administrator, a GPU transfer and access to a drive, are separate.
 
 /// Privilege model of a libvirt connection URI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

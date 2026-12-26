@@ -14,7 +14,7 @@ pub fn render_domain_xml(
     nvram_path: Option<&str>,
     disk_path: &str,
     disk_format: DiskFormat,
-    iso_path: Option<&str>,
+    media: OpticalMedia<'_>,
     session: bool,
 ) -> String {
     let machine = match config.chipset {
@@ -56,7 +56,7 @@ pub fn render_domain_xml(
         ));
     }
     if config.boot_order.is_empty() {
-        if iso_path.is_some() {
+        if media.installation.is_some() {
             xml.push_str("    <boot dev='cdrom'/>\n");
         }
         xml.push_str("    <boot dev='hd'/>\n");
@@ -83,6 +83,12 @@ pub fn render_domain_xml(
     xml.push_str("  <on_poweroff>destroy</on_poweroff>\n");
     xml.push_str("  <on_reboot>restart</on_reboot>\n");
     xml.push_str("  <on_crash>destroy</on_crash>\n");
+    // A guest that sleeps stands still, looks broken, and may not wake with a
+    // passed-through GPU. The host decides about sleep.
+    xml.push_str(&format!(
+        "  {}\n",
+        crate::settings_xml::guest_sleep_xml(false)
+    ));
     xml.push_str("  <devices>\n");
     xml.push_str("    <emulator>/usr/bin/qemu-system-x86_64</emulator>\n");
     let (disk_target, disk_bus, disk_controller) = disk_target_for(config);
@@ -97,15 +103,23 @@ pub fn render_domain_xml(
     if let Some(controller) = disk_controller.as_deref() {
         xml.push_str(controller);
     }
-    if let Some(iso_path) = iso_path {
+    // The names continue after a SATA or SCSI disk. Of several drives, the
+    // firmware starts only from the first, so the drivers come second.
+    let mut names = ["sda", "sdb", "sdc"]
+        .into_iter()
+        .filter(|name| *name != disk_target);
+    if let Some(path) = media.installation {
         xml.push_str(&disk_xml(
-            iso_path,
+            path,
             DiskFormat::Iso,
             "cdrom",
-            "sda",
+            names.next().unwrap_or("sdb"),
             "sata",
             true,
         ));
+    }
+    if let Some(path) = media.drivers {
+        xml.push_str(&driver_drive_xml(path, names.next().unwrap_or("sdc")));
     }
     match config.usb {
         UsbController::None => {}
@@ -122,6 +136,8 @@ pub fn render_domain_xml(
             xml.push_str("    <graphics type='spice' autoport='yes' listen='127.0.0.1'>\n");
             xml.push_str("      <listen type='address' address='127.0.0.1'/>\n");
             xml.push_str("    </graphics>\n");
+            // Without it, the size of the console never reaches the guest.
+            xml.push_str("    <channel type='spicevmc'>\n      <target type='virtio' name='com.redhat.spice.0'/>\n    </channel>\n");
         }
         DisplayChannel::Vnc => {
             xml.push_str("    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'>\n");
@@ -156,9 +172,10 @@ pub fn render_domain_xml(
         ));
     }
     if config.tpm {
-        let model = match config.chipset {
-            Chipset::Q35 => "tpm-crb",
-            Chipset::I440fx => "tpm-tis",
+        // Only UEFI knows the CRB interface.
+        let model = match (config.chipset, config.firmware) {
+            (Chipset::Q35, FirmwareKind::Uefi | FirmwareKind::UefiSecureBoot) => "tpm-crb",
+            _ => "tpm-tis",
         };
         xml.push_str(&format!(
             "    <tpm model='{model}'>\n      <backend type='emulator' version='2.0'/>\n    </tpm>\n"
@@ -168,6 +185,26 @@ pub fn render_domain_xml(
     xml.push_str("  </devices>\n");
     xml.push_str("</domain>\n");
     xml
+}
+
+/// The discs in the drives of a new machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpticalMedia<'a> {
+    pub installation: Option<&'a str>,
+    /// The VirtIO drivers for Windows.
+    pub drivers: Option<&'a str>,
+}
+
+/// Marks the drive for the drivers in a definition.
+pub(crate) const DRIVER_DRIVE: &str = "ua-veyron-drivers";
+
+/// A machine starts without the disc if the file is gone. After the
+/// installation nothing depends on it.
+pub(crate) fn driver_drive_xml(path: &str, target: &str) -> String {
+    format!(
+        "    <disk type='file' device='cdrom'>\n      <driver name='qemu' type='raw'/>\n      <source file='{}' startupPolicy='optional'/>\n      <target dev='{target}' bus='sata'/>\n      <readonly/>\n      <alias name='{DRIVER_DRIVE}'/>\n    </disk>\n",
+        escape(path)
+    )
 }
 
 fn disk_target_for(config: &VmConfig) -> (String, String, Option<String>) {
@@ -308,7 +345,10 @@ mod tests {
             None,
             "/tmp/demo.qcow2",
             DiskFormat::Qcow2,
-            Some("/tmp/install.iso"),
+            OpticalMedia {
+                installation: Some("/tmp/install.iso"),
+                drivers: None,
+            },
             true,
         );
         assert!(xml.contains("<name>demo</name>"));
@@ -338,7 +378,7 @@ mod tests {
             None,
             "/tmp/gpu.qcow2",
             DiskFormat::Qcow2,
-            None,
+            OpticalMedia::default(),
             false,
         );
         assert!(xml.contains("permanent-passthrough"));
@@ -346,5 +386,140 @@ mod tests {
         assert!(xml.contains("binding='deferred'"));
         assert!(!xml.contains("<hostdev"));
         assert!(xml.contains("network='default'"));
+    }
+
+    #[test]
+    fn a_tpm_uses_an_interface_that_the_firmware_knows() {
+        let mut config = VmConfig::new(VmId::new("11111111-1111-1111-1111-111111111111"), "demo");
+        config.tpm = true;
+        let mut render = |firmware| {
+            config.firmware = firmware;
+            render_domain_xml(
+                &config,
+                None,
+                None,
+                "/d.qcow2",
+                DiskFormat::Qcow2,
+                OpticalMedia::default(),
+                true,
+            )
+        };
+        assert!(render(FirmwareKind::UefiSecureBoot).contains("<tpm model='tpm-crb'>"));
+        let bios = render(FirmwareKind::Bios);
+        assert!(bios.contains("<tpm model='tpm-tis'>"));
+        assert!(!bios.contains("<loader") && !bios.contains("<nvram") && !bios.contains("<smm"));
+    }
+
+    #[test]
+    fn windows_gets_both_discs_beside_any_disk() {
+        use veyron_core::vm::config::DiskConfig;
+        for (bus, names) in [
+            (StorageControllerKind::Virtio, ["vda", "sda", "sdb"]),
+            (StorageControllerKind::Sata, ["sda", "sdb", "sdc"]),
+            (StorageControllerKind::Scsi, ["sda", "sdb", "sdc"]),
+        ] {
+            let mut config = VmConfig::new(VmId::new("11111111-1111-1111-1111-111111111111"), "w");
+            config.disks = vec![DiskConfig {
+                path: String::new(),
+                format: DiskFormat::Qcow2,
+                controller: bus,
+                bootable: true,
+                readonly: false,
+            }];
+            let xml = render_domain_xml(
+                &config,
+                None,
+                None,
+                "/d.qcow2",
+                DiskFormat::Qcow2,
+                OpticalMedia {
+                    installation: Some("/home/me/Downloads/Windows & more.iso"),
+                    drivers: Some("/usr/share/virtio-win/virtio-win.iso"),
+                },
+                false,
+            );
+            let place = |part: &str| xml.find(part).unwrap_or_else(|| panic!("{part}: {xml}"));
+            let order = [
+                "/d.qcow2",
+                "Windows &amp; more.iso",
+                "/usr/share/virtio-win/virtio-win.iso",
+            ];
+            assert!(order.map(place).is_sorted());
+            for (file, name) in order.iter().zip(names) {
+                let after = &xml[place(file)..];
+                assert!(after[..after.find("</disk>").unwrap()].contains(&format!("dev='{name}'")));
+            }
+            assert_eq!(
+                xml.contains("model='virtio-scsi'"),
+                bus == StorageControllerKind::Scsi
+            );
+        }
+    }
+
+    #[test]
+    fn a_system_machine_uses_the_default_network_of_libvirt() {
+        let mut config = VmConfig::new(VmId::new("11111111-1111-1111-1111-111111111111"), "net");
+        let mut interface = |attachment, model, session| {
+            config.networks = vec![NetworkConfig {
+                attachment,
+                model,
+                bridge: None,
+                mac_address: None,
+            }];
+            let xml = render_domain_xml(
+                &config,
+                None,
+                None,
+                "/d.qcow2",
+                DiskFormat::Qcow2,
+                OpticalMedia::default(),
+                session,
+            );
+            let start = xml.find("<interface").unwrap();
+            let end = xml.find("</interface>").unwrap();
+            xml[start..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        // No bridge or address of one computer, and libvirt chooses the MAC.
+        assert_eq!(
+            interface(NetworkAttachment::Nat, NetworkModel::Virtio, false),
+            "<interface type='network'> <source network='default'/> <model type='virtio'/>"
+        );
+        assert_eq!(
+            interface(NetworkAttachment::Nat, NetworkModel::E1000, false),
+            "<interface type='network'> <source network='default'/> <model type='e1000'/>"
+        );
+        assert_eq!(
+            interface(NetworkAttachment::Nat, NetworkModel::Virtio, true),
+            "<interface type='user'> <model type='virtio'/>"
+        );
+    }
+
+    #[test]
+    fn a_spice_console_has_the_channel_of_its_agent() {
+        let mut config = VmConfig::new(VmId::new("11111111-1111-1111-1111-111111111111"), "agent");
+        for (display, channels) in [
+            (DisplayChannel::Spice, 1),
+            (DisplayChannel::Vnc, 0),
+            (DisplayChannel::None, 0),
+        ] {
+            config.display = display;
+            let xml = render_domain_xml(
+                &config,
+                None,
+                None,
+                "/d.qcow2",
+                DiskFormat::Qcow2,
+                OpticalMedia::default(),
+                false,
+            );
+            assert_eq!(xml.matches("com.redhat.spice.0").count(), channels);
+            assert_eq!(
+                crate::guest_xml::parse_guest_integration(&xml).spice_agent_channel,
+                channels == 1
+            );
+        }
     }
 }

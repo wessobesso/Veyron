@@ -21,6 +21,7 @@ const ABSENT: [sys::virErrorNumber; 5] = [
 
 thread_local! {
     static ABSENCE_IS_FINE: Cell<bool> = const { Cell::new(false) };
+    static QUIET: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static PRINTED: Cell<usize> = const { Cell::new(0) };
 }
@@ -39,6 +40,15 @@ pub fn if_absent<T>(lookup: impl FnOnce() -> T) -> T {
     lookup()
 }
 
+/// Ask whether a connection still works. A broken one is an ordinary answer.
+pub fn quietly<T>(question: impl FnOnce() -> T) -> T {
+    install();
+    let before = QUIET.replace(true);
+    let answer = question();
+    QUIET.set(before);
+    answer
+}
+
 fn install() {
     static INSTALLED: Once = Once::new();
     // SAFETY: the handler is a function without any data of its own.
@@ -49,6 +59,9 @@ unsafe extern "C" fn handle(_data: *mut c_void, error: sys::virErrorPtr) {
     // SAFETY: libvirt passes an error that is valid during this call, or null.
     let code = unsafe { error.as_ref() }.map(|error| error.code as sys::virErrorNumber);
     if ABSENCE_IS_FINE.get() && code.is_some_and(|code| ABSENT.contains(&code)) {
+        return;
+    }
+    if QUIET.get() {
         return;
     }
     #[cfg(test)]

@@ -1542,6 +1542,12 @@ mod tests {
         assert_eq!(key_payload(0x1c, false), [0x9c, 0, 0, 0]);
         assert_eq!(key_payload(0xe048, true), [0xe0, 0x48, 0, 0]);
         assert_eq!(key_payload(0xe048, false), [0xe0, 0xc8, 0, 0]);
+        // F1 to F12 are single bytes.
+        for scancode in (0x3b..=0x44).chain(0x57..=0x58) {
+            let code = scancode as u8;
+            assert_eq!(key_payload(scancode, true), [code, 0, 0, 0]);
+            assert_eq!(key_payload(scancode, false), [code | 0x80, 0, 0, 0]);
+        }
         assert_eq!(
             mouse_position_payload(258, 3, 4),
             [2, 1, 0, 0, 3, 0, 0, 0, 4, 0, 0]

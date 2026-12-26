@@ -219,7 +219,8 @@ impl AgentLink {
         if !self.peer_has(CAP_MONITORS_CONFIG) {
             return;
         }
-        let Some((width, height)) = self.desktop_size.take() else {
+        // Kept for an agent that starts again, such as after signing in.
+        let Some((width, height)) = self.desktop_size else {
             return;
         };
         let mut data = Vec::with_capacity(28);
@@ -382,6 +383,15 @@ mod tests {
         assert_eq!(
             sent[1],
             (MONITORS_CONFIG, words(&[1, 0, 720, 1280, 32, 0, 0]))
+        );
+        // The guest was restarted, or somebody signed in.
+        link.disconnect();
+        link.connect(None);
+        drain(&mut link);
+        link.receive(&message(ANNOUNCE_CAPABILITIES, &words(&[0, AGENT_CAPS])));
+        assert_eq!(
+            drain(&mut link),
+            vec![(MONITORS_CONFIG, words(&[1, 0, 720, 1280, 32, 0, 0]))]
         );
     }
 }

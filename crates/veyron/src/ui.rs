@@ -14,7 +14,7 @@ use crate::clone_form::{
     kind_from_index as clone_kind_from_index, linked_supported, suggested_name,
 };
 use crate::console_ui::{Consoles, Machine};
-use crate::file_dialog::{browse, Pick};
+use crate::file_dialog::{browse, open_page, Pick};
 use crate::gpu_ui::GpuManagerWindow;
 use crate::network::{
     attachment_from_index, mode_from_index, mode_index, model_from_index, network_details,
@@ -810,9 +810,17 @@ fn run_windows(runtime: AppRuntime, step: &mut &'static str) -> Result<(), slint
         },
     );
 
+    let machine_watch = watch_machines(
+        &window,
+        &preferences,
+        settings.as_weak(),
+        Arc::clone(&state),
+    );
+
     *step = "running the event loop";
     slint::run_event_loop()?;
     drop(quit_signal_timer);
+    drop(machine_watch);
     window.hide()?;
     Ok(())
 }
@@ -1398,6 +1406,10 @@ fn bind_main_window(
                     let mut state = lock_state(&state);
                     if !state.create_busy {
                         state.create_draft = CreateDraft::default();
+                        // Only looks at installed files.
+                        if let Ok(host) = state.runtime.host_hardware_capabilities() {
+                            state.settings_hardware = Some(host);
+                        }
                         state.create_step = 0;
                         state.create_status.clear();
                         state.create_error.clear();
@@ -1612,6 +1624,86 @@ fn bind_create_window(
                 sync_draft_from_window(&create, &state);
                 refresh_create(&create, &lock_state(&state));
             }
+        }
+    });
+
+    create.on_os_changed({
+        let state = Arc::clone(&state);
+        let create_weak = create_weak.clone();
+        move || {
+            if let Some(create) = create_weak.upgrade() {
+                sync_draft_from_window(&create, &state);
+                {
+                    let mut state = lock_state(&state);
+                    let host = state.settings_hardware.clone();
+                    state.create_draft.apply_os_defaults(host.as_ref());
+                    state.create_draft.check_media(CreateDraft::find_drivers);
+                }
+                refresh_create(&create, &lock_state(&state));
+            }
+        }
+    });
+
+    let browse_disc = |pick: Pick, choose: fn(&mut CreateDraft, String)| {
+        let state = Arc::clone(&state);
+        let create_weak = create_weak.clone();
+        move || {
+            let state = Arc::clone(&state);
+            let create_weak = create_weak.clone();
+            if let Some(create) = create_weak.upgrade() {
+                sync_draft_from_window(&create, &state);
+            }
+            browse(pick, move |picked| {
+                let Some(create) = create_weak.upgrade() else {
+                    return;
+                };
+                sync_draft_from_window(&create, &state);
+                {
+                    let mut ui = lock_state(&state);
+                    match picked {
+                        Ok(Some(path)) => {
+                            choose(&mut ui.create_draft, path);
+                            ui.create_draft.check_media(CreateDraft::find_drivers);
+                            ui.create_error.clear();
+                        }
+                        Ok(None) => return,
+                        Err(error) => ui.create_error = error,
+                    }
+                }
+                refresh_create(&create, &lock_state(&state));
+            });
+        }
+    };
+    create.on_browse_iso(browse_disc(Pick::Iso, |draft, path| {
+        draft.iso_path = path;
+        draft.use_iso = true;
+    }));
+    create.on_browse_drivers(browse_disc(Pick::DriverIso, |draft, path| {
+        draft.driver_iso = path;
+        draft.use_drivers = true;
+    }));
+    create.on_search_drivers({
+        let state = Arc::clone(&state);
+        let create_weak = create_weak.clone();
+        move || {
+            if let Some(create) = create_weak.upgrade() {
+                sync_draft_from_window(&create, &state);
+                lock_state(&state)
+                    .create_draft
+                    .search_drivers(CreateDraft::find_drivers);
+                refresh_create(&create, &lock_state(&state));
+            }
+        }
+    });
+    create.on_open_driver_page({
+        let create_weak = create_weak.clone();
+        move || {
+            let create_weak = create_weak.clone();
+            open_page(veyron_core::windows_media::DOWNLOAD_PAGE, move |error| {
+                if let Some(create) = create_weak.upgrade() {
+                    create.set_error_text(error.into());
+                }
+            });
         }
     });
 
@@ -1850,6 +1942,21 @@ fn bind_settings_window(
         }
     });
 
+    settings.on_secure_boot_toggled({
+        let state = Arc::clone(&state);
+        let settings_weak = settings.as_weak();
+        move || {
+            if let Some(settings) = settings_weak.upgrade() {
+                sync_settings_from_window(&settings, &state);
+                if let Some(draft) = lock_state(&state).settings_draft.as_mut() {
+                    draft.secure_boot_toggled();
+                }
+                refresh_settings_review(&state);
+                refresh_settings(&settings, &lock_state(&state));
+            }
+        }
+    });
+
     settings.on_draft_changed({
         let state = Arc::clone(&state);
         let settings_weak = settings_weak.clone();
@@ -1859,6 +1966,88 @@ fn bind_settings_window(
                 refresh_settings_review(&state);
                 refresh_settings(&settings, &lock_state(&state));
             }
+        }
+    });
+
+    let browse_disc = |pick: Pick, choose: fn(&mut SettingsDraft, String)| {
+        let state = Arc::clone(&state);
+        let settings_weak = settings.as_weak();
+        move || {
+            let state = Arc::clone(&state);
+            let settings_weak = settings_weak.clone();
+            // The window can show another machine when the dialog closes.
+            let id = |ui: &UiState| {
+                ui.settings_draft
+                    .as_ref()
+                    .map(|draft| draft.original.id.clone())
+            };
+            let machine = id(&lock_state(&state));
+            browse(pick, move |picked| {
+                let Some(settings) = settings_weak.upgrade() else {
+                    return;
+                };
+                if machine.is_none() || id(&lock_state(&state)) != machine {
+                    return;
+                }
+                sync_settings_from_window(&settings, &state);
+                let mut failed = None;
+                match picked {
+                    Ok(Some(path)) => {
+                        if let Some(draft) = lock_state(&state).settings_draft.as_mut() {
+                            choose(draft, path);
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(error) => failed = Some(error),
+                }
+                refresh_settings_review(&state);
+                if let Some(error) = failed {
+                    lock_state(&state).settings_error = error;
+                }
+                refresh_settings(&settings, &lock_state(&state));
+            });
+        }
+    };
+    settings.on_browse_iso(browse_disc(Pick::Iso, |draft, path| draft.iso_path = path));
+    settings.on_browse_drivers(browse_disc(Pick::DriverIso, |draft, path| {
+        draft.driver_iso = path;
+    }));
+    let change_drivers = |change: fn(&mut SettingsDraft) -> Option<&'static str>| {
+        let state = Arc::clone(&state);
+        let settings_weak = settings.as_weak();
+        move || {
+            let Some(settings) = settings_weak.upgrade() else {
+                return;
+            };
+            sync_settings_from_window(&settings, &state);
+            let failed = lock_state(&state).settings_draft.as_mut().and_then(change);
+            refresh_settings_review(&state);
+            if let Some(error) = failed {
+                lock_state(&state).settings_error = error.into();
+            }
+            refresh_settings(&settings, &lock_state(&state));
+        }
+    };
+    settings.on_search_drivers(change_drivers(|draft| match draft.find_drivers() {
+        Some(path) => {
+            draft.driver_iso = path;
+            None
+        }
+        None => Some("No driver disc was found on this computer. Download virtio-win.iso, or select the file with Browse."),
+    }));
+    settings.on_detach_drivers(change_drivers(|draft| {
+        draft.driver_iso.clear();
+        None
+    }));
+    settings.on_open_driver_page({
+        let settings_weak = settings.as_weak();
+        move || {
+            let settings_weak = settings_weak.clone();
+            open_page(veyron_core::windows_media::DOWNLOAD_PAGE, move |error| {
+                if let Some(settings) = settings_weak.upgrade() {
+                    settings.set_error_text(error.into());
+                }
+            });
         }
     });
 
@@ -2626,6 +2815,81 @@ fn request_details(
     });
 }
 
+/// Notice what happens to machines without Veyron: a guest that goes to sleep,
+/// or QEMU that stops one. This only reads. It works while the window is
+/// minimized, and no console has to be open.
+fn watch_machines(
+    window: &AppWindow,
+    preferences: &PreferencesWindow,
+    settings: slint::Weak<SettingsWindow>,
+    state: Arc<Mutex<UiState>>,
+) -> slint::Timer {
+    let window = window.as_weak();
+    let preferences = preferences.as_weak();
+    let seen = Arc::new(Mutex::new(crate::vm_watch::Seen::default()));
+    let reading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        crate::vm_watch::INTERVAL,
+        move || {
+            use std::sync::atomic::Ordering::SeqCst;
+            let (runtime, uri) = {
+                let ui = lock_state(&state);
+                if ui.preview {
+                    return;
+                }
+                (Arc::clone(&ui.runtime), ui.connection.uri().to_string())
+            };
+            if reading.swap(true, SeqCst) {
+                return;
+            }
+            let (window, preferences) = (window.clone(), preferences.clone());
+            let (state, settings) = (Arc::clone(&state), settings.clone());
+            let (seen, reading) = (Arc::clone(&seen), Arc::clone(&reading));
+            std::thread::spawn(move || {
+                // Never connects by itself; that is for the user to ask.
+                let machines = (runtime.hypervisor_uri().as_deref() == Some(uri.as_str()))
+                    .then(|| runtime.refresh_inventory().ok())
+                    .flatten();
+                reading.store(false, SeqCst);
+                let Some(machines) = machines else {
+                    return;
+                };
+                let changes = crate::state_lock::lock(&seen).update(&uri, &machines);
+                for change in &changes {
+                    crate::app_log::write(&change.line());
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    let outdated = {
+                        let ui = lock_state(&state);
+                        for change in changes.iter().filter(|change| change.needs_attention()) {
+                            ui.activity.fail(&change.name, &change.message());
+                        }
+                        !ui.busy
+                            && !ui.lifecycle_busy
+                            && ui.connection.uri() == uri
+                            && ui.inventory != machines
+                    };
+                    if let (true, Some(window), Some(preferences)) =
+                        (outdated, window.upgrade(), preferences.upgrade())
+                    {
+                        request_inventory(
+                            &window,
+                            &preferences,
+                            settings,
+                            slint::Weak::default(),
+                            state,
+                            uri,
+                        );
+                    }
+                });
+            });
+        },
+    );
+    timer
+}
+
 fn connect_and_list(runtime: &AppRuntime, uri: &str) -> Result<Vec<VmSummary>, String> {
     runtime
         .connect_hypervisor(uri)
@@ -3085,11 +3349,17 @@ fn sync_draft_from_window(create: &CreateWindow, state: &Arc<Mutex<UiState>>) {
     state.create_draft.description = create.get_description().to_string();
     state.create_draft.use_iso = create.get_use_iso();
     state.create_draft.iso_path = create.get_iso_path().to_string();
+    state.create_draft.use_drivers = create.get_use_drivers();
+    state.create_draft.driver_iso = create.get_driver_iso().to_string();
+    state.create_draft.accept_missing_drivers = create.get_accept_missing_drivers();
+    state.create_draft.disk_bus_index = create.get_disk_bus_index();
     state.create_draft.vcpus = create.get_vcpus();
     state.create_draft.memory_mib = create.get_memory_mib();
     state.create_draft.disk_gib = create.get_disk_gib();
     state.create_draft.disk_format_index = create.get_disk_format_index();
     state.create_draft.firmware_index = create.get_firmware_index();
+    state.create_draft.secure_boot = create.get_secure_boot();
+    state.create_draft.tpm = create.get_tpm_enabled();
     state.create_draft.chipset_index = create.get_chipset_index();
     state.create_draft.network_index = create.get_network_index();
     state.create_draft.bridge = create.get_bridge_name().to_string();
@@ -3097,6 +3367,9 @@ fn sync_draft_from_window(create: &CreateWindow, state: &Arc<Mutex<UiState>>) {
     state.create_draft.audio = create.get_audio_enabled();
     state.create_draft.assign_gpu = create.get_assign_gpu();
     state.create_draft.confirmed = create.get_confirmed();
+    let host = state.settings_hardware.clone();
+    state.create_draft.drop_unsupported(host.as_ref());
+    state.create_draft.check_media(CreateDraft::find_drivers);
 }
 
 fn refresh_create(create: &CreateWindow, state: &UiState) {
@@ -3109,11 +3382,27 @@ fn refresh_create(create: &CreateWindow, state: &UiState) {
     create.set_description(state.create_draft.description.as_str().into());
     create.set_use_iso(state.create_draft.use_iso);
     create.set_iso_path(state.create_draft.iso_path.as_str().into());
+    create.set_windows_guest(state.create_draft.is_windows());
+    create.set_use_drivers(state.create_draft.use_drivers);
+    create.set_driver_iso(state.create_draft.driver_iso.as_str().into());
+    create.set_drivers_status(state.create_draft.drivers_status().into());
+    create.set_disk_bus_index(state.create_draft.disk_bus_index);
+    create.set_disk_bus_status(state.create_draft.disk_bus_status().into());
+    create.set_missing_drivers(!state.create_draft.missing_driver_warning().is_empty());
+    create.set_accept_missing_drivers(state.create_draft.accept_missing_drivers);
+    create.set_can_create(state.create_draft.can_create());
     create.set_vcpus(state.create_draft.vcpus);
     create.set_memory_mib(state.create_draft.memory_mib);
     create.set_disk_gib(state.create_draft.disk_gib);
     create.set_disk_format_index(state.create_draft.disk_format_index);
     create.set_firmware_index(state.create_draft.firmware_index);
+    let host = state.settings_hardware.as_ref();
+    create.set_secure_boot(state.create_draft.secure_boot);
+    create.set_secure_boot_available(state.create_draft.secure_boot_unavailable(host).is_none());
+    create.set_secure_boot_status(state.create_draft.secure_boot_status(host).into());
+    create.set_tpm_enabled(state.create_draft.tpm);
+    create.set_tpm_available(crate::wizard::tpm_available(host));
+    create.set_windows_11_status(state.create_draft.windows_11_status().into());
     create.set_chipset_index(state.create_draft.chipset_index);
     create.set_network_index(state.create_draft.network_index);
     create.set_bridge_name(state.create_draft.bridge.as_str().into());
@@ -3173,6 +3462,7 @@ fn request_create(
     let state_for_ui = Arc::clone(&state);
     let settings_weak = settings_weak;
     let assign_gpu = lock_state(&state).create_draft.assign_gpu;
+    let setup_hint = lock_state(&state).create_draft.setup_hint();
 
     std::thread::spawn(move || {
         let result = runtime
@@ -3182,9 +3472,16 @@ fn request_create(
                 (
                     outcome.summary.id.as_str().to_string(),
                     format!(
-                        "Created {} as a powered-off virtual machine. Disk: {}",
-                        outcome.summary.name, outcome.disk_path
-                    ),
+                        "Created {} as a powered-off virtual machine. Disk: {}. {} {setup_hint}",
+                        outcome.summary.name,
+                        outcome.disk_path,
+                        runtime
+                            .guest_network_warning(&outcome.summary.id)
+                            .unwrap_or_default()
+                    )
+                    .replace("  ", " ")
+                    .trim_end()
+                    .to_string(),
                 )
             })
             .map_err(|error| crate::session::error_message(&error));
@@ -3573,7 +3870,7 @@ fn request_lifecycle(
                 operation.succeed(&message);
                 Ok(message)
             }
-            Ok(Outcome::Unanswered(message)) => {
+            Ok(Outcome::Warned(message)) => {
                 operation.warn(&message);
                 Ok(message)
             }
@@ -3624,8 +3921,9 @@ fn request_lifecycle(
 
 enum Outcome {
     Done(String),
-    /// The guest was asked to shut down and has not done so yet.
-    Unanswered(String),
+    /// Done as far as Veyron can, with something the user should know: the
+    /// guest has not shut down yet, or will have no network.
+    Warned(String),
 }
 
 fn run_lifecycle(
@@ -3660,19 +3958,43 @@ fn run_lifecycle(
                 Err(error) => return Err(error_message(&error)),
             }
         }
-        return Ok(Outcome::Unanswered(format!(
+        return Ok(Outcome::Warned(format!(
             "Shutdown requested for {name}. The guest is still running; force stop was not used."
         )));
     }
 
-    let state = runtime
+    let mut state = runtime
         .power_state(&vm_id)
         .map_err(|error| error_message(&error))?;
-    Ok(Outcome::Done(format!(
+    if op == LifecycleOp::Resume {
+        // A wake-up takes a moment, and may fail only after it began.
+        for _ in 0..10 {
+            if state == VmPowerState::Running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            state = runtime
+                .power_state(&vm_id)
+                .map_err(|error| error_message(&error))?;
+        }
+        if state != VmPowerState::Running {
+            return Ok(Outcome::Warned(format!(
+                "{name} was asked to continue, but is {}.",
+                crate::session::power_state_label(state).to_lowercase()
+            )));
+        }
+    }
+    let message = format!(
         "{} is now {}.",
         name,
         crate::session::power_state_label(state)
-    )))
+    );
+    if op == LifecycleOp::Start {
+        if let Some(warning) = runtime.guest_network_warning(&vm_id) {
+            return Ok(Outcome::Warned(format!("{message} {warning}")));
+        }
+    }
+    Ok(Outcome::Done(message))
 }
 
 /// Show the console of the selected machine. The main window stays usable.
@@ -3960,12 +4282,16 @@ fn sync_settings_from_window(settings: &SettingsWindow, state: &Arc<Mutex<UiStat
         draft.sata_controller = settings.get_sata_controller();
         draft.chipset_index = settings.get_chipset_index();
         draft.firmware_index = settings.get_firmware_index();
+        draft.secure_boot = settings.get_secure_boot();
+        draft.enroll_keys = settings.get_enroll_keys();
+        draft.drop_unsupported();
         draft.boot1_index = settings.get_boot1_index();
         draft.boot2_index = settings.get_boot2_index();
         draft.display_index = settings.get_display_index();
         draft.video_index = settings.get_video_index();
         draft.disk_bus_index = settings.get_disk_bus_index();
         draft.iso_path = settings.get_iso_path().to_string();
+        draft.driver_iso = settings.get_driver_iso().to_string();
         draft.audio_enabled = settings.get_audio_enabled();
         draft.audio_index = settings.get_audio_index();
         draft.network_attachment_index = settings.get_network_attachment_index();
@@ -3994,6 +4320,7 @@ fn sync_settings_from_window(settings: &SettingsWindow, state: &Arc<Mutex<UiStat
         draft.watchdog_index = settings.get_watchdog_index();
         draft.watchdog_action_index = settings.get_watchdog_action_index();
         draft.rng_enabled = settings.get_rng_enabled();
+        draft.guest_sleep = settings.get_guest_sleep();
         draft.on_poweroff = settings.get_on_poweroff().to_string();
         draft.on_reboot = settings.get_on_reboot().to_string();
         draft.on_crash = settings.get_on_crash().to_string();
@@ -4026,6 +4353,7 @@ fn refresh_settings_review(state: &Arc<Mutex<UiState>>) {
             return;
         }
     };
+    let media = draft.original.storage.validate_new_media(&edited.storage);
     match draft.original.review_against(&edited) {
         review if review.changes.is_empty() => {
             ui.settings_review = vec![("Changes".into(), "No settings changes.".into())];
@@ -4042,7 +4370,7 @@ fn refresh_settings_review(state: &Arc<Mutex<UiState>>) {
                     )
                 })
                 .collect();
-            if let Err(error) = edited.validate() {
+            if let Err(error) = edited.validate().and(media) {
                 ui.settings_error = error_message(&error);
             } else {
                 ui.settings_error.clear();
@@ -4089,8 +4417,15 @@ fn refresh_settings(window: &SettingsWindow, state: &UiState) {
     window.set_chipset_index(draft.chipset_index);
     window.set_firmware_index(draft.firmware_index);
     window.set_firmware_status(
-        firmware_status(draft.firmware_index, state.settings_hardware.as_ref()).into(),
+        firmware_status(draft.firmware(), state.settings_hardware.as_ref()).into(),
     );
+    let host = state.settings_hardware.as_ref();
+    window.set_secure_boot(draft.secure_boot);
+    window.set_secure_boot_available(draft.secure_boot_unavailable(host).is_none());
+    window.set_secure_boot_status(draft.secure_boot_status(host).into());
+    window.set_keys_can_be_added(draft.keys_can_be_added());
+    window.set_enroll_keys(draft.enroll_keys);
+    window.set_firmware_notes(draft.firmware_notes().into());
     window.set_hardware_notes(hardware_notes(state.settings_hardware.as_ref()).into());
     window.set_boot1_index(draft.boot1_index);
     window.set_boot2_index(draft.boot2_index);
@@ -4098,6 +4433,8 @@ fn refresh_settings(window: &SettingsWindow, state: &UiState) {
     window.set_video_index(draft.video_index);
     window.set_disk_bus_index(draft.disk_bus_index);
     window.set_iso_path(draft.iso_path.as_str().into());
+    window.set_driver_iso(draft.driver_iso.as_str().into());
+    window.set_drivers_status(draft.drivers_status().into());
     window.set_audio_enabled(draft.audio_enabled);
     window.set_audio_index(draft.audio_index);
     window.set_network_attachment_index(draft.network_attachment_index);
@@ -4132,6 +4469,7 @@ fn refresh_settings(window: &SettingsWindow, state: &UiState) {
     window.set_watchdog_index(draft.watchdog_index);
     window.set_watchdog_action_index(draft.watchdog_action_index);
     window.set_rng_enabled(draft.rng_enabled);
+    window.set_guest_sleep(draft.guest_sleep);
     window.set_on_poweroff(draft.on_poweroff.as_str().into());
     window.set_on_reboot(draft.on_reboot.as_str().into());
     window.set_on_crash(draft.on_crash.as_str().into());
@@ -5224,6 +5562,39 @@ fn bind_network_window(
             );
         }
     });
+    network.on_repair_network({
+        let state = Arc::clone(&state);
+        let window_weak = window_weak.clone();
+        let preferences_weak = preferences_weak.clone();
+        let network_weak = network_weak.clone();
+        move || {
+            let Some(name) = selected_network(&lock_state(&state))
+                .filter(|network| !network.health.missing_rules.is_empty())
+                .map(|network| network.name.clone())
+            else {
+                return;
+            };
+            run_network_mutation(
+                &window_weak,
+                &preferences_weak,
+                &network_weak,
+                Arc::clone(&state),
+                "Adding the missing firewall rules…",
+                move |runtime, _| {
+                    let network = runtime
+                        .repair_network(&name)
+                        .map_err(|error| error_message(&error))?;
+                    if network.health.is_good() {
+                        Ok(format!(
+                            "The firewall now lets guests of {name} through. A running guest gets its address within a few minutes, or at once if you disconnect and reconnect its network."
+                        ))
+                    } else {
+                        Err(network.health.summary())
+                    }
+                },
+            );
+        }
+    });
     network.on_stop_network({
         let state = Arc::clone(&state);
         let window_weak = window_weak.clone();
@@ -6057,6 +6428,9 @@ fn refresh_network(window: &NetworkWindow, state: &UiState) {
     window.set_live_nic_attach_available(running_machine(state).is_some());
     window.set_network_entries(detail_model(network_entries(&state.networks)));
     window.set_network_details(detail_model(network_details(selected_network(state))));
+    window.set_firewall_blocks(
+        selected_network(state).is_some_and(|network| !network.health.missing_rules.is_empty()),
+    );
     window.set_nic_entries(detail_model(nic_entries(Some(
         &veyron_core::network::VmNicInventory {
             id: VmId::new(state.selected_id.clone().unwrap_or_default()),

@@ -36,19 +36,20 @@ impl HostHardwareCapabilities {
 
     pub fn firmware_status(&self, firmware: FirmwareKind) -> String {
         match firmware {
-            FirmwareKind::Bios => "BIOS firmware does not use OVMF variable files.".into(),
+            FirmwareKind::Bios => "Legacy BIOS. The machine has no UEFI variables.".into(),
             FirmwareKind::Uefi => {
                 if self.uefi_available() {
                     format_firmware(self.firmware.iter().find(|item| !item.secure_boot))
                 } else {
-                    "UEFI firmware was not found. Install OVMF.".into()
+                    "UEFI firmware was not found. Install the package edk2-ovmf.".into()
                 }
             }
             FirmwareKind::UefiSecureBoot => {
                 if self.secure_boot_available() {
                     format_firmware(self.firmware.iter().find(|item| item.secure_boot))
                 } else {
-                    "Secure Boot firmware was not found. Install OVMF with secboot images.".into()
+                    "UEFI firmware with Secure Boot was not found. Install the package edk2-ovmf."
+                        .into()
                 }
             }
         }
@@ -57,10 +58,9 @@ impl HostHardwareCapabilities {
 
 fn format_firmware(config: Option<&FirmwareConfig>) -> String {
     match config {
-        Some(item) if item.available => format!(
-            "{} available: loader {}, variables {}",
-            item.name, item.loader, item.vars_template
-        ),
+        Some(item) if item.available => {
+            format!("Firmware for a new or changed machine: {}", item.loader)
+        }
         _ => "Firmware files were not found.".into(),
     }
 }
@@ -233,12 +233,13 @@ pub fn validate_firmware_choice(
             FirmwareKind::Bios => {}
             FirmwareKind::Uefi if !capabilities.uefi_available() => {
                 return Err(Error::InvalidConfig(
-                    "UEFI firmware was not found. Install OVMF.".into(),
+                    "UEFI firmware was not found. Install the package edk2-ovmf.".into(),
                 ));
             }
             FirmwareKind::UefiSecureBoot if !capabilities.secure_boot_available() => {
                 return Err(Error::InvalidConfig(
-                    "Secure Boot firmware was not found. Install OVMF with secboot images.".into(),
+                    "UEFI firmware with Secure Boot was not found. Install the package edk2-ovmf."
+                        .into(),
                 ));
             }
             _ => {}

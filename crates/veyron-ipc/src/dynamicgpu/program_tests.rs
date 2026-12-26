@@ -169,8 +169,8 @@ fn what_dynamicgpu_detected_and_selected_is_known() {
     assert!(selection.roles_confirmed && selection.can_switch);
 }
 
-/// Each part is chosen by its own vendor, and every mix but two NVIDIA GPUs
-/// can make a round trip.
+/// Each part is chosen by its own vendor. An NVIDIA GPU makes a round trip
+/// beside every other host GPU; AMD and Intel GPUs are never moved.
 #[test]
 fn every_mix_of_vendors_is_handled() {
     for cpu in ["intel", "amd"] {
@@ -208,6 +208,21 @@ fn every_mix_of_vendors_is_handled() {
                     );
                     continue;
                 }
+                if primary != "nvidia" {
+                    assert_eq!(selection.status, SelectionStatus::Experimental, "{mix}");
+                    let preflight = fake.preflight(ToGuest);
+                    assert_eq!(preflight.token, None, "{mix}");
+                    assert!(
+                        failed(&preflight)
+                            .iter()
+                            .any(|check| check.title == "Verification"
+                                && check.detail.contains("not supported")),
+                        "{mix}: {:?}",
+                        preflight.checks
+                    );
+                    assert_eq!(fake.written("arguments"), "", "{mix}");
+                    continue;
+                }
                 for direction in [ToGuest, ToHost] {
                     let (end, steps) = fake.run(direction);
                     assert!(
@@ -232,8 +247,10 @@ fn every_mix_of_vendors_is_handled() {
     }
 }
 
+/// The released DynamicGPU supports NVIDIA GPUs on computers that nobody has
+/// verified. Veyron says so, and never asks for a trial.
 #[test]
-fn unverified_hardware_runs_only_as_a_trial() {
+fn an_unverified_computer_is_a_warning_and_not_a_trial() {
     let fake = Fake::new("unverified");
     fake.client.probe();
     let preflight = fake.preflight(ToGuest);
@@ -243,40 +260,28 @@ fn unverified_hardware_runs_only_as_a_trial() {
         .find(|check| check.title == "Verification")
         .unwrap();
     assert_eq!(verification.result, PreflightResult::Warning);
-    assert!(verification.detail.contains("supervised trial"));
-    assert!(preflight
-        .token
-        .as_deref()
-        .unwrap()
-        .ends_with(":trial:0000:e2:00.0"));
-    let (end, _) = fake.run(ToGuest);
-    assert!(matches!(end, TransferEnd::Completed { .. }), "{end:?}");
-    assert_eq!(
-        fake.written("arguments"),
-        "switch-to-vm --json --authorize switch-to-vm:0000:e2:00.0 --trial"
+    assert!(
+        verification.detail.contains("save your work"),
+        "{}",
+        verification.detail
     );
-    // The return needs no trial, as in DynamicGPU.
-    fake.run(ToHost);
-    assert_eq!(
-        fake.written("arguments"),
-        "switch-to-host --json --authorize switch-to-host:0000:e2:00.0"
-    );
-
-    let fake = Fake::new("");
-    fake.run(ToGuest);
-    assert_eq!(
-        fake.written("arguments"),
-        "switch-to-vm --json --authorize switch-to-vm:0000:e2:00.0"
-    );
+    for (direction, command) in [(ToGuest, "switch-to-vm"), (ToHost, "switch-to-host")] {
+        let (end, _) = fake.run(direction);
+        assert!(matches!(end, TransferEnd::Completed { .. }), "{end:?}");
+        assert_eq!(
+            fake.written("arguments"),
+            format!("{command} --json --authorize {command}:0000:e2:00.0")
+        );
+    }
 }
 
 #[test]
-fn a_normal_build_only_checks() {
-    let fake = Fake::new("normal-build");
+fn a_build_from_before_the_release_only_answers_questions() {
+    let fake = Fake::new("earlier-build");
     let found = fake.client.probe();
     assert_eq!(found.label(), "cannot be used");
     assert!(
-        found.describe().contains("hardware test build"),
+        found.describe().contains("DynamicGPU 0.1.0 or newer"),
         "{}",
         found.describe()
     );
@@ -302,7 +307,7 @@ fn anything_that_blocks_the_switch_is_shown_first() {
     // Veyron sends the user to DynamicGPU's own first launch, and never to the
     // former `roles confirm` step.
     assert!(
-        roles.detail.contains("sudo ./dynamicgpu"),
+        roles.detail.contains("application menu") && roles.detail.contains("run dynamicgpu"),
         "{}",
         roles.detail
     );
@@ -557,12 +562,12 @@ fn a_slow_switch_is_never_ended_and_keeps_the_lock() {
     assert!(matches!(end, TransferEnd::StillRunning { .. }), "{end:?}");
     let journal = fake.journal();
     assert!(journal.is_locked().unwrap());
-    assert_eq!(fake.written("lock"), "held");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while journal.is_locked().unwrap() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert_eq!(fake.written("lock"), "held");
     assert_eq!(fake.written("position"), "vm");
 }
 
@@ -618,7 +623,60 @@ fn the_owner_comes_from_dynamicgpu_status() {
     );
 }
 
-/// The scripts move the GPU they name. A GPU returns with the engine that
+/// DynamicGPU says why each process has the GPU open. Only the reasons that its
+/// switch handles by itself count, and only for its own primary GPU.
+#[test]
+fn only_what_dynamicgpu_releases_is_released() {
+    let users = r#"[
+        {"pid": 1654, "name": "wireplumber", "nodes": ["/dev/snd/controlC0"], "holder": "sound", "unit": null},
+        {"pid": 900, "name": "nvidia-powerd", "nodes": ["/dev/nvidia0"], "holder": "service", "unit": "nvidia-powerd.service"},
+        {"pid": 7, "name": "game", "nodes": ["/dev/nvidia0"], "holder": "program", "unit": null},
+        {"pid": 8, "name": "kwin_wayland", "nodes": ["/dev/dri/card1"], "holder": "desktop", "unit": null},
+        {"pid": 9, "name": "new", "nodes": [], "holder": "something new", "unit": null},
+        {"pid": 10, "name": "old", "nodes": []}
+    ]"#;
+    let fake = Fake::with("", &[("SIMULATION_USERS", users)]);
+    fake.client.probe();
+    let devices = request(ToGuest).devices;
+    assert_eq!(fake.client.releases(&devices), [1654, 900]);
+    assert!(fake
+        .client
+        .releases(&[PciAddress::new(0, 0, 2, 0)])
+        .is_empty());
+
+    // A build that cannot switch releases nothing.
+    let old = Fake::with("earlier-build", &[("SIMULATION_USERS", users)]);
+    old.client.probe();
+    assert!(old.client.releases(&devices).is_empty());
+}
+
+/// The owner alone is not enough while DynamicGPU has something unfinished.
+#[test]
+fn an_unfinished_switch_makes_the_owner_unsettled() {
+    let fake = Fake::new("");
+    fake.client.probe();
+    let devices = request(ToHost).devices;
+    let report = || fake.client.ownership(&devices).unwrap();
+    assert_eq!(report().owner, ObservedGpuOwner::Host);
+    assert_eq!(report().unsettled, None);
+    fs::create_dir_all(fake.folder.join("state")).unwrap();
+    let record = |position: &str| {
+        fs::write(fake.folder.join("state/position"), position).unwrap();
+    };
+    for settled in ["host", "vm"] {
+        record(settled);
+        assert_eq!(report().unsettled, None, "{settled}");
+    }
+    for position in ["moving", "needs_attention", "reboot_required"] {
+        record(position);
+        assert!(report().unsettled.is_some(), "{position}");
+    }
+    let busy = Fake::new("busy");
+    busy.client.probe();
+    assert!(busy.client.ownership(&devices).unwrap().unsettled.is_some());
+}
+
+/// The program moves the GPU if it can. A GPU returns with the engine that
 /// moved it: DynamicGPU's record shows whether that was the program.
 #[test]
 fn the_engine_follows_the_gpu() {
@@ -640,14 +698,26 @@ fn the_engine_follows_the_gpu() {
     };
     assert_eq!(
         info.engines,
-        [TransferEngine::Scripts, TransferEngine::Program]
+        [TransferEngine::Program, TransferEngine::Scripts]
     );
     let token = |direction| fake.preflight(direction).token.unwrap_or_default();
-    assert!(token(ToGuest).starts_with("scripts:"));
-    // The scripts moved it, as far as DynamicGPU's record knows.
-    assert!(token(ToHost).starts_with("scripts:"));
-    // The program moved it.
+    // The released program is preferred, also for the GPU that they name.
+    assert!(token(ToGuest).starts_with("program:"));
+    // Linux has it, whether the program never moved it or has returned it. The
+    // scripts are not asked to return it as well.
     fs::create_dir_all(fake.folder.join("state")).unwrap();
+    for position in ["", "host"] {
+        fs::write(fake.folder.join("state/position"), position).unwrap();
+        let preflight = fake.preflight(ToHost);
+        assert_eq!(preflight.token, None, "{position}");
+        assert!(failed(&preflight)[0].detail.contains("nothing to return"));
+    }
+    // The scripts moved it: DynamicGPU's record does not say so, the drivers do.
+    let scripts_moved = fake.folder.join("state/moved-by-scripts");
+    fs::write(&scripts_moved, "").unwrap();
+    assert!(token(ToHost).starts_with("scripts:"));
+    fs::remove_file(&scripts_moved).unwrap();
+    // The program moved it.
     fs::write(fake.folder.join("state/position"), "vm\n").unwrap();
     assert!(token(ToHost).starts_with("program:"));
     assert_eq!(token(ToGuest), "", "already on the VM side");
@@ -1027,7 +1097,7 @@ impl Fake {
                 let _ = sender.send(end);
             }),
         );
-        let end = receiver.recv_timeout(Duration::from_secs(10)).ok();
+        let end = receiver.recv_timeout(Duration::from_secs(30)).ok();
         (result, end)
     }
 
@@ -1228,7 +1298,7 @@ fn the_output_of_a_program_is_kept_per_program() {
 }
 
 /// On real hardware, with the real DynamicGPU, while Linux has the primary
-/// GPU: `VEYRON_REAL_DYNAMICGPU=<DynamicGPU folder> cargo test -p veyron-ipc
+/// GPU: `VEYRON_REAL_DYNAMICGPU=<DynamicGPU folder or program> cargo test -p veyron-ipc
 /// -- --ignored real_dynamicgpu`. Starts `vulkaninfo --summary` and
 /// `glxinfo -B` through Veyron's own launch code and checks that they ran on
 /// the NVIDIA GPU; nothing is switched.

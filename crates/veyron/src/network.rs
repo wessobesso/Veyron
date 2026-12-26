@@ -15,7 +15,12 @@ pub fn network_entries(networks: &[VirtualNetworkSummary]) -> Vec<(String, Strin
                     network.state.label()
                 ),
                 format!(
-                    "{} · {} · {}",
+                    "{}{} · {} · {}",
+                    if network.health.is_good() {
+                        ""
+                    } else {
+                        "Problem found · "
+                    },
                     network.ipv4_summary(),
                     if network.bridge.is_empty() {
                         "no bridge".into()
@@ -37,6 +42,7 @@ pub fn network_details(network: Option<&VirtualNetworkSummary>) -> Vec<(String, 
         ("Name".into(), network.name.clone()),
         ("UUID".into(), network.uuid.clone()),
         ("State".into(), network.state.label().into()),
+        ("Guest connectivity".into(), network.health.summary()),
         ("Mode".into(), network.mode.label().into()),
         (
             "Forwarding".into(),

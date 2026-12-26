@@ -4,6 +4,7 @@ use veyron_core::guest::{
 use veyron_core::hardware::{
     parse_cpu_pins, parse_numa_cells, ClockTimerSettings, HostHardwareCapabilities, TpmSettings,
 };
+use veyron_core::secure_boot::{self, SecureBootKeys};
 use veyron_core::usb::{AssignedUsbDevice, HostUsbDevice};
 use veyron_core::vm::config::{
     BootDevice, Chipset, DisplayChannel, FirmwareKind, NetworkAttachment, NetworkModel,
@@ -11,6 +12,9 @@ use veyron_core::vm::config::{
 };
 use veyron_core::vm::settings::{NetworkInterfaceSettings, VmSettings};
 use veyron_core::vm::VmPowerState;
+use veyron_core::windows_media::{
+    self, find_driver_disc, is_windows_disc, DriverDisc, StorageDriver, WindowsRelease,
+};
 
 #[derive(Debug, Clone)]
 pub struct SettingsDraft {
@@ -31,13 +35,17 @@ pub struct SettingsDraft {
     pub scsi_controller: bool,
     pub sata_controller: bool,
     pub chipset_index: i32,
+    /// 0 is legacy BIOS, 1 is UEFI.
     pub firmware_index: i32,
+    pub secure_boot: bool,
+    pub enroll_keys: bool,
     pub boot1_index: i32,
     pub boot2_index: i32,
     pub display_index: i32,
     pub video_index: i32,
     pub disk_bus_index: i32,
     pub iso_path: String,
+    pub driver_iso: String,
     pub audio_enabled: bool,
     pub audio_index: i32,
     pub network_attachment_index: i32,
@@ -68,6 +76,7 @@ pub struct SettingsDraft {
     pub watchdog_index: i32,
     pub watchdog_action_index: i32,
     pub rng_enabled: bool,
+    pub guest_sleep: bool,
     pub on_poweroff: String,
     pub on_reboot: String,
     pub on_crash: String,
@@ -112,9 +121,10 @@ impl SettingsDraft {
             },
             firmware_index: match settings.system.firmware {
                 FirmwareKind::Bios => 0,
-                FirmwareKind::Uefi => 1,
-                FirmwareKind::UefiSecureBoot => 2,
+                FirmwareKind::Uefi | FirmwareKind::UefiSecureBoot => 1,
             },
+            secure_boot: settings.system.firmware == FirmwareKind::UefiSecureBoot,
+            enroll_keys: false,
             boot1_index: boot_index(settings.system.boot_order.first().copied()),
             boot2_index: boot2_index(settings.system.boot_order.get(1).copied()),
             display_index: match settings.display.channel {
@@ -125,6 +135,7 @@ impl SettingsDraft {
             video_index,
             disk_bus_index,
             iso_path: settings.storage.iso_path.clone(),
+            driver_iso: settings.storage.driver_iso_path.clone(),
             audio_enabled: settings.audio.enabled,
             audio_index: if settings.audio.backend == "none" {
                 1
@@ -173,6 +184,7 @@ impl SettingsDraft {
             watchdog_index: watchdog_index(&settings.advanced.watchdog.model),
             watchdog_action_index: watchdog_action_index(&settings.advanced.watchdog.action),
             rng_enabled: settings.advanced.rng,
+            guest_sleep: settings.advanced.guest_sleep,
             on_poweroff: settings.advanced.on_poweroff.clone(),
             on_reboot: settings.advanced.on_reboot.clone(),
             on_crash: settings.advanced.on_crash.clone(),
@@ -219,11 +231,8 @@ impl SettingsDraft {
         } else {
             Chipset::Q35
         };
-        settings.system.firmware = match self.firmware_index {
-            1 => FirmwareKind::Uefi,
-            2 => FirmwareKind::UefiSecureBoot,
-            _ => FirmwareKind::Bios,
-        };
+        settings.system.firmware = self.firmware();
+        settings.system.enroll_secure_boot_keys = self.enroll_keys && self.keys_can_be_added();
         settings.system.boot_order = boot_order_from_draft(
             self.boot1_index,
             self.boot2_index,
@@ -240,6 +249,7 @@ impl SettingsDraft {
             disk.bus = bus_from_index(self.disk_bus_index);
         }
         settings.storage.iso_path = self.iso_path.trim().to_string();
+        settings.storage.driver_iso_path = self.driver_iso.trim().to_string();
         settings.audio.enabled = self.audio_enabled;
         settings.audio.backend = audio_backend_from_draft(
             self.audio_enabled,
@@ -273,7 +283,9 @@ impl SettingsDraft {
             shared_folders: self.shared_folders.clone(),
             clipboard_enabled: self.clipboard_enabled,
             guest_agent_channel: self.guest_agent_channel,
-            spice_agent_channel: self.spice_agent_channel,
+            // New machines have it, and only SPICE can use it.
+            spice_agent_channel: self.spice_agent_channel
+                && settings.display.channel == DisplayChannel::Spice,
             time_sync: self.time_sync,
         };
         settings.advanced.tpm = tpm_from_draft(self);
@@ -299,6 +311,7 @@ impl SettingsDraft {
             &self.original.advanced.watchdog.action,
         );
         settings.advanced.rng = self.rng_enabled;
+        settings.advanced.guest_sleep = self.guest_sleep;
         Ok(settings)
     }
 
@@ -375,6 +388,65 @@ impl SettingsDraft {
             .collect()
     }
 
+    /// The usual places on this computer.
+    pub fn find_drivers(&self) -> Option<String> {
+        find_driver_disc(
+            &self.iso_path,
+            bus_from_index(self.disk_bus_index),
+            self.release(),
+        )
+    }
+
+    /// The definition does not say which Windows it is. Only Windows 11 is
+    /// usually given both of these.
+    fn release(&self) -> WindowsRelease {
+        if self.tpm_enabled && self.firmware() == FirmwareKind::UefiSecureBoot {
+            WindowsRelease::Windows11
+        } else {
+            WindowsRelease::Other
+        }
+    }
+
+    /// The state of the driver disc, and what the disk needs.
+    pub fn drivers_status(&self) -> String {
+        let bus = bus_from_index(self.disk_bus_index);
+        let release = self.release();
+        let disc = DriverDisc::check(&self.driver_iso, bus, release);
+        let mut parts = Vec::new();
+        if disc == DriverDisc::None {
+            parts.push(
+                "No driver disc is attached. Only Windows needs one, for devices that use VirtIO."
+                    .into(),
+            );
+        } else {
+            parts.push(disc.describe(&self.driver_iso));
+        }
+        match windows_media::setup_steps(bus, release) {
+            None => parts.push("The disk needs no extra driver.".into()),
+            Some(steps) if disc.is_ready() => {
+                parts.push(steps);
+                parts.push(windows_media::network_steps(release));
+            }
+            Some(_) if is_windows_disc(&self.iso_path) => parts.push(
+                "Windows Setup will not find the virtual disk without its driver. Attach a driver disc, or change the disk bus to sata before the installation."
+                    .into(),
+            ),
+            Some(_) => {}
+        }
+        let before = self.original.storage.disks.first().map(|disk| disk.bus);
+        if before.is_some_and(|before| before != bus) {
+            parts.push(
+                if StorageDriver::for_bus(bus).is_some() {
+                    "The bus of the disk changes. A Windows that is already installed no longer starts unless the driver for the new bus was installed in it before."
+                } else {
+                    "The bus of the disk changes. An installed system may need a repair of its startup."
+                }
+                .into(),
+            );
+        }
+        parts.join("\n\n")
+    }
+
     pub fn disk_entries(&self) -> Vec<(String, String)> {
         self.original
             .storage
@@ -401,6 +473,67 @@ impl SettingsDraft {
                 )
             })
             .collect()
+    }
+
+    pub fn firmware(&self) -> FirmwareKind {
+        match (self.firmware_index, self.secure_boot) {
+            (1, true) => FirmwareKind::UefiSecureBoot,
+            (1, false) => FirmwareKind::Uefi,
+            _ => FirmwareKind::Bios,
+        }
+    }
+
+    /// Why Secure Boot cannot be switched on with the values in the window.
+    pub fn secure_boot_unavailable(
+        &self,
+        host: Option<&HostHardwareCapabilities>,
+    ) -> Option<&'static str> {
+        let chipset = if self.chipset_index == 1 {
+            Chipset::I440fx
+        } else {
+            Chipset::Q35
+        };
+        secure_boot::unavailable(self.firmware(), chipset, host)
+    }
+
+    /// Legacy BIOS and the older chipset switch Secure Boot off. A machine
+    /// that has it keeps it if only the installed firmware is missing.
+    pub fn drop_unsupported(&mut self) {
+        self.secure_boot &= self.secure_boot_unavailable(None).is_none();
+        self.enroll_keys &= self.keys_can_be_added();
+    }
+
+    /// The user used the switch. Secure Boot without keys does nothing, so
+    /// they are part of switching it on, as a visible choice of its own.
+    pub fn secure_boot_toggled(&mut self) {
+        self.enroll_keys =
+            self.secure_boot && self.original.system.secure_boot_keys == SecureBootKeys::Missing;
+    }
+
+    pub fn keys_can_be_added(&self) -> bool {
+        let system = &self.original.system;
+        // New variables are created with keys in any case.
+        self.firmware() == FirmwareKind::UefiSecureBoot
+            && system.firmware != FirmwareKind::Bios
+            && system.secure_boot_keys.can_be_added()
+    }
+
+    pub fn secure_boot_status(&self, host: Option<&HostHardwareCapabilities>) -> String {
+        let system = &self.original.system;
+        let (state, reason) = secure_boot::describe(system.firmware, system.secure_boot_keys);
+        let now = format!("Now: {state}. {reason}");
+        match self.secure_boot_unavailable(host) {
+            Some(missing) if system.firmware != FirmwareKind::Bios || self.firmware_index == 1 => {
+                format!("{now} {missing}")
+            }
+            _ => now,
+        }
+    }
+
+    pub fn firmware_notes(&self) -> String {
+        self.to_settings()
+            .map(|edited| secure_boot::consequences(&self.original, &edited).join("\n\n"))
+            .unwrap_or_default()
     }
 
     pub fn tpm_status(&self) -> String {
@@ -449,18 +582,13 @@ pub fn host_usb_entries(devices: &[HostUsbDevice]) -> Vec<(String, String)> {
 }
 
 pub fn firmware_status(
-    firmware_index: i32,
+    firmware: FirmwareKind,
     capabilities: Option<&HostHardwareCapabilities>,
 ) -> String {
-    let firmware = match firmware_index {
-        1 => FirmwareKind::Uefi,
-        2 => FirmwareKind::UefiSecureBoot,
-        _ => FirmwareKind::Bios,
-    };
     match capabilities {
         Some(capabilities) => capabilities.firmware_status(firmware),
         None => match firmware {
-            FirmwareKind::Bios => "BIOS firmware does not use OVMF variable files.".into(),
+            FirmwareKind::Bios => "Legacy BIOS. The machine has no UEFI variables.".into(),
             FirmwareKind::Uefi => "UEFI firmware status is discovered from the host.".into(),
             FirmwareKind::UefiSecureBoot => {
                 "Secure Boot firmware status is discovered from the host.".into()
@@ -823,6 +951,8 @@ mod tests {
                 ballooning: true,
                 chipset: Chipset::Q35,
                 firmware: FirmwareKind::Bios,
+                secure_boot_keys: SecureBootKeys::Unknown,
+                enroll_secure_boot_keys: false,
                 boot_order: vec![BootDevice::Disk, BootDevice::Optical],
                 scsi_controller: false,
                 sata_controller: true,
@@ -841,6 +971,7 @@ mod tests {
                     readonly: false,
                 }],
                 iso_path: String::new(),
+                driver_iso_path: String::new(),
             },
             audio: AudioSettings {
                 enabled: true,
@@ -873,9 +1004,66 @@ mod tests {
                 parallel_ports: 0,
                 watchdog: WatchdogSettings::default(),
                 rng: false,
+                guest_sleep: true,
             },
             unsupported: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_driver_disc_is_shown_replaced_and_detached() {
+        use veyron_core::windows_media::samples;
+        let folder = std::env::temp_dir().join(format!("veyron-drivers-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name: &str, contents: Vec<u8>| {
+            let path = folder.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path.display().to_string()
+        };
+        let drivers = file("virtio-win.iso", samples::drivers(&["viostor"]));
+        let windows = file("windows.iso", samples::windows());
+        let mut settings = sample();
+        settings.storage.iso_path = windows.clone();
+        let mut draft = SettingsDraft::from_settings(settings.clone(), VmPowerState::ShutOff);
+        assert_eq!(draft.to_settings().unwrap(), settings);
+        assert!(draft.drivers_status().contains("will not find"));
+
+        draft.driver_iso = drivers.clone();
+        assert!(draft.drivers_status().contains("viostor"));
+        let edited = draft.to_settings().unwrap();
+        assert_eq!(edited.storage.driver_iso_path, drivers);
+        assert_eq!(edited.storage.iso_path, windows);
+        let review = settings.review_against(&edited);
+        assert_eq!(review.changes.len(), 1);
+        assert_eq!(review.changes[0].label, "Windows driver disc");
+
+        // The other controller needs another driver, which this disc lacks.
+        draft.disk_bus_index = 2;
+        assert!(draft.drivers_status().contains("no driver for"));
+        assert!(draft.drivers_status().contains("no longer starts"));
+        draft.disk_bus_index = 1;
+        assert!(draft.drivers_status().contains("needs no extra driver"));
+
+        let mut attached = SettingsDraft::from_settings(edited.clone(), VmPowerState::ShutOff);
+        attached.driver_iso.clear();
+        let detached = attached.to_settings().unwrap();
+        assert_eq!(detached.storage.driver_iso_path, "");
+        assert_eq!(detached.storage.iso_path, windows);
+
+        // A file that got lost is named, and blocks nothing else.
+        std::fs::remove_dir_all(&folder).unwrap();
+        let mut lost = SettingsDraft::from_settings(edited.clone(), VmPowerState::ShutOff);
+        assert!(lost.drivers_status().contains("does not exist"));
+        lost.description = "changed".into();
+        let after = lost.to_settings().unwrap();
+        after.validate().unwrap();
+        let check = |after: &VmSettings| edited.storage.validate_new_media(&after.storage);
+        check(&after).unwrap();
+        let mut other = after.clone();
+        other.storage.driver_iso_path = "/nowhere.iso".into();
+        assert!(check(&other).is_err());
+        other.storage.driver_iso_path = other.storage.iso_path.clone();
+        assert!(check(&other).is_err());
     }
 
     #[test]
@@ -950,5 +1138,77 @@ mod tests {
         draft.new_folder_tag = "../invalid".into();
         assert!(draft.add_shared_folder().is_err());
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn uefi_draft(firmware: FirmwareKind, keys: SecureBootKeys) -> SettingsDraft {
+        let mut settings = sample();
+        settings.system.firmware = firmware;
+        settings.system.secure_boot_keys = keys;
+        SettingsDraft::from_settings(settings, VmPowerState::ShutOff)
+    }
+
+    #[test]
+    fn switching_secure_boot_on_offers_the_missing_keys() {
+        let mut draft = uefi_draft(FirmwareKind::Uefi, SecureBootKeys::Missing);
+        assert!(!draft.secure_boot);
+        assert!(draft.firmware_notes().is_empty());
+        draft.secure_boot = true;
+        draft.secure_boot_toggled();
+        assert!(draft.keys_can_be_added() && draft.enroll_keys);
+        let edited = draft.to_settings().unwrap();
+        assert_eq!(edited.system.firmware, FirmwareKind::UefiSecureBoot);
+        assert!(edited.system.enroll_secure_boot_keys);
+        let notes = draft.firmware_notes();
+        assert!(notes.contains("present file is kept") && notes.contains("BitLocker"));
+        let review = draft.original.review_against(&edited);
+        assert!(review
+            .changes
+            .iter()
+            .any(|it| it.label == "Secure Boot keys"));
+
+        // Without the keys it is allowed, and the consequence is named.
+        draft.enroll_keys = false;
+        assert!(draft.firmware_notes().contains("stays inactive"));
+        draft.secure_boot = false;
+        draft.secure_boot_toggled();
+        assert_eq!(draft.to_settings().unwrap(), draft.original);
+    }
+
+    #[test]
+    fn existing_keys_are_not_offered_for_replacement() {
+        for keys in [SecureBootKeys::Enrolled, SecureBootKeys::SwitchedOff] {
+            let mut draft = uefi_draft(FirmwareKind::Uefi, keys);
+            draft.secure_boot = true;
+            draft.secure_boot_toggled();
+            assert!(!draft.keys_can_be_added() && !draft.enroll_keys);
+            draft.enroll_keys = true;
+            let edited = draft.to_settings().unwrap();
+            assert!(!edited.system.enroll_secure_boot_keys);
+        }
+    }
+
+    #[test]
+    fn the_present_state_is_shown_not_the_definition() {
+        let status = |keys| uefi_draft(FirmwareKind::UefiSecureBoot, keys).secure_boot_status(None);
+        assert!(status(SecureBootKeys::Enrolled).starts_with("Now: On."));
+        assert!(status(SecureBootKeys::Missing).starts_with("Now: Not active"));
+        assert!(status(SecureBootKeys::Unknown).starts_with("Now: Unknown"));
+    }
+
+    #[test]
+    fn legacy_bios_and_i440fx_switch_secure_boot_off() {
+        for change in [
+            (|draft| draft.firmware_index = 0) as fn(&mut SettingsDraft),
+            |draft| draft.chipset_index = 1,
+        ] {
+            let mut draft = uefi_draft(FirmwareKind::UefiSecureBoot, SecureBootKeys::Enrolled);
+            change(&mut draft);
+            draft.drop_unsupported();
+            assert!(!draft.secure_boot);
+            assert_ne!(draft.firmware(), FirmwareKind::UefiSecureBoot);
+        }
+        let bios = SettingsDraft::from_settings(sample(), VmPowerState::ShutOff);
+        assert_eq!(bios.to_settings().unwrap(), bios.original);
+        assert!(bios.secure_boot_status(None).contains("Legacy BIOS"));
     }
 }

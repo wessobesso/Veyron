@@ -733,6 +733,7 @@ fn summary_from_domain(domain: &Domain) -> Result<VmSummary> {
         id: VmId::new(uuid),
         name,
         state: domain_state(domain)?,
+        reason: Default::default(),
     })
 }
 

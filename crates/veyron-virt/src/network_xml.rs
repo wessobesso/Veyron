@@ -157,6 +157,7 @@ impl ParsedNetwork {
             reservations: self.reservations,
             dns: self.dns,
             connected_guests: Vec::new(),
+            health: Default::default(),
         }
     }
 }

@@ -2,7 +2,7 @@
 
 Veyron is a fully featured, open-source Linux desktop virtualization manager. The desktop experience follows the familiar VirtualBox layout, navigation, VM workflows, and configuration depth. The UI is implemented independently. Veyron does not copy VirtualBox source code, artwork, branding, or proprietary components.
 
-DynamicGPU remains a separate project (MIT) and an optional integration.
+DynamicGPU remains a separate project (MIT). Veyron's package contains its program, so the integration works after installation; Veyron still works as a VM manager without it.
 
 ## Product goals
 
@@ -71,7 +71,7 @@ Toolbar and Machine menu actions follow familiar desktop hypervisor workflows:
 | Stop | ACPI shutdown request, with force-off as a confirmed fallback |
 | Discard saved state | Drops a saved runtime state |
 | Clone | Creates a full or linked copy of a powered-off VM, can be cancelled; linked copies need qcow2 disks |
-| Export / Import | Writes or reads a self-contained package; a definition or a disk image can be imported too |
+| Export / Import | Writes or reads a self-contained package; a definition or a disk image can be imported too. One review, one confirmation, then every step. An interrupted one continues |
 | Remove | Unregisters a VM, with a separate choice to delete storage |
 | Open Console | Opens the console window of a running or paused VM, or returns to the one that is open |
 
@@ -162,9 +162,10 @@ Console windows stay separate from the manager window so the manager remains res
 
 - The console opens after a successful start, unless that is turned off in Preferences, Display. **Open Console** is in the toolbar, the Machine menu, the details, and the menu of the list, and works either way.
 - The window waits up to 30 seconds for the console, shows its state, and can disconnect and connect again. A failure there is never reported as a failed start.
-- A click on the screen or Right Alt+Enter captures keyboard and mouse, and Right Alt+Enter releases them. The guest never sees this shortcut. A click on anything but the screen, another window, a lost connection, or closing releases them too, and then no key or button stays pressed in the guest. Only leaving the window with the mouse changes nothing, except through the top edge, where the title bar is. A console that opened by itself never captures without being asked.
+- A click on the screen or Right Alt+Enter captures keyboard and mouse, and Right Alt+Enter releases them. The guest never sees this shortcut. Another window, a lost connection, or closing releases them too, and then no key or button stays pressed in the guest. By default the mouse stays in the picture of the guest until then and cannot reach the bars of the window (locked capture). With automatic release, a list in the window, a click on anything but the screen also releases them; only leaving the window with the mouse changes nothing, except through the top edge, where the title bar is. A console that opened by itself never captures without being asked.
 - A line above the screen always says who has keyboard and mouse. It names the desktop shortcuts if the desktop keeps them.
 - There is one pointer. While the mouse is captured, that of the host is hidden over the screen of the guest, and returns at once on release or outside of the screen. It stays visible if the guest has a pointer that Veyron cannot show. A guest without an absolute pointing device gets the movement of a locked, hidden pointer instead.
+- A full screen shows only the guest. The bars return at the top edge once the mouse is free, and always without a connection.
 - Closing the window ends only the connection.
 
 ## GPU and DynamicGPU in the UI

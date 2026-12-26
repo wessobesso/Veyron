@@ -37,7 +37,7 @@ pub struct ConsoleEndpoint {
 
 impl ConsoleEndpoint {
     pub fn suitable_state(state: VmPowerState) -> bool {
-        matches!(state, VmPowerState::Running | VmPowerState::Paused)
+        state.is_active()
     }
 
     pub fn require_suitable_state(state: VmPowerState) -> Result<()> {

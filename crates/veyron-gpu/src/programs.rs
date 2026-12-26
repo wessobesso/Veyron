@@ -93,6 +93,9 @@ mod tests {
 
     const GPU: &str = "0000:02:00.0";
 
+    /// How long to wait for real processes, which a busy computer slows down.
+    const LIMIT: Duration = Duration::from_secs(30);
+
     /// A process directory with the given threads, in its own folder. The
     /// answers stand for what reading each `environ` gives on the real system.
     fn process(threads: &[u32]) -> PathBuf {
@@ -231,12 +234,24 @@ mod tests {
         inspect(Path::new(&format!("/proc/{pid}")))
     }
 
+    /// While a program is being started, Linux shows its environment as empty
+    /// or unreadable for a moment, so each look may need more than one try.
+    fn assert_soon(pid: u32, expected: &Seen) {
+        let deadline = Instant::now() + LIMIT;
+        let mut now = live(pid);
+        while now != *expected && Instant::now() < deadline {
+            sleep(Duration::from_millis(10));
+            now = live(pid);
+        }
+        assert_eq!(now, *expected);
+    }
+
     #[test]
     fn a_real_zombie_is_gone_not_unreadable() {
         // Not waited for, so it stays a zombie after it exits.
         let mut child = start("exit 0", Some("0000:99:00.0"));
         let pid = child.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + LIMIT;
         while state(pid).as_deref() != Some("Z") {
             assert!(Instant::now() < deadline, "no zombie");
             sleep(Duration::from_millis(10));
@@ -255,11 +270,11 @@ mod tests {
         // would leave behind. The child prints its own process number.
         let output = std::env::temp_dir().join(format!("veyron-child-{}", std::process::id()));
         let mut parent = start(
-            &format!("sleep 30 & echo $! >{}; wait", output.display()),
+            &format!("sleep 300 & echo $! >{}; wait", output.display()),
             Some(gpu),
         );
-        let mut plain = start("sleep 30", None);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut plain = start("sleep 300", None);
+        let deadline = Instant::now() + LIMIT;
         let child: u32 = loop {
             if let Some(pid) = fs::read_to_string(&output)
                 .ok()
@@ -270,15 +285,15 @@ mod tests {
             assert!(Instant::now() < deadline, "the child did not start");
             sleep(Duration::from_millis(10));
         };
-        assert_eq!(live(parent.id()), Seen::Marks(vec![gpu.into()]));
-        assert_eq!(live(child), Seen::Marks(vec![gpu.into()]));
-        assert_eq!(live(plain.id()), Seen::Marks(Vec::new()));
+        assert_soon(parent.id(), &Seen::Marks(vec![gpu.into()]));
+        assert_soon(child, &Seen::Marks(vec![gpu.into()]));
+        assert_soon(plain.id(), &Seen::Marks(Vec::new()));
         // The parent ends; its child lives on and is still found.
         parent.kill().unwrap();
         parent.wait().unwrap();
-        assert_eq!(live(child), Seen::Marks(vec![gpu.into()]));
+        assert_soon(child, &Seen::Marks(vec![gpu.into()]));
         end(child);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + LIMIT;
         while !matches!(live(child), Seen::Gone) {
             assert!(Instant::now() < deadline, "the child did not end");
             sleep(Duration::from_millis(10));

@@ -52,6 +52,10 @@ pub enum Error {
     #[error("program not started on the GPU: {0}")]
     OffloadRefused(String),
 
+    /// QEMU may not open a file of a machine, and access was not granted.
+    #[error("the virtual machine cannot use its files: {0}")]
+    FileAccess(String),
+
     /// The hypervisor returned an error during a hypervisor operation.
     #[error("hypervisor error: {0}")]
     Hypervisor(String),
@@ -155,6 +159,9 @@ impl Error {
             }
             Self::PermissionDenied(_) => {
                 "Veyron does not raise its own privileges. An administrator can grant access to libvirt or to the file."
+            }
+            Self::FileAccess(_) => {
+                "Nothing was started or saved. The path of the file was not changed. Try again once the reason is fixed."
             }
             Self::NotFound(_) => {
                 "Refresh inventory. The virtual machine, disk, or network may have been removed outside Veyron."

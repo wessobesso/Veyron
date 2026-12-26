@@ -1,4 +1,4 @@
-import { Button, LineEdit, Palette } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, Palette } from "std-widgets.slint";
 import { SectionTitle, StatusDot } from "widgets.slint";
 
 // Where the picture of the machine is inside the window.
@@ -42,6 +42,8 @@ export component ConsoleWindow inherits Window {
     in property <bool> captured: false;
     // Says who has the keyboard and the mouse, and how to change that.
     in property <string> capture-text: "";
+    // Index in the list: locked capture, automatic release.
+    in-out property <int> capture-mode: 0;
     // The mouse belongs to the machine, and the pointer is hidden.
     in property <bool> pointer-locked: false;
     // The machine shows a pointer, so the one of this computer is not needed.
@@ -55,13 +57,65 @@ export component ConsoleWindow inherits Window {
     in property <bool> cursor-placed: false;
     in property <int> cursor-x;
     in property <int> cursor-y;
-    // The mouse is over the picture, not only over the black bars.
+    // The mouse is over the picture, not only over the black bars. A held mouse
+    // can be a part of a pixel beside it.
     out property <bool> pointer-over: touch.has-hover
-        && touch.mouse-x >= touch.area.x && touch.mouse-x < touch.area.x + touch.area.width
-        && touch.mouse-y >= touch.area.y && touch.mouse-y < touch.area.y + touch.area.height;
+        && touch.mouse-x >= touch.area.x - 1px && touch.mouse-x < touch.area.x + touch.area.width + 1px
+        && touch.mouse-y >= touch.area.y - 1px && touch.mouse-y < touch.area.y + touch.area.height + 1px;
     out property <bool> pointer-hidden: root.replaces-pointer && (root.pointer-locked || root.pointer-over);
 
-    pure callback view(length, length, int, int) -> ConsoleView;
+    // What the screen of the machine can use, in pixels of this display.
+    out property <int> screen-width: Math.floor(touch.width / 1phx + 0.01);
+    out property <int> screen-height: Math.floor(touch.height / 1phx + 0.01);
+    // The picture of the machine in this window, without the black bars. A locked
+    // capture keeps the mouse there.
+    out property <ConsoleView> picture: {
+        x: touch.absolute-position.x + touch.area.x,
+        y: touch.absolute-position.y + touch.area.y,
+        width: touch.area.width,
+        height: touch.area.height,
+    };
+    // The whole area for it, which begins below the bars unless they lie over it.
+    out property <ConsoleView> picture-space: {
+        x: touch.absolute-position.x,
+        y: touch.absolute-position.y,
+        width: touch.width,
+        height: touch.height,
+    };
+    changed picture => { root.picture-moved(); }
+    changed screen-width => { root.screen-resized(); }
+    changed screen-height => { root.screen-resized(); }
+
+    // A full screen shows the bars only when the free mouse touches its top edge,
+    // and as long as they are used. Without a connection they stay.
+    property <bool> revealed: false;
+    property <bool> at-top-edge: root.full-screen && !root.captured && touch.has-hover && touch.mouse-y < 3px;
+    out property <bool> bars-visible: !root.full-screen || root.revealed || !root.connected;
+    changed at-top-edge => {
+        if (root.at-top-edge) {
+            root.revealed = true;
+        }
+    }
+    // Shown for a moment at first, so that it is clear where they are.
+    changed full-screen => { root.revealed = !root.captured; }
+    changed connected => { root.revealed = !root.captured; }
+    changed captured => {
+        if (root.captured) {
+            root.revealed = false;
+        }
+    }
+    Timer {
+        interval: 800ms;
+        // An open list counts as used until the mouse is back over the screen.
+        running: root.full-screen && root.revealed && !bars.has-hover && !root.at-top-edge
+            && (touch.has-hover || !capture-box.has-focus);
+        triggered => { root.revealed = false; }
+    }
+
+    // Size of the area, pixels of this display in one unit, size of the picture.
+    pure callback view(length, length, float, int, int) -> ConsoleView;
+    callback screen-resized();
+    callback picture-moved();
     callback key-event(string, bool) -> bool;
     // Position, size of the area, and masks of the buttons pressed and released.
     callback pointer-event(length, length, length, length, int, int);
@@ -69,6 +123,7 @@ export component ConsoleWindow inherits Window {
     callback focus-lost();
     // A click in this window, but not on the screen of the machine.
     callback outside-clicked();
+    callback capture-mode-selected(int);
     callback send-ctrl-alt-del();
     callback disconnect-requested();
     callback reconnect-requested(string);
@@ -90,12 +145,139 @@ export component ConsoleWindow inherits Window {
         root.password = "";
     }
 
-    VerticalLayout {
+    // Fills a full screen. The bars then only lie over it, so that showing them
+    // does not change the size of the guest's desktop.
+    Rectangle {
+        y: root.full-screen ? 0px : bars.height;
+        width: 100%;
+        height: parent.height - self.y;
+        background: black;
+        clip: true;
+
+        screen := FocusScope {
+            key-pressed(event) => {
+                root.connected && root.key-event(event.text, true) ? accept : reject
+            }
+            key-released(event) => {
+                root.connected && root.key-event(event.text, false) ? accept : reject
+            }
+            // The machine would otherwise keep seeing the keys as held.
+            changed has-focus => {
+                if (!self.has-focus) {
+                    root.focus-lost();
+                }
+            }
+
+            touch := TouchArea {
+                property <ConsoleView> area: root.view(self.width, self.height, 1px / 1phx, root.frame.width, root.frame.height);
+                property <int> mask;
+                enabled: root.connected;
+                mouse-cursor: root.pointer-hidden ? MouseCursor.none : MouseCursor.default;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        screen.focus();
+                    }
+                    self.mask = event.button == PointerEventButton.left ? 1
+                        : event.button == PointerEventButton.middle ? 2
+                        : event.button == PointerEventButton.right ? 4 : 0;
+                    root.pointer-event(self.mouse-x, self.mouse-y, self.width, self.height,
+                        event.kind == PointerEventKind.down ? self.mask : 0,
+                        event.kind == PointerEventKind.up ? self.mask
+                            : event.kind == PointerEventKind.cancel ? 7 : 0);
+                }
+                scroll-event(event) => {
+                    root.wheel(event.delta-y);
+                    accept
+                }
+
+                Image {
+                    x: touch.area.x;
+                    y: touch.area.y;
+                    width: touch.area.width;
+                    height: touch.area.height;
+                    source: root.frame;
+                    image-fit: fill;
+                    opacity: root.connected ? 1 : 0.3;
+                    accessible-role: image;
+                    accessible-label: "Screen of " + root.machine-name;
+                }
+
+                if root.cursor-image.width > 0 && root.frame.width > 0
+                    && (root.cursor-follows ? root.pointer-hidden : root.cursor-placed): Image {
+                    property <float> zoom: touch.area.width / 1px / root.frame.width;
+                    x: (root.cursor-follows ? touch.mouse-x : touch.area.x + root.cursor-x * self.zoom * 1px)
+                        - root.cursor-hot-x * self.zoom * 1px;
+                    y: (root.cursor-follows ? touch.mouse-y : touch.area.y + root.cursor-y * self.zoom * 1px)
+                        - root.cursor-hot-y * self.zoom * 1px;
+                    width: root.cursor-image.width * self.zoom * 1px;
+                    height: root.cursor-image.height * self.zoom * 1px;
+                    source: root.cursor-image;
+                    image-fit: fill;
+                    accessible-role: image;
+                    accessible-label: "Pointer of " + root.machine-name;
+                }
+            }
+        }
+
+        if !root.connected: Rectangle {
+            width: min(parent.width - 24px, 520px);
+            height: panel.preferred-height;
+            background: Palette.background;
+            border-radius: 6px;
+
+            panel := VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                SectionTitle {
+                    text: root.status-label;
+                    font-size: 16px;
+                }
+                Text {
+                    text: root.status-message;
+                    color: Palette.foreground;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+                if root.password-needed: LineEdit {
+                    text <=> root.password;
+                    input-type: InputType.password;
+                    placeholder-text: "Console password";
+                    accessible-label: "Console password";
+                    accepted => { root.reconnect(); }
+                }
+                if !root.waiting: HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Button {
+                        text: "Open in external viewer";
+                        clicked => { root.external-requested(); }
+                    }
+                    Button {
+                        text: "Connect";
+                        primary: true;
+                        clicked => { root.reconnect(); }
+                    }
+                }
+            }
+        }
+    }
+
+    bars := OutsideArea {
+        y: 0;
+        width: 100%;
+        height: 70px;
+        visible: root.bars-visible;
+        clicked-outside => { root.outside-clicked(); }
+
+        // Nothing of a full screen may shine through.
+        Rectangle { background: Palette.background; }
+
         Rectangle {
+            y: 0;
             height: 44px;
             background: Palette.alternate-background;
-
-            OutsideArea { clicked-outside => { root.outside-clicked(); } }
 
             HorizontalLayout {
                 padding: 6px;
@@ -130,6 +312,14 @@ export component ConsoleWindow inherits Window {
                     }
                 }
                 Button {
+                    text: root.full-screen ? "Exit Fullscreen" : "Fullscreen";
+                    clicked => {
+                        root.outside-clicked();
+                        root.full-screen = !root.full-screen;
+                        screen.focus();
+                    }
+                }
+                Button {
                     text: root.connected || root.waiting ? "Disconnect" : "Reconnect";
                     clicked => {
                         root.outside-clicked();
@@ -145,133 +335,50 @@ export component ConsoleWindow inherits Window {
 
         // Always visible, so that it is clear where the keys go.
         Rectangle {
+            y: 44px;
             height: 26px;
             background: root.captured ? Palette.accent-background : Palette.control-background;
 
-            OutsideArea { clicked-outside => { root.outside-clicked(); } }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
 
-            Text {
-                x: 12px;
-                width: parent.width - 24px;
-                height: parent.height;
-                text: root.capture-text;
-                color: root.captured ? Palette.accent-foreground : Palette.foreground;
-                vertical-alignment: center;
-                overflow: elide;
-                accessible-role: text;
-                accessible-label: self.text;
-            }
-        }
-
-        Rectangle {
-            vertical-stretch: 1;
-            background: black;
-            clip: true;
-
-            screen := FocusScope {
-                key-pressed(event) => {
-                    root.connected && root.key-event(event.text, true) ? accept : reject
+                Text {
+                    text: root.capture-text;
+                    color: root.captured ? Palette.accent-foreground : Palette.foreground;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                    accessible-role: text;
+                    accessible-label: self.text;
                 }
-                key-released(event) => {
-                    root.connected && root.key-event(event.text, false) ? accept : reject
+                if root.width >= 640px: Text {
+                    text: "Mouse and keyboard:";
+                    color: root.captured ? Palette.accent-foreground : Palette.foreground;
+                    vertical-alignment: center;
                 }
-                // The machine would otherwise keep seeing the keys as held.
-                changed has-focus => {
-                    if (!self.has-focus) {
-                        root.focus-lost();
-                    }
-                }
+                VerticalLayout {
+                    alignment: center;
+                    // Opening the list takes the keyboard, which ends a capture.
+                    Rectangle {
+                        width: 170px;
+                        height: 24px;
+                        // The list is translucent, and the line changes its color.
+                        background: Palette.background;
+                        border-radius: 3px;
 
-                touch := TouchArea {
-                    property <ConsoleView> area: root.view(self.width, self.height, root.frame.width, root.frame.height);
-                    property <int> mask;
-                    enabled: root.connected;
-                    mouse-cursor: root.pointer-hidden ? MouseCursor.none : MouseCursor.default;
-                    pointer-event(event) => {
-                        if (event.kind == PointerEventKind.down) {
-                            screen.focus();
-                        }
-                        self.mask = event.button == PointerEventButton.left ? 1
-                            : event.button == PointerEventButton.middle ? 2
-                            : event.button == PointerEventButton.right ? 4 : 0;
-                        root.pointer-event(self.mouse-x, self.mouse-y, self.width, self.height,
-                            event.kind == PointerEventKind.down ? self.mask : 0,
-                            event.kind == PointerEventKind.up ? self.mask
-                                : event.kind == PointerEventKind.cancel ? 7 : 0);
-                    }
-                    scroll-event(event) => {
-                        root.wheel(event.delta-y);
-                        accept
-                    }
-
-                    Image {
-                        x: touch.area.x;
-                        y: touch.area.y;
-                        width: touch.area.width;
-                        height: touch.area.height;
-                        source: root.frame;
-                        image-fit: fill;
-                        opacity: root.connected ? 1 : 0.3;
-                        accessible-role: image;
-                        accessible-label: "Screen of " + root.machine-name;
-                    }
-
-                    if root.cursor-image.width > 0 && root.frame.width > 0
-                        && (root.cursor-follows ? root.pointer-hidden : root.cursor-placed): Image {
-                        property <float> zoom: touch.area.width / 1px / root.frame.width;
-                        x: (root.cursor-follows ? touch.mouse-x : touch.area.x + root.cursor-x * self.zoom * 1px)
-                            - root.cursor-hot-x * self.zoom * 1px;
-                        y: (root.cursor-follows ? touch.mouse-y : touch.area.y + root.cursor-y * self.zoom * 1px)
-                            - root.cursor-hot-y * self.zoom * 1px;
-                        width: root.cursor-image.width * self.zoom * 1px;
-                        height: root.cursor-image.height * self.zoom * 1px;
-                        source: root.cursor-image;
-                        image-fit: fill;
-                        accessible-role: image;
-                        accessible-label: "Pointer of " + root.machine-name;
-                    }
-                }
-            }
-
-            if !root.connected: Rectangle {
-                width: min(parent.width - 24px, 520px);
-                height: panel.preferred-height;
-                background: Palette.background;
-                border-radius: 6px;
-
-                panel := VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
-
-                    SectionTitle {
-                        text: root.status-label;
-                        font-size: 16px;
-                    }
-                    Text {
-                        text: root.status-message;
-                        color: Palette.foreground;
-                        wrap: word-wrap;
-                        accessible-role: text;
-                        accessible-label: self.text;
-                    }
-                    if root.password-needed: LineEdit {
-                        text <=> root.password;
-                        input-type: InputType.password;
-                        placeholder-text: "Console password";
-                        accessible-label: "Console password";
-                        accepted => { root.reconnect(); }
-                    }
-                    if !root.waiting: HorizontalLayout {
-                        spacing: 8px;
-                        alignment: end;
-                        Button {
-                            text: "Open in external viewer";
-                            clicked => { root.external-requested(); }
-                        }
-                        Button {
-                            text: "Connect";
-                            primary: true;
-                            clicked => { root.reconnect(); }
+                        capture-box := ComboBox {
+                            width: 100%;
+                            height: 100%;
+                            model: ["Locked capture", "Automatic release"];
+                            current-index <=> root.capture-mode;
+                            accessible-label: "Mouse and keyboard capture";
+                            selected => {
+                                root.capture-mode-selected(self.current-index);
+                                screen.focus();
+                            }
                         }
                     }
                 }

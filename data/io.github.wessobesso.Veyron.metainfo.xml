@@ -13,7 +13,7 @@
     </p>
     <p>
       For a computer with two GPUs, Veyron can give one GPU to a virtual machine
-      permanently, or, together with the separate DynamicGPU project, move it
+      permanently, or, together with DynamicGPU, which comes with the package, move it
       between Linux and a running machine without a restart. Every GPU change is
       reviewed first and confirmed only after its result was checked.
     </p>
@@ -57,6 +57,19 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.2" date="2026-12-24">
+      <description>
+        <p>Export and import were rebuilt, and DynamicGPU comes with Veyron.</p>
+        <ul>
+          <li>A complete export contains every disk, the UEFI variables, and checksums, and has its final name only after it was checked</li>
+          <li>An import shows one plan, adapts the machine to this computer, and verifies the result</li>
+          <li>Secure Boot and TPM 2.0 can be switched on when a machine is created, with the keys that Windows 11 needs, and Secure Boot in the settings of existing machines</li>
+          <li>Interrupted exports and imports continue where they stopped</li>
+          <li>The package contains DynamicGPU 0.1.0 as /usr/bin/dynamicgpu, with its MIT license, and replaces a separately installed dynamicgpu package</li>
+          <li>NVIDIA GPUs can move between Linux and a virtual machine with the packaged DynamicGPU; AMD and Intel GPUs cannot</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-21">
       <description>
         <p>Programs on the primary GPU, through DynamicGPU.</p>

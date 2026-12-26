@@ -22,15 +22,31 @@ export component CreateWindow inherits Window {
     in-out property <int> step: 0;
     in-out property <int> theme-index: 0;
     in-out property <string> vm-name: "";
-    in-out property <int> os-index: 1;
+    in-out property <int> os-index: 2;
     in-out property <string> description: "";
     in-out property <bool> use-iso: false;
     in-out property <string> iso-path: "";
+    in property <bool> windows-guest: false;
+    in-out property <bool> use-drivers: true;
+    in-out property <string> driver-iso: "";
+    in property <string> drivers-status: "";
+    in-out property <int> disk-bus-index: 0;
+    in property <string> disk-bus-status: "";
+    in property <bool> missing-drivers: false;
+    in-out property <bool> accept-missing-drivers: false;
+    in property <bool> can-create: false;
     in-out property <int> vcpus: 2;
     in-out property <int> memory-mib: 4096;
     in-out property <int> disk-gib: 32;
     in-out property <int> disk-format-index: 0;
+    // 0 is legacy BIOS, 1 is UEFI.
     in-out property <int> firmware-index: 1;
+    in-out property <bool> secure-boot: false;
+    in property <bool> secure-boot-available: false;
+    in property <string> secure-boot-status: "";
+    in-out property <bool> tpm-enabled: false;
+    in property <bool> tpm-available: false;
+    in property <string> windows-11-status: "";
     in-out property <int> chipset-index: 0;
     in-out property <int> network-index: 0;
     in-out property <string> bridge-name: "br0";
@@ -46,11 +62,16 @@ export component CreateWindow inherits Window {
     in property <string> connection-uri: "qemu:///session";
 
     callback step-selected(int);
+    callback browse-iso();
+    callback browse-drivers();
+    callback search-drivers();
+    callback open-driver-page();
     callback back-requested();
     callback next-requested();
     callback create-requested();
     callback close-requested();
     callback draft-changed();
+    callback os-changed();
 
     changed theme-index => {
         root.apply-theme();
@@ -136,9 +157,12 @@ export component CreateWindow inherits Window {
                                 }
                                 Text { text: "Operating system"; color: Palette.foreground; }
                                 ComboBox {
-                                    model: ["Windows", "Linux", "Other"];
+                                    model: ["Windows 11", "Windows 10 or older", "Linux", "Other"];
                                     current-index <=> root.os-index;
-                                    selected(value) => { root.draft-changed(); }
+                                    selected(value) => { root.os-changed(); }
+                                }
+                                if root.windows-11-status != "": MutedText {
+                                    text: root.windows-11-status;
                                 }
                                 Text { text: "Description"; color: Palette.foreground; }
                                 LineEdit {
@@ -156,14 +180,66 @@ export component CreateWindow inherits Window {
                                     toggled => { root.draft-changed(); }
                                 }
                                 Text { text: "ISO path"; color: Palette.foreground; }
-                                LineEdit {
-                                    text <=> root.iso-path;
-                                    placeholder-text: "/home/user/Downloads/install.iso";
-                                    enabled: root.use-iso;
-                                    edited(text) => { root.draft-changed(); }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        text <=> root.iso-path;
+                                        placeholder-text: "/home/user/Downloads/install.iso";
+                                        enabled: root.use-iso;
+                                        horizontal-stretch: 1;
+                                        edited(text) => { root.draft-changed(); }
+                                    }
+                                    Button {
+                                        text: "Browse…";
+                                        accessible-label: "Browse for installation media";
+                                        clicked => { root.browse-iso(); }
+                                    }
                                 }
                                 MutedText {
                                     text: "The ISO is attached as read-only optical media. Leave this step empty to install later.";
+                                }
+                                if root.windows-guest: Panel {
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        SectionTitle { text: "Drivers for Windows"; }
+                                        MutedText {
+                                            text: "Windows has no drivers for VirtIO, the fast virtual disk and network. Without them, Windows Setup shows an empty list of disks. They are on a second disc, virtio-win.iso, which stays in a drive of its own beside the installation media.";
+                                        }
+                                        CheckBox {
+                                            text: "Attach the driver disc";
+                                            checked <=> root.use-drivers;
+                                            toggled => { root.draft-changed(); }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            LineEdit {
+                                                text <=> root.driver-iso;
+                                                placeholder-text: "/home/user/Downloads/virtio-win.iso";
+                                                enabled: root.use-drivers;
+                                                horizontal-stretch: 1;
+                                                edited(text) => { root.draft-changed(); }
+                                            }
+                                            Button {
+                                                text: "Browse…";
+                                                accessible-label: "Browse for the driver disc";
+                                                clicked => { root.browse-drivers(); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Button {
+                                                text: "Search again";
+                                                clicked => { root.search-drivers(); }
+                                            }
+                                            Button {
+                                                text: "Open download page";
+                                                clicked => { root.open-driver-page(); }
+                                            }
+                                        }
+                                        MutedText { text: root.drivers-status; }
+                                    }
                                 }
                             }
 
@@ -194,6 +270,13 @@ export component CreateWindow inherits Window {
                                     value <=> root.disk-gib;
                                     edited(value) => { root.draft-changed(); }
                                 }
+                                Text { text: "Disk connection"; color: Palette.foreground; }
+                                ComboBox {
+                                    model: ["Automatic", "VirtIO", "VirtIO SCSI", "SATA"];
+                                    current-index <=> root.disk-bus-index;
+                                    selected(value) => { root.draft-changed(); }
+                                }
+                                MutedText { text: root.disk-bus-status; }
                                 Text { text: "Disk format"; color: Palette.foreground; }
                                 ComboBox {
                                     model: ["qcow2", "raw"];
@@ -209,15 +292,39 @@ export component CreateWindow inherits Window {
                                 spacing: 10px;
                                 Text { text: "Firmware"; color: Palette.foreground; }
                                 ComboBox {
-                                    model: ["BIOS", "UEFI", "UEFI with Secure Boot"];
+                                    model: ["Legacy BIOS", "UEFI"];
                                     current-index <=> root.firmware-index;
                                     selected(value) => { root.draft-changed(); }
+                                }
+                                MutedText {
+                                    text: root.firmware-index == 0
+                                        ? "For old systems. Legacy BIOS has no Secure Boot, and Windows 11 does not install on it."
+                                        : "For current systems. Changing the firmware after the installation usually keeps the guest from starting.";
+                                }
+                                CheckBox {
+                                    text: "Secure Boot";
+                                    checked <=> root.secure-boot;
+                                    enabled: root.secure-boot-available;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                MutedText { text: root.secure-boot-status; }
+                                CheckBox {
+                                    text: "Virtual TPM 2.0";
+                                    checked <=> root.tpm-enabled;
+                                    enabled: root.tpm-available;
+                                    toggled => { root.draft-changed(); }
+                                }
+                                if !root.tpm-available: MutedText {
+                                    text: "A virtual TPM needs the package swtpm.";
                                 }
                                 Text { text: "Chipset"; color: Palette.foreground; }
                                 ComboBox {
                                     model: ["Q35", "i440FX"];
                                     current-index <=> root.chipset-index;
                                     selected(value) => { root.draft-changed(); }
+                                }
+                                if root.windows-11-status != "": MutedText {
+                                    text: root.windows-11-status;
                                 }
                             }
 
@@ -287,6 +394,12 @@ export component CreateWindow inherits Window {
                         }
                     }
 
+                    if root.step == 8 && root.missing-drivers: CheckBox {
+                        text: "Create it anyway. Windows Setup will not find the disk without a driver.";
+                        checked <=> root.accept-missing-drivers;
+                        toggled => { root.draft-changed(); }
+                    }
+
                     if root.step == 8: CheckBox {
                         text: "I confirm creation of a new disk and a powered-off virtual machine.";
                         checked <=> root.confirmed;
@@ -353,7 +466,7 @@ export component CreateWindow inherits Window {
                 }
                 Button {
                     text: "Create";
-                    enabled: root.step == 8 && root.confirmed && !root.busy;
+                    enabled: root.step == 8 && root.can-create && !root.busy;
                     min-height: 32px;
                     max-height: 32px;
                     vertical-stretch: 0;

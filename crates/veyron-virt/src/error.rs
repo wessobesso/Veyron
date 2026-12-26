@@ -16,6 +16,21 @@ pub fn map_virt_error(err: VirtError, context: &str) -> Error {
     map_error_kind(kind, message)
 }
 
+/// Why a paused machine does not continue. After an internal error QEMU only
+/// accepts a reset, and says so without the reason.
+pub fn resume_error(err: VirtError) -> Error {
+    match needs_reset(err.message()) {
+        true => Error::InvalidState(NEEDS_RESET.into()),
+        false => map_virt_error(err, "resume virtual machine"),
+    }
+}
+
+const NEEDS_RESET: &str = "QEMU stopped this machine after an internal error and cannot continue it. What was not saved in the guest is lost; the only way out is Force Stop and a new start. The reason is at the end of the QEMU log of the machine, for the system connection in /var/log/libvirt/qemu (readable by root).";
+
+fn needs_reset(message: &str) -> bool {
+    message.contains("Resetting the Virtual Machine is required")
+}
+
 fn map_error_kind(kind: MappedKind, message: impl Into<String>) -> Error {
     let message = message.into();
     match kind {
@@ -86,6 +101,14 @@ fn looks_like_connect_failure(message: &str) -> bool {
 mod tests {
     use super::*;
     use veyron_core::error::Error;
+
+    #[test]
+    fn a_resume_that_needs_a_reset_is_explained() {
+        assert!(needs_reset("internal error: unable to execute QEMU command 'cont': Resetting the Virtual Machine is required"));
+        assert!(!needs_reset("domain is already running"));
+        assert!(NEEDS_RESET.contains("Force Stop"));
+        assert!(NEEDS_RESET.contains("/var/log/libvirt/qemu"));
+    }
 
     #[test]
     fn permission_and_auth_codes_map_to_permission_denied() {

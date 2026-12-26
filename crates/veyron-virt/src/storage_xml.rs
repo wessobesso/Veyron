@@ -91,7 +91,7 @@ pub fn attach_iso(xml: &str, target: &str, iso_path: &str) -> Result<String> {
     require_domain_xml(xml)?;
     let devices = devices_block(xml)?;
     let block = find_device(&devices, target, "cdrom")?.to_string();
-    let updated_block = set_cdrom_source(&block, Some(iso_path))?;
+    let updated_block = set_cdrom_source(&plain_drive(&block), Some(iso_path))?;
     let devices = devices.replacen(&block, &updated_block, 1);
     let updated = replace_devices(xml, &devices)?;
     preserve_storage_edit(xml, &updated, &[])?;
@@ -103,7 +103,7 @@ pub fn detach_iso(xml: &str, target: &str) -> Result<String> {
     require_domain_xml(xml)?;
     let devices = devices_block(xml)?;
     let block = find_device(&devices, target, "cdrom")?.to_string();
-    let updated_block = set_cdrom_source(&block, None)?;
+    let updated_block = set_cdrom_source(&plain_drive(&block), None)?;
     let devices = devices.replacen(&block, &updated_block, 1);
     let updated = replace_devices(xml, &devices)?;
     preserve_storage_edit(xml, &updated, &[])?;
@@ -158,7 +158,7 @@ fn require_optical_bus(xml: &str, bus: StorageControllerKind) -> Result<()> {
     }
 }
 
-fn ensure_controller(devices: &str, bus: StorageControllerKind) -> Result<String> {
+pub(crate) fn ensure_controller(devices: &str, bus: StorageControllerKind) -> Result<String> {
     let needed = match bus {
         StorageControllerKind::Scsi => Some(("scsi", "virtio-scsi")),
         StorageControllerKind::Sata => Some(("sata", "")),
@@ -218,7 +218,11 @@ pub(crate) fn ensure_nvme_controller(devices: &str, vm_uuid: &str) -> Result<Str
     )
 }
 
-fn next_target(devices: &str, bus: StorageControllerKind, cdrom: bool) -> Result<String> {
+pub(crate) fn next_target(
+    devices: &str,
+    bus: StorageControllerKind,
+    cdrom: bool,
+) -> Result<String> {
     let used: Vec<String> = elements(devices, "disk")
         .into_iter()
         .filter_map(|disk| first_element(disk, "target").and_then(|target| attr_of(target, "dev")))
@@ -266,6 +270,18 @@ fn find_device<'a>(devices: &'a str, target: &str, device: &str) -> Result<&'a s
                 "{device} target {target} is not attached to this virtual machine"
             ))
         })
+}
+
+/// A drive whose disc is changed by hand is no longer the one for the drivers.
+fn plain_drive(block: &str) -> String {
+    match first_element(block, "alias") {
+        Some(alias)
+            if attr_of(alias, "name").as_deref() == Some(crate::domain_xml::DRIVER_DRIVE) =>
+        {
+            block.replacen(alias, "", 1)
+        }
+        _ => block.to_string(),
+    }
 }
 
 fn set_cdrom_source(block: &str, iso_path: Option<&str>) -> Result<String> {

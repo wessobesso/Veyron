@@ -1,23 +1,33 @@
 # Maintainer: Veyron contributors <https://github.com/wessobesso/Veyron>
 #
-# Builds Veyron from a release tarball. To build the current checkout instead,
-# run packaging/arch/build-local.sh, which uses this file unchanged.
+# Builds Veyron, and the DynamicGPU release it was tested with, from their
+# release tarballs. To build the current checkout instead, run
+# packaging/arch/build-local.sh, which uses this file unchanged.
+#
+# DynamicGPU (MIT, https://github.com/wessobesso/Dynamic_GPU) is installed as
+# /usr/bin/dynamicgpu, exactly as its own package installs it, so that its
+# menu, its setup, its libvirt check, switching, and `dynamicgpu run` work
+# unchanged. The package therefore replaces a separately installed
+# `dynamicgpu` package instead of installing a second copy.
 
 pkgname=veyron
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
-pkgdesc='Desktop manager for QEMU/KVM virtual machines, with GPU passthrough'
+# The DynamicGPU release tag, and the version its program reports.
+_dynamicgpu_tag=0.1.0
+_dynamicgpu_version=0.1.0
+pkgdesc='Desktop manager for QEMU/KVM virtual machines, with GPU passthrough and DynamicGPU'
 arch=('x86_64')
 url='https://github.com/wessobesso/Veyron'
-license=('GPL-3.0-or-later')
+license=('GPL-3.0-or-later' 'MIT' 'BSD-2-Clause-Patent')
 # Linked: libvirt, fontconfig, freetype2. Loaded at run time by the window
 # toolkit: Wayland or X11, xkbcommon, and EGL/OpenGL (software rendering is
-# the fallback).
+# the fallback). kmod and systemd: DynamicGPU's modprobe, loginctl, journalctl.
 depends=('gcc-libs' 'glibc' 'libvirt' 'fontconfig' 'freetype2'
          'wayland' 'libxkbcommon' 'libglvnd'
          'libx11' 'libxcursor' 'libxi' 'libxkbcommon-x11'
          'qemu-system-x86' 'qemu-img' 'edk2-ovmf'
-         'hicolor-icon-theme')
+         'hicolor-icon-theme' 'kmod' 'systemd' 'tar')
 makedepends=('cargo' 'pkgconf')
 checkdepends=('desktop-file-utils' 'appstream')
 optdepends=('swtpm: virtual TPM 2.0, needed by Windows 11 guests'
@@ -25,17 +35,35 @@ optdepends=('swtpm: virtual TPM 2.0, needed by Windows 11 guests'
             'dnsmasq: the default NAT network of libvirt'
             'virt-viewer: open consoles in an external viewer'
             'xdg-desktop-portal: file dialogs (or kdialog, or zenity)'
-            'polkit: authorization for runtime GPU switching (pkexec)'
-            'dynamicgpu: runtime GPU switching and programs on the primary GPU, a separate project'
-            'nvidia-utils: programs on an NVIDIA primary GPU (PRIME render offload)')
+            'polkit: authorization for runtime GPU switching, and for ISOs on removable drives (pkexec)'
+            'nvidia-utils: NVIDIA primary GPU, and Run on GPU (PRIME render offload)'
+            'hwdata: GPU model names in DynamicGPU'
+            'sudo: DynamicGPU asks the desktop questions as the desktop user during a switch'
+            'qt6-tools: DynamicGPU asks KWin which GPU draws the screens (qdbus6)'
+            'wayland-utils: DynamicGPU confirms that the desktop still works (wayland-info)'
+            'wireplumber: DynamicGPU checks that sound survives a switch (wpctl)'
+            'kwin: the desktop that DynamicGPU keeps on the host GPU'
+            'plasma-workspace: the desktop session that DynamicGPU checks during a switch'
+            'pipewire: DynamicGPU checks that sound survives a switch'
+            'konsole: opening DynamicGPU from the application menu'
+            'zstd: importing exports packed as .tar.zst'
+            'xz: importing exports packed as .tar.xz')
+provides=("dynamicgpu=$_dynamicgpu_version")
+conflicts=('dynamicgpu')
 install=veyron.install
 # The release profile already strips the binary and uses thin LTO.
 options=('!lto' '!debug')
-source=("$pkgname-$pkgver.tar.gz::https://codeload.github.com/wessobesso/Veyron/tar.gz/refs/tags/v$pkgver")
-sha256sums=('44c7a037215bf63588b36e6fd4031cef60378cf87137ccfccc1551e5498e44cf')
+source=("$pkgname-$pkgver.tar.gz::https://codeload.github.com/wessobesso/Veyron/tar.gz/refs/tags/v$pkgver"
+        "dynamicgpu-$_dynamicgpu_tag.tar.gz::https://codeload.github.com/wessobesso/Dynamic_GPU/tar.gz/refs/tags/v$_dynamicgpu_tag")
+sha256sums=('SKIP'
+            '134568575c71e9ad86cc845064bf41f9ddba1db8e6fc91c86f508e97bc9c76db')
 
 _srcdir() {
   printf '%s' "$srcdir/Veyron-$pkgver"
+}
+
+_dynamicgpu_srcdir() {
+  printf '%s' "$srcdir/Dynamic_GPU-$_dynamicgpu_tag"
 }
 
 # Build paths end up in panic messages. Map them to neutral names, so the
@@ -47,24 +75,33 @@ _rust_env() {
 }
 
 prepare() {
-  cd "$(_srcdir)"
   export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  local host
+  host=$(rustc -vV | sed -n 's/host: //p')
+  (cd "$(_srcdir)" && cargo fetch --locked --target "$host")
+  (cd "$(_dynamicgpu_srcdir)" && cargo fetch --locked --target "$host")
 }
 
 build() {
-  cd "$(_srcdir)"
   _rust_env
-  cargo build --frozen --release --package veyron
+  (cd "$(_srcdir)" && cargo build --frozen --release --package veyron)
+  # As DynamicGPU's own package builds it.
+  (cd "$(_dynamicgpu_srcdir)" && cargo build --frozen --release --package dynamicgpu-cli)
 }
 
 check() {
-  cd "$(_srcdir)"
   _rust_env
+  cd "$(_srcdir)"
   # Never create, start, or read virtual machines while packaging.
   VEYRON_SKIP_LIBVIRT=1 cargo test --frozen --workspace
   desktop-file-validate data/io.github.wessobesso.Veyron.desktop
   appstreamcli validate --no-net data/io.github.wessobesso.Veyron.metainfo.xml
+  cd "$(_dynamicgpu_srcdir)"
+  cargo test --frozen --workspace
+  # The bundled program must be the release that Veyron knows how to use.
+  target/release/dynamicgpu --version | grep -qx "dynamicgpu $_dynamicgpu_version"
+  target/release/dynamicgpu run --help >/dev/null
+  target/release/dynamicgpu switch-to-vm --help | grep -q -- --authorize
 }
 
 package() {
@@ -78,4 +115,25 @@ package() {
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
   install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/docs" docs/*.md
+  # The notice for Microsoft's public certificates in the program.
+  install -Dm644 crates/veyron-virt/assets/secure-boot/LICENSE.txt \
+    "$pkgdir/usr/share/licenses/$pkgname/secure-boot-certificates-LICENSE"
+
+  # DynamicGPU, laid out as its own package lays it out. Its history and
+  # research files are left out there too: they describe one laptop.
+  cd "$(_dynamicgpu_srcdir)"
+  install -Dm755 target/release/dynamicgpu "$pkgdir/usr/bin/dynamicgpu"
+  install -Dm644 -t "$pkgdir/usr/share/applications" packaging/dynamicgpu.desktop
+  # Stops the removal of this package while the GPU is not with Linux.
+  install -Dm644 packaging/arch/dynamicgpu-remove.hook \
+    "$pkgdir/usr/share/libalpm/hooks/dynamicgpu-remove.hook"
+  sed -i "s/^Target = dynamicgpu$/Target = $pkgname/" \
+    "$pkgdir/usr/share/libalpm/hooks/dynamicgpu-remove.hook"
+  grep -qx "Target = $pkgname" "$pkgdir/usr/share/libalpm/hooks/dynamicgpu-remove.hook"
+  install -Dm644 -t "$pkgdir/usr/share/doc/dynamicgpu" README.md CHANGELOG.md
+  install -Dm644 -t "$pkgdir/usr/share/doc/dynamicgpu/docs" \
+    docs/{INSTALL,USAGE,OFFLOAD,INTEGRATION,ARCHITECTURE,COMPATIBILITY,VERIFICATION}.md \
+    docs/{NVIDIA,AMD,INTEL}_SWITCHING.md
+  # MIT: the copyright and permission notice go with every copy.
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/DynamicGPU-LICENSE"
 }

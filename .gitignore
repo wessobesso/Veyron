@@ -3,6 +3,19 @@
 **/*.rs.bk
 *.pdb
 
+# Packages, and what makepkg leaves beside a PKGBUILD
+*.pkg.tar.*
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/*.tar.gz
+/packaging/arch/Veyron/
+/aur-veyron/
+
+# Caches
+__pycache__/
+*.pyc
+.cache/
+
 # Virtual machine disks, firmware state, and media
 *.qcow2
 *.qcow
@@ -16,6 +29,7 @@
 *.overlay
 *.fd
 *.save
+*.nvram
 
 # Secrets and local configuration
 .env
@@ -23,8 +37,14 @@
 *.pem
 *.key
 *.p12
+*.pfx
+id_rsa*
+id_ed25519*
 credentials*
 secrets*
+# Source files with such a name are not secrets.
+!credentials*.rs
+!secrets*.rs
 *.local
 *.local.*
 /.cargo/

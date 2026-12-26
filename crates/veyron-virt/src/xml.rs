@@ -26,6 +26,7 @@ pub struct ParsedDomain {
     pub audio: String,
     pub usb: UsbController,
     pub tpm: bool,
+    pub guest_sleep: bool,
     pub host_pci_devices: Vec<PciAddress>,
     /// The definition contains host PCI devices. Otherwise they are only noted.
     pub has_pci_hostdev: bool,
@@ -103,6 +104,7 @@ impl ParsedDomain {
             audio: parse_audio(xml),
             usb: parse_usb(xml),
             tpm: xml.contains("<tpm"),
+            guest_sleep: crate::settings_xml::guest_sleep(xml),
             host_pci_devices,
             has_pci_hostdev,
             gpu_mode,
@@ -120,6 +122,7 @@ impl ParsedDomain {
             },
             description: self.description.clone(),
             state,
+            reason: Default::default(),
             memory_mib: self.memory_mib,
             vcpus: self.vcpus,
             os_type: self.os_type.clone(),
@@ -141,6 +144,7 @@ impl ParsedDomain {
             } else {
                 "None".into()
             },
+            guest_sleep: self.guest_sleep,
         }
     }
 
@@ -362,7 +366,7 @@ fn parse_firmware(os_block: &str) -> FirmwareKind {
     }
 }
 
-fn parse_memory_mib(xml: &str) -> Option<u32> {
+pub(crate) fn parse_memory_mib(xml: &str) -> Option<u32> {
     let block = first_element(xml, "memory")?;
     let value: u64 = inner_of(block)?.parse().ok()?;
     let unit = attr_of(block, "unit").unwrap_or_else(|| "KiB".to_string());

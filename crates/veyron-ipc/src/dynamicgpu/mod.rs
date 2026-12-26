@@ -9,16 +9,15 @@
 //!
 //! Two engines can run the switch:
 //!
-//! - the transfer scripts in `reports/r0`. They are physically verified, but
-//!   only on the one computer that they name;
-//! - the `dynamicgpu` program, with a separate switching module for NVIDIA, AMD,
-//!   and Intel GPUs on Intel or AMD computers. Veyron uses its interface for
-//!   programs (`--json --authorize`), which never asks and answers in JSON.
-//!   Only its hardware test build can change a device, and it has passed
-//!   simulated tests only.
+//! - the `dynamicgpu` program, which the Veyron package installs. Veyron uses
+//!   its interface for programs (`--json --authorize`), which never asks and
+//!   answers in JSON. It moves NVIDIA GPUs; AMD and Intel are not supported.
+//! - the older transfer scripts in `reports/r0` of a DynamicGPU checkout. They
+//!   work only on the one computer that they name.
 //!
-//! The scripts move the GPU that they name, because that is the verified way.
-//! The program moves any other GPU. A GPU returns with the engine that moved it.
+//! The program is preferred. The scripts are used only where no program can
+//! switch, or to return a GPU that they moved: a GPU returns with the engine
+//! that moved it.
 //!
 //! The program's `run` command also starts single programs on the primary GPU
 //! while Linux has it (`run.rs`). Programs started that way block a transfer
@@ -60,7 +59,10 @@ const DYNAMICGPU_STATE: &str = "/var/lib/dynamicgpu";
 /// The name of its source folder.
 const FOLDER: &str = "DynamicGPU";
 /// Ends every message about a DynamicGPU that cannot be found.
-const FIX: &str = "To fix this, open Preferences > GPU and choose the DynamicGPU folder, or let Veyron search for it";
+const FIX: &str = "To fix this, open Preferences > GPU and choose the DynamicGPU folder, or let Veyron search for it. The Veyron package installs DynamicGPU as /usr/bin/dynamicgpu";
+/// Where the Veyron package, and DynamicGPU's own package, install the
+/// program. Searched even when `PATH` does not contain it.
+pub(super) const PACKAGED: &str = "/usr/bin/dynamicgpu";
 /// Marks a test copy. It runs without root and never touches hardware.
 const SIMULATED: &str = "SIMULATED";
 /// More than any valid answer. Protects against a program that never stops.
@@ -305,6 +307,7 @@ impl DynamicGpuProgram {
         &self,
         scripts: Option<&Scripts>,
         program: Option<&Program>,
+        moves: &[PciAddress],
         request: &TransferRequest,
     ) -> std::result::Result<TransferEngine, String> {
         let covered =
@@ -314,31 +317,44 @@ impl DynamicGpuProgram {
         // left a switch unfinished. Then the GPU is the program's in both
         // directions: its state explains what to do, and the scripts must
         // never touch the GPU.
-        let held_by_program = match program {
-            Some(program) => matches!(
-                self.status(program)?.recorded,
+        let status = program.map(|program| self.status(program)).transpose()?;
+        let held_by_program = status.as_ref().is_some_and(|status| {
+            matches!(
+                status.recorded,
                 Some(
                     Position::Vm
                         | Position::Moving
                         | Position::NeedsAttention
                         | Position::RebootRequired
                 )
-            ),
-            None => false,
-        };
-        let only_the_program = "The dynamicgpu program moved this GPU or did not finish a switch, and only its hardware test build can return or recover it. Use that build (dynamicgpu status explains the state), or restart the computer.";
+            )
+        });
+        // Its record says "host" both after its own return and while the
+        // scripts have the GPU. The drivers tell these apart.
+        let with_linux = status
+            .as_ref()
+            .is_some_and(|status| status.is_with_linux(&request.devices));
+        let only_the_program = "The dynamicgpu program moved this GPU or did not finish a switch, and this build of it cannot return or recover it. Install DynamicGPU 0.1.0 or newer (dynamicgpu status explains the state), or restart the computer.";
         match request.direction {
             _ if held_by_program => match switching {
                 Some(_) => Ok(TransferEngine::Program),
                 None => Err(only_the_program.into()),
             },
+            // Scripts for a GPU that the program does not move still work.
+            TransferDirection::ToGuest
+                if switching.is_some() && (!covered || same_devices(moves, &request.devices)) =>
+            {
+                Ok(TransferEngine::Program)
+            }
             TransferDirection::ToGuest if covered => Ok(TransferEngine::Scripts),
-            TransferDirection::ToGuest if switching.is_some() => Ok(TransferEngine::Program),
+            TransferDirection::ToHost if with_linux => {
+                Err("Linux already has every part of this GPU, so there is nothing to return.".into())
+            }
             TransferDirection::ToHost if covered => Ok(TransferEngine::Scripts),
             TransferDirection::ToHost => Err("DynamicGPU did not move this GPU since the computer started, so it does not return it. Restart the computer to give the GPU back to the host.".into()),
             TransferDirection::ToGuest => Err(match program {
                 Some(program) => format!(
-                    "{} can check this computer but not switch: only DynamicGPU's hardware test build can move a GPU{}",
+                    "{} can check this computer but not move a GPU; install DynamicGPU 0.1.0 or newer{}",
                     program.describe(),
                     match scripts {
                         Some(scripts) => format!(
@@ -367,15 +383,15 @@ fn availability(
         .filter(|(program, selection)| program.can_switch && !selection.primary_devices.is_empty());
     let mut engines = Vec::new();
     let mut devices = Vec::new();
-    if let Some(scripts) = scripts {
-        engines.push(TransferEngine::Scripts);
-        devices.extend(scripts.devices());
-    }
     if let Some((_, selection)) = switching {
         engines.push(TransferEngine::Program);
-        for device in &selection.primary_devices {
-            if !devices.contains(device) {
-                devices.push(device.clone());
+        devices.extend(selection.primary_devices.iter().cloned());
+    }
+    if let Some(scripts) = scripts {
+        engines.push(TransferEngine::Scripts);
+        for device in scripts.devices() {
+            if !devices.contains(&device) {
+                devices.push(device);
             }
         }
     }
@@ -385,9 +401,9 @@ fn availability(
                 .map(|program| program.version.clone())
                 .or_else(|| scripts.map(|scripts| scripts.version.clone()))
                 .unwrap_or_else(|| "unknown".into()),
-            program: scripts
-                .map(|scripts| scripts.root.display().to_string())
-                .or_else(|| program.map(|program| program.path.display().to_string()))
+            program: switching
+                .map(|(program, _)| program.path.display().to_string())
+                .or_else(|| scripts.map(|scripts| scripts.root.display().to_string()))
                 .unwrap_or_default(),
             devices,
             simulated: scripts.is_some_and(|scripts| scripts.simulated)
@@ -405,7 +421,7 @@ fn availability(
                     selection.status.label()
                 )
             } else {
-                "Switching needs DynamicGPU's hardware test build (cargo build --release --features physical-switching), which has passed simulated tests only.".into()
+                "Moving a GPU needs DynamicGPU 0.1.0 or newer, which the Veyron package installs as /usr/bin/dynamicgpu.".into()
             },
             problem.map_or_else(String::new, |problem| format!(" Its transfer scripts: {problem}"))
         ),
@@ -425,8 +441,10 @@ fn availability(
     DynamicGpuAvailability::PresentUnconnected { reason }
 }
 
-/// Where DynamicGPU usually is: its program in `PATH`, a checkout next to a
-/// folder that contains Veyron, the home folder, or a system folder.
+/// Where DynamicGPU usually is, in this order: its program in `PATH`, the
+/// packaged program, a checkout next to a folder that contains Veyron or in
+/// the home folder, or a system folder. The first program found is used,
+/// unless a later one can switch and it cannot.
 fn usual_places(
     path: Option<OsString>,
     home: Option<PathBuf>,
@@ -439,6 +457,7 @@ fn usual_places(
         .map(|folder| folder.join(PROGRAM))
         .filter(|path| path.is_file())
         .collect();
+    places.push(PathBuf::from(PACKAGED));
     places.extend(
         veyron
             .iter()
@@ -523,15 +542,33 @@ impl DynamicGpuIntegration for DynamicGpuProgram {
         )
     }
 
+    fn releases(&self, devices: &[PciAddress]) -> Vec<u32> {
+        // The transfer scripts expect every program to be closed.
+        let program = self
+            .state()
+            .program
+            .clone()
+            .filter(|program| program.can_switch);
+        program
+            .and_then(|program| self.status(&program).ok())
+            .map(|status| status.releases(devices))
+            .unwrap_or_default()
+    }
+
     fn preflight(&self, request: &TransferRequest) -> Result<TransferPreflight> {
         let state = self.state();
         if !state.availability.is_usable() {
             return Err(Error::DynamicGpuUnavailable(state.availability.describe()));
         }
         let (scripts, program) = (state.scripts.clone(), state.program.clone());
+        let moves = state
+            .selection
+            .as_ref()
+            .map(|selection| selection.primary_devices.clone())
+            .unwrap_or_default();
         // Asking DynamicGPU takes time, and the window reads the state meanwhile.
         drop(state);
-        let engine = self.engine(scripts.as_ref(), program.as_ref(), request);
+        let engine = self.engine(scripts.as_ref(), program.as_ref(), &moves, request);
         match engine {
             Err(reason) => Ok(TransferPreflight {
                 checks: vec![PreflightCheck {

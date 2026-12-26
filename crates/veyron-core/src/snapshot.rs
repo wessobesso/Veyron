@@ -323,7 +323,7 @@ pub fn restore_effect_summary(vm_state: VmPowerState, snapshot: &SnapshotSummary
             "This snapshot has no memory state. Restoration powers the virtual machine off and loads the snapshot disk contents.".into(),
         );
     }
-    if matches!(vm_state, VmPowerState::Running | VmPowerState::Paused) {
+    if vm_state.is_active() {
         parts.push(
             "The virtual machine is currently active. Restoration discards the current unsaved guest state.".into(),
         );

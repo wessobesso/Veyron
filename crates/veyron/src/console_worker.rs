@@ -30,8 +30,13 @@ pub enum Command {
     Connect(Option<String>),
     Disconnect,
     Input(ConsoleInput),
+    /// The pixels that the window has for the picture.
+    Resize(u32, u32),
     Close,
 }
+
+/// A window that is being resized reports many sizes. The guest gets the last.
+const RESIZE_PAUSE: Duration = Duration::from_millis(250);
 
 /// How long the worker sleeps at most. Anything that happens wakes it.
 const IDLE: Duration = Duration::from_millis(250);
@@ -145,16 +150,17 @@ enum End {
 
 impl Worker {
     pub fn run(self) {
+        let mut size = None;
         let mut password = None;
         let mut again = false;
         loop {
-            let (state, status) = match self.connect(&mut password, again) {
+            let (state, status) = match self.connect(&mut password, &mut size, again) {
                 Attempt::Closed => return,
                 Attempt::Stopped(state, status) => (state, status),
                 Attempt::Connected(session, target) => {
                     let since = Instant::now();
                     self.state(ConsoleConnectionState::Connected, target);
-                    match self.relay(*session, &mut password) {
+                    match self.relay(*session, &mut password, &mut size) {
                         End::Closed => return,
                         End::Again => {
                             again = false;
@@ -187,6 +193,7 @@ impl Worker {
                         break;
                     }
                     Ok(Command::Close) | Err(_) => return,
+                    Ok(Command::Resize(width, height)) => size = Some((width, height)),
                     Ok(Command::Disconnect | Command::Input(_)) => {}
                 }
             }
@@ -204,7 +211,12 @@ impl Worker {
     }
 
     /// Try until the console answers, the time is over, or waiting is useless.
-    fn connect(&self, password: &mut Option<String>, again: bool) -> Attempt {
+    fn connect(
+        &self,
+        password: &mut Option<String>,
+        size: &mut Option<(u32, u32)>,
+        again: bool,
+    ) -> Attempt {
         let (state, wait, message) = if again {
             (
                 ConsoleConnectionState::Reconnecting,
@@ -263,6 +275,7 @@ impl Worker {
                         return Attempt::Stopped(state, status);
                     }
                     Ok(Command::Connect(new)) => *password = new.or(password.take()),
+                    Ok(Command::Resize(width, height)) => *size = Some((width, height)),
                     Ok(Command::Input(_)) => {}
                 }
             }
@@ -270,20 +283,35 @@ impl Worker {
     }
 
     /// Pass input and frames on until the connection ends.
-    fn relay(&self, mut session: ConsoleSession, password: &mut Option<String>) -> End {
+    fn relay(
+        &self,
+        mut session: ConsoleSession,
+        password: &mut Option<String>,
+        size: &mut Option<(u32, u32)>,
+    ) -> End {
+        // A new connection knows nothing about the window yet.
+        let mut resize_at = size.map(|_| Instant::now());
         let mut dirty = false;
         // What the window expects from a new connection.
         let mut absolute = true;
         let mut cursor = None;
         let mut position = None;
         loop {
-            session.wait(self.commands.bell.as_fd(), IDLE);
+            let pause = resize_at.map_or(IDLE, |at| {
+                at.saturating_duration_since(Instant::now()).min(IDLE)
+            });
+            session.wait(self.commands.bell.as_fd(), pause);
             // Before the commands are read, so that none can be missed.
             self.commands.quiet();
             let mut inputs = Vec::new();
             loop {
                 match self.commands.receiver.try_recv() {
                     Ok(Command::Input(input)) => inputs.push(input),
+                    Ok(Command::Resize(width, height)) => {
+                        if size.replace((width, height)) != Some((width, height)) {
+                            resize_at = Some(Instant::now() + RESIZE_PAUSE);
+                        }
+                    }
                     Ok(Command::Disconnect) => return End::Disconnected,
                     Ok(Command::Connect(new)) => {
                         *password = new.or(password.take());
@@ -296,6 +324,14 @@ impl Worker {
             for input in without_stale_moves(inputs) {
                 if let Err(error) = session.send_input(&input) {
                     return End::Lost(error);
+                }
+            }
+            if resize_at.is_some_and(|at| Instant::now() >= at) {
+                resize_at = None;
+                if let Some((width, height)) = *size {
+                    if let Err(error) = session.request_desktop_size(width, height) {
+                        return End::Lost(error);
+                    }
                 }
             }
             match session.poll() {

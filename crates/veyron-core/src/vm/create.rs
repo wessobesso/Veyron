@@ -26,6 +26,10 @@ pub struct VmCreateRequest {
     pub config: VmConfig,
     pub disk: DiskCreateSpec,
     pub iso_path: Option<String>,
+    /// A second drive with the VirtIO drivers for Windows.
+    pub driver_iso_path: Option<String>,
+    /// The user knows that Windows Setup will not find the disk by itself.
+    pub accept_missing_drivers: bool,
     pub confirmed: bool,
 }
 
@@ -35,6 +39,8 @@ impl VmCreateRequest {
             config,
             disk: DiskCreateSpec::default(),
             iso_path: None,
+            driver_iso_path: None,
+            accept_missing_drivers: false,
             confirmed: false,
         }
     }
@@ -45,6 +51,7 @@ impl VmCreateRequest {
         }
         self.config.validate()?;
         validate_machine_name(&self.config.name)?;
+        crate::hardware::validate_firmware_choice(self.config.chipset, self.config.firmware, None)?;
         if self.config.memory.size_mib < 256 {
             return Err(Error::InvalidConfig(
                 "memory must be at least 256 MiB".into(),
@@ -63,6 +70,7 @@ impl VmCreateRequest {
         if let Some(iso) = self.iso_path.as_deref() {
             validate_iso_path(iso)?;
         }
+        crate::windows_media::validate(self)?;
         if self.config.gpu.role != GpuRole::Emulated && self.config.gpu.host_devices.is_empty() {
             return Err(Error::InvalidConfig(
                 "GPU passthrough requires at least one host PCI address".into(),

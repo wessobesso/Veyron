@@ -1,5 +1,9 @@
+use veyron_core::vm::StateReason;
 use veyron_core::vm::VmPowerState;
-use virt::domain::{DomainState, DomainStateEnum};
+use virt::domain::{
+    DomainPausedReason, DomainRunningReason, DomainShutoffReason, DomainState, DomainStateEnum,
+    DomainStateReason, DomainStateReasonEnum,
+};
 use virt::enumutil::Enum;
 
 /// Map a libvirt domain state onto Veyron's power-state model.
@@ -12,7 +16,8 @@ pub fn map_domain_state(state: DomainStateEnum, managed_save: bool) -> VmPowerSt
         Enum::Known(DomainState::Running | DomainState::Blocked | DomainState::Shutdown) => {
             VmPowerState::Running
         }
-        Enum::Known(DomainState::Paused | DomainState::PMSuspended) => VmPowerState::Paused,
+        Enum::Known(DomainState::Paused) => VmPowerState::Paused,
+        Enum::Known(DomainState::PMSuspended) => VmPowerState::Asleep,
         Enum::Known(DomainState::Shutoff) => {
             if managed_save {
                 VmPowerState::Saved
@@ -25,9 +30,72 @@ pub fn map_domain_state(state: DomainStateEnum, managed_save: bool) -> VmPowerSt
     }
 }
 
+/// Why libvirt says the domain is in its state.
+pub fn map_state_reason(reason: &DomainStateReasonEnum) -> StateReason {
+    let Enum::Known(reason) = reason else {
+        return StateReason::Ordinary;
+    };
+    match reason {
+        DomainStateReason::PMSuspended(_) => StateReason::GuestSleeps,
+        DomainStateReason::Crashed(_) => StateReason::GuestCrashed,
+        DomainStateReason::Paused(Enum::Known(reason)) => match reason {
+            DomainPausedReason::User => StateReason::PausedByUser,
+            DomainPausedReason::IOError => StateReason::DiskError,
+            DomainPausedReason::Watchdog => StateReason::Watchdog,
+            DomainPausedReason::Crashed => StateReason::GuestCrashed,
+            DomainPausedReason::Unknown | DomainPausedReason::APIError => StateReason::Unexplained,
+            DomainPausedReason::ShuttingDown => StateReason::GuestShutdown,
+            _ => StateReason::Working,
+        },
+        DomainStateReason::Paused(Enum::Unknown(_)) => StateReason::Unexplained,
+        DomainStateReason::Running(Enum::Known(reason)) => match reason {
+            DomainRunningReason::Wakeup => StateReason::WokeUp,
+            DomainRunningReason::Unpaused => StateReason::Resumed,
+            DomainRunningReason::Crashed => StateReason::GuestCrashed,
+            _ => StateReason::Ordinary,
+        },
+        DomainStateReason::Shutoff(Enum::Known(reason)) => match reason {
+            DomainShutoffReason::Shutdown => StateReason::GuestShutdown,
+            DomainShutoffReason::Destroyed => StateReason::ForcedOff,
+            DomainShutoffReason::Crashed => StateReason::QemuEnded,
+            DomainShutoffReason::Failed => StateReason::StartFailed,
+            _ => StateReason::Ordinary,
+        },
+        _ => StateReason::Ordinary,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sleeping_guest_is_not_a_paused_machine() {
+        assert_eq!(
+            map_domain_state(Enum::Known(DomainState::PMSuspended), false),
+            VmPowerState::Asleep
+        );
+    }
+
+    #[test]
+    fn a_pause_keeps_its_reason() {
+        let paused =
+            |reason| map_state_reason(&Enum::Known(DomainStateReason::Paused(Enum::Known(reason))));
+        assert_eq!(paused(DomainPausedReason::User), StateReason::PausedByUser);
+        assert_eq!(paused(DomainPausedReason::IOError), StateReason::DiskError);
+        assert_eq!(paused(DomainPausedReason::Watchdog), StateReason::Watchdog);
+        assert_eq!(paused(DomainPausedReason::Snapshot), StateReason::Working);
+        for unwanted in [
+            DomainPausedReason::Unknown,
+            DomainPausedReason::IOError,
+            DomainPausedReason::Watchdog,
+            DomainPausedReason::Crashed,
+        ] {
+            assert!(paused(unwanted).is_problem());
+            assert!(!paused(unwanted).describe().is_empty());
+        }
+        assert!(!paused(DomainPausedReason::User).is_problem());
+    }
 
     #[test]
     fn shutoff_without_save_is_powered_off() {

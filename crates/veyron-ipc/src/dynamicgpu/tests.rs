@@ -50,6 +50,9 @@ impl Simulation {
         for direction in [TransferDirection::ToGuest, TransferDirection::ToHost] {
             let log = simulation.folder.join("log").display().to_string();
             simulation.edit(direction, "@LOG_DIR@", &log);
+            // The tests of `dynamicgpu run` start programs on the GPU of the
+            // files, which would rightly stop these transfers.
+            simulation.edit(direction, "=0000:e2:00.", "=0000:e4:00.");
         }
         simulation
     }
@@ -91,8 +94,8 @@ fn request(direction: TransferDirection) -> TransferRequest {
         operation: "test".into(),
         direction,
         devices: vec![
-            PciAddress::new(0, 0xe2, 0, 0),
-            PciAddress::new(0, 0xe2, 0, 1),
+            PciAddress::new(0, 0xe4, 0, 0),
+            PciAddress::new(0, 0xe4, 0, 1),
         ],
     }
 }
@@ -137,10 +140,10 @@ fn the_folder_or_a_program_in_it_can_be_chosen() {
     let DynamicGpuAvailability::Connected(info) = simulation.program.probe() else {
         panic!("not usable");
     };
-    // The scripts are found above the program, and the scripts move their GPU.
+    // The scripts are found above the program, which is preferred.
     assert_eq!(
         info.engines,
-        [TransferEngine::Scripts, TransferEngine::Program]
+        [TransferEngine::Program, TransferEngine::Scripts]
     );
     assert_eq!(
         simulation.program.state().program.as_ref().unwrap().path,
@@ -161,10 +164,11 @@ fn an_installed_dynamicgpu_is_found_without_configuration() {
         return;
     };
     let script = contract(ToGuest).file;
-    let installed = ["DynamicGPU", "Documents/DynamicGPU", "Projects/DynamicGPU"]
+    let packaged = Path::new(PACKAGED).is_file();
+    let checkout = ["DynamicGPU", "Documents/DynamicGPU", "Projects/DynamicGPU"]
         .iter()
         .any(|folder| home.join(folder).join(script).is_file());
-    if !installed {
+    if !packaged && !checkout {
         eprintln!("skipped: DynamicGPU is not installed");
         return;
     }
@@ -172,6 +176,16 @@ fn an_installed_dynamicgpu_is_found_without_configuration() {
     let found = client.probe();
     assert!(found.is_usable(), "{}", found.describe());
     eprintln!("{}", found.describe());
+    if packaged {
+        let state = client.state();
+        let program = state.program.as_ref().expect("the packaged program");
+        assert_eq!(program.path, Path::new(PACKAGED));
+        assert!(program.can_switch && program.can_run);
+        let DynamicGpuAvailability::Connected(info) = &state.availability else {
+            panic!("not connected");
+        };
+        assert_eq!(info.engines[0], TransferEngine::Program);
+    }
     if let Some(selection) = client.selection() {
         eprintln!(
             "{}: {}; {:?}",
@@ -194,6 +208,11 @@ fn the_search_covers_the_usual_places() {
         Some("/src/Veyron/target/release/veyron".into()),
     );
     assert_eq!(places[0], tools.join(PROGRAM));
+    // The packaged program comes right after PATH, also when PATH lacks it,
+    // and before any checkout.
+    assert_eq!(places[1], PathBuf::from(PACKAGED));
+    let none = usual_places(None, None, None);
+    assert_eq!(none[0], PathBuf::from(PACKAGED));
     for expected in [
         "/src/DynamicGPU",
         "/home/someone/Documents/DynamicGPU",
@@ -340,7 +359,7 @@ fn a_slow_transfer_is_never_ended_and_keeps_the_lock() {
     let journal = simulation.journal();
     assert!(journal.is_locked().unwrap());
     assert!(journal.lock().is_err());
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while journal.is_locked().unwrap() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(50));
@@ -519,23 +538,38 @@ fn scan(gpu: &str) -> (String, String) {
     )
 }
 
+/// Scans until the result is as expected. While a program is being started,
+/// Linux shows its environment as empty for a moment, so one scan can miss it.
+fn assert_scan(gpu: &str, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut started = scan(gpu).0;
+    while started != expected && Instant::now() < deadline {
+        started = scan(gpu).0;
+    }
+    assert_eq!(started, expected);
+}
+
 #[test]
 fn the_launcher_scan_finds_started_programs_but_not_zombies() {
-    // An address that no other test uses, so that tests can run together.
-    let gpu = "0000:fa:00.0";
-    let program = spawn("exec sleep 30", Some(gpu));
-    let other_gpu = spawn("exec sleep 30", Some("0000:fa:00.1"));
-    let plain = spawn("exec sleep 30", None);
-    let typed = spawn("exec env __NV_PRIME_RENDER_OFFLOAD=1 sleep 30", None);
+    // An address that no other test uses, so that tests can run together. It
+    // differs per run, so that a failed run cannot affect the next one.
+    let domain = std::process::id() & 0xffff;
+    let gpu = &format!("{domain:04x}:fa:00.0");
+    // A scan reads every process of the computer, which takes seconds on a
+    // busy one. So each wait has its own limit, and the programs outlive all.
+    let limit = || Instant::now() + Duration::from_secs(30);
+    let program = spawn("exec sleep 300", Some(gpu));
+    let other_gpu = spawn("exec sleep 300", Some(&format!("{domain:04x}:fa:00.1")));
+    let plain = spawn("exec sleep 300", None);
+    let typed = spawn("exec env __NV_PRIME_RENDER_OFFLOAD=1 sleep 300", None);
     // A zombie: it has exited, and nobody collected it yet.
     let zombie = spawn("exit 0", Some(gpu));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = limit();
     while state_of(zombie.id()).as_deref() != Some("Z") {
         assert!(Instant::now() < deadline, "no zombie");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (started, _) = scan(gpu);
-    assert_eq!(started, format!("sleep (PID {})", program.id()));
+    assert_scan(gpu, &format!("sleep (PID {})", program.id()));
     stop(zombie);
     for child in [other_gpu, plain, typed] {
         stop(child);
@@ -544,9 +578,10 @@ fn the_launcher_scan_finds_started_programs_but_not_zombies() {
     // A program that crashed leaves its child behind, which still counts.
     let marker = std::env::temp_dir().join(format!("veyron-scan-{}", std::process::id()));
     let parent = spawn(
-        &format!("sleep 30 & echo $! >{}; wait", marker.display()),
+        &format!("sleep 300 & echo $! >{}; wait", marker.display()),
         Some(gpu),
     );
+    let deadline = limit();
     let child: u32 = loop {
         if let Some(pid) = fs::read_to_string(&marker)
             .ok()
@@ -559,15 +594,9 @@ fn the_launcher_scan_finds_started_programs_but_not_zombies() {
     };
     stop(program);
     stop(parent);
-    assert_eq!(scan(gpu).0, format!("sleep (PID {child})"));
+    assert_scan(gpu, &format!("sleep (PID {child})"));
     let _ = Command::new("kill").arg(child.to_string()).status();
-    while !scan(gpu).0.is_empty() {
-        assert!(
-            Instant::now() < deadline + Duration::from_secs(5),
-            "still found"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert_scan(gpu, "");
     let _ = fs::remove_file(marker);
 }
 
@@ -578,12 +607,12 @@ fn simulation_for(bus: u8, scenario: &str) -> (Simulation, Vec<PciAddress>) {
     for direction in [ToGuest, ToHost] {
         simulation.edit(
             direction,
-            "GPU=0000:e2:00.0",
+            "GPU=0000:e4:00.0",
             &format!("GPU={}", devices[0]),
         );
         simulation.edit(
             direction,
-            "AUD=0000:e2:00.1",
+            "AUD=0000:e4:00.1",
             &format!("AUD={}", devices[1]),
         );
     }
@@ -667,7 +696,7 @@ fn the_transfer_scripts_hold_dynamicgpu_lock() {
         move || transfer_of(&simulation, ToGuest, &devices)
     });
     let log = simulation.folder.join("log/simulated-to-vfio.log");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !fs::read_to_string(&log).is_ok_and(|text| text.contains("PRECHECKS")) {
         assert!(Instant::now() < deadline, "the script did not start");
         std::thread::sleep(Duration::from_millis(10));

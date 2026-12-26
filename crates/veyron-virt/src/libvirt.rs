@@ -27,10 +27,9 @@ use virt::sys;
 
 use crate::console::parse_console_endpoint;
 use crate::domain_xml::render_domain_xml;
-use crate::error::map_virt_error;
-use crate::firmware::{
-    existing_nvram_path, host_hardware_capabilities, list_firmware_configs, resolve_firmware,
-};
+use crate::error::{map_virt_error, resume_error};
+use crate::file_access::{wanted_files, Account, FileAccess, Wanted};
+use crate::firmware::{host_hardware_capabilities, list_firmware_configs, resolve_firmware};
 use crate::network::{
     create_network as define_network, delete_network as undefine_network, get_network,
     list_host_bridges, list_networks, start_network as activate_network,
@@ -41,8 +40,8 @@ use crate::nic_xml::{
     update_nic as xml_update_nic,
 };
 use crate::report::if_absent;
-use crate::settings_xml::{apply_settings, firmware_files_for_change, parse_settings};
-use crate::state::map_domain_state;
+use crate::settings_xml::{apply_settings, parse_settings};
+use crate::state::{map_domain_state, map_state_reason};
 use crate::storage::{
     create_volume as create_pool_volume, delete_created_volume,
     delete_volume as delete_pool_volume, ensure_disk_volume, inspect_path, list_pools,
@@ -359,6 +358,8 @@ pub struct LibvirtHypervisor {
     /// Held for the whole of an operation that changes something, so changes
     /// run one at a time. Reads do not wait for it.
     changes: Mutex<()>,
+    /// Lets QEMU open the files that the user chose.
+    access: FileAccess,
 }
 
 struct Inner {
@@ -379,6 +380,12 @@ impl Default for LibvirtHypervisor {
     }
 }
 
+/// Whether libvirt still answers. `is_alive` alone does not notice a daemon
+/// that was restarted, so this also asks a question.
+fn works(conn: &Connect) -> bool {
+    crate::report::quietly(|| conn.is_alive().unwrap_or(false) && conn.lib_version().is_ok())
+}
+
 impl LibvirtHypervisor {
     pub fn new() -> Self {
         Self {
@@ -388,6 +395,87 @@ impl LibvirtHypervisor {
                 last_error: None,
             }),
             changes: Mutex::new(()),
+            access: FileAccess::default(),
+        }
+    }
+
+    /// The account that QEMU runs as, if it is not the user's own. Of the
+    /// definition, only its own security label matters.
+    fn qemu_account(&self, conn: &Connect, xml: &str) -> Result<Option<Account>> {
+        #[cfg(test)]
+        if let Some(account) = &self.access.pretend {
+            return Ok(Some(account.clone()));
+        }
+        if conn.uri().ok().as_deref() != Some("qemu:///system") {
+            return Ok(None);
+        }
+        let capabilities = conn
+            .capabilities()
+            .map_err(|err| map_virt_error(err, "read the account that QEMU runs as"))?;
+        Ok(Account::of(&capabilities, xml))
+    }
+
+    /// The files of a machine and the account that opens them. Nothing for a
+    /// machine that runs, because its files are open already.
+    fn files_to_open(&self, id: &VmId) -> Result<Option<(Account, Vec<Wanted>)>> {
+        self.read_conn(|conn| {
+            let domain = Self::lookup(conn, id)?;
+            if !matches!(
+                Self::domain_state(&domain)?,
+                VmPowerState::ShutOff | VmPowerState::Saved
+            ) {
+                return Ok(None);
+            }
+            let xml = plain_inactive_xml(&domain)?;
+            Ok(self
+                .qemu_account(conn, &xml)?
+                .map(|account| (account, wanted_files(&xml))))
+        })
+    }
+
+    /// Let QEMU open a file before a definition refers to it. If that fails,
+    /// nothing is saved. No lock is held, because an administrator may be asked.
+    fn prepare_new_files(&self, id: Option<&VmId>, files: &[Wanted]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let account = self.read_conn(|conn| {
+            let xml = match id {
+                Some(id) => plain_inactive_xml(&Self::lookup(conn, id)?)?,
+                None => String::new(),
+            };
+            self.qemu_account(conn, &xml)
+        })?;
+        match account {
+            Some(account) => self.access.prepare(&account, files).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// Withdraw access to files that no machine refers to any more. If any
+    /// definition cannot be read, everything stays until the next time.
+    fn withdraw_file_access(&self) {
+        let needed = self.read_conn(|conn| {
+            if self.qemu_account(conn, "")?.is_none() {
+                return Ok(None);
+            }
+            let domains = conn
+                .list_all_domains(LIST_FLAGS)
+                .map_err(|err| map_virt_error(err, "list virtual machines"))?;
+            let mut files = Vec::new();
+            for domain in &domains {
+                files.extend(wanted_files(&plain_inactive_xml(domain)?));
+                // A machine that runs may still use what was removed.
+                let running = domain
+                    .xml_desc(0)
+                    .map_err(|err| map_virt_error(err, "read domain XML"))?;
+                files.extend(wanted_files(&running));
+            }
+            Ok(Some(files))
+        });
+        if let Ok(Some(files)) = needed {
+            // What could not be withdrawn stays recorded.
+            let _ = self.access.withdraw_unneeded(&files);
         }
     }
 
@@ -416,17 +504,20 @@ impl LibvirtHypervisor {
     /// Run a read-only operation, also while a change such as a long disk copy
     /// is in progress. The connection lock is released before `op` runs.
     fn read_conn<T>(&self, op: impl FnOnce(&Connect) -> Result<T>) -> Result<T> {
-        let conn = self.lock()?.conn.clone();
-        match conn.as_ref() {
-            Some(conn) => match conn.is_alive() {
-                Ok(true) => op(conn),
-                Ok(false) => Err(Error::ConnectionFailed(
-                    "the libvirt connection is no longer alive; reconnect and retry".into(),
-                )),
-                Err(err) => Err(map_virt_error(err, "check connection")),
-            },
-            None => Err(Self::not_connected()),
+        let (conn, uri) = {
+            let inner = self.lock()?;
+            (inner.conn.clone(), inner.uri.clone())
+        };
+        let (Some(conn), Some(uri)) = (conn, uri) else {
+            return Err(Self::not_connected());
+        };
+        if works(&conn) {
+            return op(&conn);
         }
+        // libvirt was restarted, for example by an update.
+        self.connect(&uri)?;
+        let conn = self.lock()?.conn.clone();
+        op(&conn.ok_or_else(Self::not_connected)?)
     }
 
     fn lookup<'a>(conn: &'a Connect, id: &VmId) -> Result<Domain> {
@@ -458,6 +549,10 @@ impl LibvirtHypervisor {
             id: VmId::new(uuid),
             name,
             state,
+            reason: domain
+                .state()
+                .map(|(_, reason)| map_state_reason(&reason))
+                .unwrap_or_default(),
         })
     }
 
@@ -553,7 +648,7 @@ impl VmManager for LibvirtHypervisor {
                 .then(|| inner.conn.clone())
                 .flatten()
         };
-        if current.is_some_and(|conn| conn.is_alive().unwrap_or(false)) {
+        if current.is_some_and(|conn| works(&conn)) {
             return Ok(());
         }
 
@@ -608,7 +703,9 @@ impl VmManager for LibvirtHypervisor {
         self.read_conn(|conn| {
             let domain = Self::lookup(conn, id)?;
             let (summary, parsed, _) = Self::parsed_domain(&domain)?;
-            Ok(parsed.details(summary.id, summary.state))
+            let mut details = parsed.details(summary.id, summary.state);
+            details.reason = summary.reason;
+            Ok(details)
         })
     }
 
@@ -653,6 +750,8 @@ impl VmManager for LibvirtHypervisor {
                 format: disk.format,
             },
             iso_path: iso,
+            driver_iso_path: None,
+            accept_missing_drivers: true,
             confirmed: true,
         };
         self.with_conn(|conn| {
@@ -663,7 +762,13 @@ impl VmManager for LibvirtHypervisor {
 
     fn create_vm(&self, request: &VmCreateRequest) -> Result<VmCreateOutcome> {
         request.validate()?;
-        self.with_conn(|conn| {
+        let discs = [&request.iso_path, &request.driver_iso_path]
+            .into_iter()
+            .flatten()
+            .map(|path| Wanted::iso(path))
+            .collect::<Vec<_>>();
+        self.prepare_new_files(None, &discs)?;
+        let created = self.with_conn(|conn| {
             if request
                 .config
                 .disks
@@ -717,7 +822,11 @@ impl VmManager for LibvirtHypervisor {
                     Err(error)
                 }
             }
-        })
+        });
+        if created.is_err() {
+            self.withdraw_file_access();
+        }
+        created
     }
 
     fn vm_removal_preview(&self, id: &VmId) -> Result<veyron_core::vm::VmRemovalPreview> {
@@ -726,7 +835,7 @@ impl VmManager for LibvirtHypervisor {
 
     fn undefine_vm(&self, request: &veyron_core::vm::RemoveVmRequest) -> Result<()> {
         request.validate()?;
-        self.with_conn(|conn| {
+        let removed = self.with_conn(|conn| {
             let preview = removal_preview(conn, &request.vm_id)?;
             veyron_core::vm::removal::require_removable_state(preview.state)?;
             if preview.has_saved_state {
@@ -800,7 +909,9 @@ impl VmManager for LibvirtHypervisor {
                         .map_err(|err| map_virt_error(err, "delete selected VM disk"))
                 },
             )
-        })
+        });
+        self.withdraw_file_access();
+        removed
     }
 
     fn discard_saved_state(
@@ -847,6 +958,20 @@ impl VmManager for LibvirtHypervisor {
         })
     }
 
+    fn review_file_access(&self, id: &VmId) -> Result<veyron_core::vm::FileAccessReview> {
+        Ok(self
+            .files_to_open(id)?
+            .map(|(account, files)| self.access.plan(&account, &files).review())
+            .unwrap_or_default())
+    }
+
+    fn prepare_file_access(&self, id: &VmId) -> Result<bool> {
+        match self.files_to_open(id)? {
+            Some((account, files)) => self.access.prepare(&account, &files),
+            None => Ok(false),
+        }
+    }
+
     fn start_vm(&self, id: &VmId) -> Result<()> {
         // Never start a machine that would make libvirt take a device from the
         // host. The runtime also checks the devices themselves.
@@ -883,9 +1008,13 @@ impl VmManager for LibvirtHypervisor {
 
     fn resume_vm(&self, id: &VmId) -> Result<()> {
         self.run_active_op(id, LifecycleOp::Resume, |domain| {
-            domain
-                .resume()
-                .map_err(|err| map_virt_error(err, "resume virtual machine"))
+            // A guest that sleeps is not paused: libvirt refuses to resume it.
+            if Self::domain_state(domain)? == VmPowerState::Asleep {
+                return domain
+                    .pm_wakeup(0)
+                    .map_err(|err| map_virt_error(err, "wake virtual machine"));
+            }
+            domain.resume().map_err(resume_error)
         })
     }
 
@@ -909,6 +1038,9 @@ impl VmManager for LibvirtHypervisor {
                 .or_else(|_| domain.xml_desc(0))
                 .map_err(|err| map_virt_error(err, "read domain XML"))?;
             let mut settings = parse_settings(&xml, id.clone())?;
+            if settings.system.firmware != veyron_core::vm::config::FirmwareKind::Bios {
+                settings.system.secure_boot_keys = crate::secure_boot::keys_of(conn, &xml);
+            }
             if let Ok(host) = crate::usb::list_host_usb_devices(conn) {
                 enrich_assigned_usb(&mut settings.usb.devices, &host);
             }
@@ -918,7 +1050,20 @@ impl VmManager for LibvirtHypervisor {
 
     fn update_settings(&self, update: &VmSettingsUpdate) -> Result<()> {
         update.validate()?;
-        self.with_conn(|conn| {
+        let (before, after) = (&update.original.storage, &update.edited.storage);
+        let changes = [
+            (&before.iso_path, &after.iso_path),
+            (&before.driver_iso_path, &after.driver_iso_path),
+        ]
+        .map(|(before, after)| (before.trim() != after.trim(), after.trim()));
+        let changed = changes.iter().any(|(changed, _)| *changed);
+        let discs = changes
+            .into_iter()
+            .filter(|(changed, path)| *changed && !path.is_empty())
+            .map(|(_, path)| Wanted::iso(path))
+            .collect::<Vec<_>>();
+        self.prepare_new_files(Some(&update.edited.id), &discs)?;
+        let saved = self.with_conn(|conn| {
             let domain = Self::lookup(conn, &update.edited.id)?;
             let state = Self::domain_state(&domain)?;
             VmSettings::require_offline(state)?;
@@ -1004,36 +1149,58 @@ impl VmManager for LibvirtHypervisor {
             }
             validate_usb_conflicts(conn, &update.edited.id, &update.edited.usb.devices)?;
             let xml = inactive_xml(&domain)?;
-            let firmware = firmware_files_for_change(
-                update.original.system.firmware,
-                update.edited.system.firmware,
+            let firmware = crate::secure_boot::prepare_change(
+                conn,
+                &xml,
+                &update.original,
+                &update.edited,
+                update
+                    .edited
+                    .storage
+                    .disks
+                    .first()
+                    .map(|disk| nvram_path_for(&disk.path)),
             )?;
-            let nvram = firmware.as_ref().and_then(|_| {
-                existing_nvram_path(&xml).or_else(|| {
-                    update
-                        .edited
-                        .storage
-                        .disks
-                        .first()
-                        .map(|disk| nvram_path_for(&disk.path))
-                })
-            });
-            if let (Some(files), Some(path)) = (firmware.as_ref(), nvram.as_deref()) {
-                ensure_nvram(files, path)?;
-            }
             let uri = conn.uri().unwrap_or_default();
             let updated = apply_settings(
                 &xml,
                 &update.original,
                 &update.edited,
-                firmware.as_ref(),
-                nvram.as_deref(),
+                firmware.as_ref().map(|change| &change.files),
+                firmware.as_ref().map(|change| change.nvram.as_str()),
                 uri.contains("session"),
             )?;
-            conn.define_domain_xml_flags(&updated, sys::VIR_DOMAIN_DEFINE_VALIDATE)
+            // Deleted again if anything after this fails.
+            let variables = match &firmware {
+                Some(crate::secure_boot::FirmwareChange {
+                    nvram,
+                    contents: Some(contents),
+                    ..
+                }) => Some(crate::secure_boot::place(conn, &updated, nvram, contents)?),
+                _ => None,
+            };
+            let saved = conn
+                .define_domain_xml_flags(&updated, sys::VIR_DOMAIN_DEFINE_VALIDATE)
                 .map_err(|err| map_virt_error(err, "save virtual machine settings"))?;
+            if let Some(change) = &firmware {
+                let stored = inactive_xml(&saved).unwrap_or_default();
+                if !crate::secure_boot::is_stored(&stored, change) {
+                    conn.define_domain_xml(&xml)
+                        .map_err(|err| map_virt_error(err, "restore the previous settings"))?;
+                    return Err(Error::Hypervisor(
+                        "libvirt did not store the firmware as requested. The previous settings are back in place".into(),
+                    ));
+                }
+            }
+            if let Some(variables) = variables {
+                variables.keep();
+            }
             Ok(())
-        })
+        });
+        if changed {
+            self.withdraw_file_access();
+        }
+        saved
     }
 
     fn list_storage_pools(&self) -> Result<Vec<StoragePoolSummary>> {
@@ -1098,10 +1265,15 @@ impl VmManager for LibvirtHypervisor {
     fn attach_disk(&self, request: &AttachDiskRequest) -> Result<VmStorageInventory> {
         request.validate()?;
         let uri = self.uri().unwrap_or_default();
+        if request.create.is_none() {
+            let iso = request.format == veyron_core::vm::config::DiskFormat::Iso;
+            let file = if iso { Wanted::iso } else { Wanted::given };
+            self.prepare_new_files(Some(&request.vm_id), &[file(&request.path)])?;
+        }
         self.with_conn(|conn| {
             let domain = Self::lookup(conn, &request.vm_id)?;
             let state = Self::domain_state(&domain)?;
-            let live = matches!(state, VmPowerState::Running | VmPowerState::Paused);
+            let live = state.is_active();
             if live && state != VmPowerState::Running {
                 return Err(Error::InvalidState("live disk hotplug requires a running guest".into()));
             }
@@ -1232,6 +1404,7 @@ impl VmManager for LibvirtHypervisor {
             })?;
             Self::storage_inventory(conn, &request.vm_id)
         })
+        .inspect(|_| self.withdraw_file_access())
     }
 
     fn add_cdrom(&self, request: &AddCdromRequest) -> Result<VmStorageInventory> {
@@ -1250,16 +1423,21 @@ impl VmManager for LibvirtHypervisor {
             })?;
             Self::storage_inventory(conn, &request.vm_id)
         })
+        .inspect(|_| self.withdraw_file_access())
     }
 
     fn attach_iso(&self, request: &AttachIsoRequest) -> Result<VmStorageInventory> {
         request.validate()?;
-        self.with_conn(|conn| {
+        self.prepare_new_files(Some(&request.vm_id), &[Wanted::iso(&request.iso_path)])?;
+        let attached = self.with_conn(|conn| {
             Self::offline_xml_update(conn, &request.vm_id, |xml| {
                 xml_attach_iso(xml, &request.target, &request.iso_path)
             })?;
             Self::storage_inventory(conn, &request.vm_id)
-        })
+        });
+        // The ISO that was replaced, or this one if it was not saved.
+        self.withdraw_file_access();
+        attached
     }
 
     fn detach_iso(&self, request: &DetachIsoRequest) -> Result<VmStorageInventory> {
@@ -1270,6 +1448,7 @@ impl VmManager for LibvirtHypervisor {
             })?;
             Self::storage_inventory(conn, &request.vm_id)
         })
+        .inspect(|_| self.withdraw_file_access())
     }
 
     fn list_networks(&self) -> Result<Vec<VirtualNetworkSummary>> {
@@ -1278,6 +1457,12 @@ impl VmManager for LibvirtHypervisor {
 
     fn get_network(&self, name: &str) -> Result<VirtualNetworkSummary> {
         self.read_conn(|conn| get_network(conn, name))
+    }
+
+    fn repair_network(&self, name: &str) -> Result<VirtualNetworkSummary> {
+        let network = self.get_network(name)?;
+        crate::network_health::repair(&Default::default(), &network)?;
+        self.get_network(name)
     }
 
     fn list_host_bridges(&self) -> Result<Vec<HostBridge>> {
@@ -1438,7 +1623,7 @@ impl VmManager for LibvirtHypervisor {
         &self,
         request: &veyron_core::portability::ImportInspectRequest,
     ) -> Result<veyron_core::portability::ImportReview> {
-        self.read_conn(|conn| crate::portability::inspect_import(conn, request))
+        self.read_conn(|conn| crate::import::inspect_import(conn, request))
     }
 
     fn import_vm(
@@ -1446,7 +1631,14 @@ impl VmManager for LibvirtHypervisor {
         request: &veyron_core::portability::ImportRequest,
         control: &dyn veyron_core::portability::OperationControl,
     ) -> Result<veyron_core::portability::ImportOutcome> {
-        self.with_conn(|conn| crate::portability::import_vm(conn, request, control))
+        // Copying can take long. It has a connection of its own, so that other
+        // machines can be used meanwhile and an old connection does not matter
+        // when the machine is defined.
+        let uri = self.lock()?.uri.clone().ok_or_else(Self::not_connected)?;
+        let own = Connect::open(Some(&uri))
+            .map_err(|err| map_virt_error(err, &format!("connect {uri}")))?;
+        let prepared = crate::import::prepare(&own, request, control)?;
+        self.with_conn(|conn| crate::import::finish(conn, prepared, control))
     }
 
     fn export_vm(
@@ -1454,7 +1646,19 @@ impl VmManager for LibvirtHypervisor {
         request: &veyron_core::portability::ExportRequest,
         control: &dyn veyron_core::portability::OperationControl,
     ) -> Result<veyron_core::portability::ExportOutcome> {
-        self.with_conn(|conn| crate::portability::export_vm(conn, request, control))
+        self.with_conn(|conn| crate::package::export_vm(conn, request, control))
+    }
+
+    fn unpack_import(
+        &self,
+        archive: &str,
+        control: &dyn veyron_core::portability::OperationControl,
+    ) -> Result<String> {
+        crate::package::unpack(archive, control)
+    }
+
+    fn discard_unfinished(&self, folder: &str) -> Result<()> {
+        self.with_conn(|conn| crate::import::discard(conn, folder))
     }
 
     fn read_domain_xml(&self, id: &VmId) -> Result<String> {
@@ -1569,6 +1773,13 @@ fn rollback_created(conn: &Connect, created: Option<&(String, String, String)>) 
 }
 
 /// Read the saved definition for an edit that will define it again.
+/// The saved definition, without console passwords. It is never saved again.
+fn plain_inactive_xml(domain: &Domain) -> Result<String> {
+    domain
+        .xml_desc(sys::VIR_DOMAIN_XML_INACTIVE)
+        .map_err(|err| map_virt_error(err, "read inactive domain XML"))
+}
+
 fn inactive_xml(domain: &Domain) -> Result<String> {
     domain
         .xml_desc(REDEFINE_XML_FLAGS)
@@ -1585,22 +1796,6 @@ fn controller_from_bus(bus: &str) -> veyron_core::vm::config::StorageControllerK
         "nvme" => StorageControllerKind::Nvme,
         _ => StorageControllerKind::Virtio,
     }
-}
-
-fn ensure_nvram(files: &crate::firmware::FirmwareFiles, path: &str) -> Result<()> {
-    let destination = std::path::Path::new(path);
-    if destination.exists() {
-        return Ok(());
-    }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            Error::Hypervisor(format!("could not prepare firmware directory: {err}"))
-        })?;
-    }
-    std::fs::copy(&files.vars_template, destination).map_err(|err| {
-        Error::Hypervisor(format!("could not create firmware variable file: {err}"))
-    })?;
-    Ok(())
 }
 
 impl LibvirtHypervisor {
@@ -1694,6 +1889,8 @@ impl LibvirtHypervisor {
         id: &VmId,
         permitted: fn(&gpu::passthrough::VmPciAssignment) -> Result<()>,
     ) -> Result<()> {
+        // Permissions may have changed since the file was chosen.
+        self.prepare_file_access(id)?;
         self.with_conn(|conn| {
             let domain = Self::lookup(conn, id)?;
             let state = Self::domain_state(&domain)?;
@@ -1706,7 +1903,7 @@ impl LibvirtHypervisor {
                 .create()
                 .map_err(|err| map_virt_error(err, "start virtual machine"))?;
             let started = Self::domain_state(&domain)?;
-            if matches!(started, VmPowerState::Running | VmPowerState::Paused) {
+            if started.is_active() {
                 Ok(())
             } else {
                 Err(Error::Hypervisor(format!(
@@ -1726,7 +1923,7 @@ impl LibvirtHypervisor {
             .map_err(|err| map_virt_error(err, "read domain XML"))?;
         let mut devices = crate::gpu_xml::assigned_devices(&xml);
         // A running machine may still use a device that was removed on disk.
-        if matches!(summary.state, VmPowerState::Running | VmPowerState::Paused) {
+        if summary.state.is_active() {
             let live = domain
                 .xml_desc(0)
                 .map_err(|err| map_virt_error(err, "read live domain XML"))?;
@@ -1837,6 +2034,11 @@ impl LibvirtHypervisor {
             )));
         }
 
+        if request.config.tpm && !host_hardware_capabilities().tpm_emulator_supported {
+            return Err(Error::InvalidConfig(
+                "a virtual TPM needs swtpm on this computer. Install the package swtpm".into(),
+            ));
+        }
         let firmware = resolve_firmware(request.config.firmware)?;
         let nvram_path = firmware.as_ref().map(|_| nvram_path_for(disk_path));
         if let Some(path) = nvram_path.as_deref() {
@@ -1861,13 +2063,31 @@ impl LibvirtHypervisor {
             nvram_path.as_deref(),
             disk_path,
             request.disk.format,
-            request.iso_path.as_deref(),
+            crate::domain_xml::OpticalMedia {
+                installation: request.iso_path.as_deref(),
+                drivers: request.driver_iso_path.as_deref(),
+            },
             uri.contains("session"),
         );
+        // Deleted again if the machine cannot be defined.
+        let contents = firmware
+            .as_ref()
+            .map(crate::secure_boot::new_variables)
+            .transpose()?
+            .flatten();
+        let variables = match (&contents, nvram_path.as_deref()) {
+            (Some(contents), Some(path)) => {
+                Some(crate::secure_boot::place(conn, &xml, path, contents)?)
+            }
+            _ => None,
+        };
         let domain = conn
             .define_domain_xml_flags(&xml, sys::VIR_DOMAIN_DEFINE_VALIDATE)
             .or_else(|_| conn.define_domain_xml(&xml))
             .map_err(|err| map_virt_error(err, "define virtual machine"))?;
+        if let Some(variables) = variables {
+            variables.keep();
+        }
         if domain.is_active().unwrap_or(false) {
             return Err(Error::Hypervisor(
                 "new virtual machine was defined in an active state".into(),
@@ -2012,6 +2232,12 @@ mod tests {
         }
     }
 
+    /// Tests that write to the system libvirt, which holds the real machines
+    /// of the developer, run only when they are asked for.
+    fn system_changes_allowed() -> bool {
+        std::env::var("VEYRON_TEST_SYSTEM_LIBVIRT").ok().as_deref() == Some("1")
+    }
+
     fn skip_integration() -> bool {
         std::env::var("VEYRON_SKIP_LIBVIRT").ok().as_deref() == Some("1")
     }
@@ -2057,6 +2283,8 @@ mod tests {
                 config: VmConfig::new(id.clone(), "x"),
                 disk: veyron_core::vm::DiskCreateSpec::default(),
                 iso_path: None,
+                driver_iso_path: None,
+                accept_missing_drivers: false,
                 confirmed: true,
             }),
             Err(Error::BackendNotReady { .. })
@@ -2240,7 +2468,8 @@ mod tests {
                 let files = resolve_firmware(veyron_core::vm::config::FirmwareKind::Uefi)
                     .expect("resolve UEFI firmware")
                     .expect("UEFI firmware is installed");
-                ensure_nvram(&files, nvram_path).expect("create disposable NVRAM file");
+                std::fs::copy(&files.vars_template, nvram_path)
+                    .expect("create disposable NVRAM file");
             }
             let preview = backend.vm_removal_preview(&id).expect("removal preview");
             assert_eq!(preview.storage.len(), 1);
@@ -3283,6 +3512,105 @@ mod tests {
         assert!(backend.list_vms().unwrap().iter().all(|vm| vm.name != name));
     }
 
+    /// Waits four seconds and then puts the machine to sleep (S3) through the
+    /// power register of the chipset, as an operating system does.
+    const SLEEPER: &[u8] = &[
+        0xb4, 0x86, 0xb9, 0x3d, 0x00, 0xba, 0x00, 0x09, 0xcd, 0x15, // wait
+        0xba, 0x04, 0x06, 0xb8, 0x00, 0x24, 0xef, // out 0x604, 0x2400
+        0xf4, 0xeb, 0xfd, // halt
+    ];
+
+    #[test]
+    fn session_a_pause_and_a_sleep_are_told_apart_and_only_the_guest_or_a_request_causes_them() {
+        use veyron_core::vm::{StateReason, VmPowerState};
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        let name = format!("veyron-sleep-{}", std::process::id());
+        let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+            veyron_core::ids::VmId::new(format!(
+                "abababab-dddd-eeee-ffff-{:012x}",
+                std::process::id()
+            )),
+            name.clone(),
+        ));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.disk.format = veyron_core::vm::config::DiskFormat::Raw;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+        request.config.memory.size_mib = 512;
+        request.config.display = veyron_core::vm::config::DisplayChannel::Spice;
+        request.config.networks = Vec::new();
+        let outcome = backend.create_vm(&request).expect("create sleeper");
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
+        let id = outcome.summary.id.clone();
+        let now = || {
+            let machines = backend.list_vms().unwrap();
+            let machine = machines.into_iter().find(|vm| vm.id == id).unwrap();
+            (machine.state, machine.reason)
+        };
+        let until = |state: VmPowerState| {
+            for _ in 0..100 {
+                if now().0 == state {
+                    return now().1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("not {state:?} but {:?}", now());
+        };
+
+        // The guest has nothing to run yet. Losing the console, or a guest
+        // agent that does not answer, leaves the machine alone.
+        backend.start_vm(&id).expect("start");
+        let endpoint = backend.console_endpoint(&id).unwrap();
+        for _ in 0..3 {
+            drop(crate::ConsoleSession::connect(&endpoint).expect("console"));
+            let _ = backend.guest_information(&id);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(now().0, VmPowerState::Running);
+        }
+        backend.pause_vm(&id).unwrap();
+        assert_eq!(now(), (VmPowerState::Paused, StateReason::PausedByUser));
+        backend.resume_vm(&id).unwrap();
+        assert_eq!(now(), (VmPowerState::Running, StateReason::Resumed));
+
+        // QEMU stops by itself, without a request to libvirt.
+        backend
+            .with_conn(|conn| {
+                LibvirtHypervisor::lookup(conn, &id)?
+                    .qemu_monitor_command("stop", sys::VIR_DOMAIN_QEMU_MONITOR_COMMAND_HMP)
+                    .map_err(|err| map_virt_error(err, "stop"))
+            })
+            .unwrap();
+        let reason = until(VmPowerState::Paused);
+        assert_eq!(reason, StateReason::Unexplained);
+        assert!(reason.is_problem());
+        backend.resume_vm(&id).unwrap();
+        until(VmPowerState::Running);
+        backend.force_stop_vm(&id).unwrap();
+        assert_eq!(now(), (VmPowerState::ShutOff, StateReason::ForcedOff));
+
+        // Now with a guest that goes to sleep.
+        let mut sector = [0u8; 512];
+        sector[..SLEEPER.len()].copy_from_slice(SLEEPER);
+        sector[510..].copy_from_slice(&[0x55, 0xaa]);
+        {
+            use std::os::unix::fs::FileExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&outcome.disk_path)
+                .and_then(|disk| disk.write_all_at(&sector, 0))
+                .expect("write the boot sector");
+        }
+        backend.start_vm(&id).expect("start the sleeper");
+        assert_eq!(until(VmPowerState::Asleep), StateReason::GuestSleeps);
+        assert!(backend.shutdown_vm(&id).is_err());
+        backend.resume_vm(&id).expect("wake");
+        until(VmPowerState::Running);
+        backend.force_stop_vm(&id).unwrap();
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+    }
+
     #[test]
     fn session_console_discovery_reads_live_spice_and_vnc_endpoints() {
         let Some(backend) = live("qemu:///session") else {
@@ -3460,6 +3788,296 @@ mod tests {
         }
     }
 
+    /// The whole way of an ISO from a closed home folder: a new machine, another
+    /// ISO, the settings, an existing machine, and its removal from the drive.
+    /// QEMU never runs, and its account is one that does not exist.
+    #[test]
+    fn session_iso_access_follows_the_definition_and_keeps_the_path() {
+        use crate::file_access::tests::{account, list, Home};
+
+        const CLOSED: &str = "user::rwx,group::---,other::---";
+        let (Some(mut backend), Some(home)) = (live("qemu:///session"), Home::new()) else {
+            return;
+        };
+        backend.backend.access = home.access();
+        backend.backend.access.pretend = Some(account());
+        let first = home.file("Downloads/Windows 11 & more.iso");
+        let second = home.file("nested/deep/b.iso");
+        let nested = home.path("nested");
+        std::fs::set_permissions(&nested, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let open = |path: &std::path::Path| list(path).contains("--x,group");
+
+        let name = format!("veyron-phase-iso-{}", std::process::id());
+        let id = VmId::new(format!(
+            "19191919-1919-1919-1919-{:012x}",
+            std::process::id()
+        ));
+        let mut request =
+            veyron_core::vm::VmCreateRequest::new(VmConfig::new(id.clone(), name.clone()));
+        request.confirmed = true;
+        request.disk.size_gib = 1;
+        request.config.firmware = veyron_core::vm::config::FirmwareKind::Bios;
+
+        // An ISO that cannot be opened creates nothing.
+        request.iso_path = Some(home.path("missing.iso").display().to_string());
+        assert!(backend.create_vm(&request).is_err());
+        assert!(backend.list_vms().unwrap().iter().all(|vm| vm.name != name));
+        assert_eq!(list(&home.path("")), CLOSED);
+
+        request.iso_path = Some(first.clone());
+        let outcome = backend.create_vm(&request).unwrap();
+        let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
+        assert!(open(&home.path("")));
+        let iso = || backend.get_settings(&id).unwrap().storage.iso_path;
+        assert_eq!(iso(), first);
+
+        // Another ISO, in the storage window.
+        let target = backend
+            .vm_storage(&id)
+            .unwrap()
+            .optical
+            .into_iter()
+            .find(|disk| disk.path == first)
+            .unwrap()
+            .target;
+        let attach = |path: &str| {
+            backend.attach_iso(&AttachIsoRequest {
+                vm_id: id.clone(),
+                target: target.clone(),
+                iso_path: path.into(),
+            })
+        };
+        attach(&second).unwrap();
+        assert_eq!(iso(), second);
+        assert!(open(&nested) && open(&home.path("")));
+        assert!(attach(&home.path("missing.iso").display().to_string()).is_err());
+        assert_eq!(iso(), second);
+
+        // Back again, in the settings. The folder of the other one is closed.
+        let original = backend.get_settings(&id).unwrap();
+        let mut edited = original.clone();
+        edited.storage.iso_path = first.clone();
+        backend
+            .update_settings(&VmSettingsUpdate {
+                original,
+                edited,
+                confirmed: true,
+            })
+            .unwrap();
+        assert_eq!(iso(), first);
+        assert_eq!(list(&nested), CLOSED);
+
+        // An existing machine whose home folder was closed since.
+        std::fs::set_permissions(
+            home.path(""),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let review = backend.review_file_access(&id).unwrap();
+        let entry = format!("enter {}", home.path("").display());
+        assert!(review.grants.contains(&entry), "{review:?}");
+        assert_eq!(iso(), first);
+
+        // Without its ISO, the start is refused before libvirt is asked.
+        std::fs::remove_file(&first).unwrap();
+        let refused = backend.start_vm(&id).unwrap_err();
+        assert!(matches!(refused, Error::FileAccess(_)), "{refused}");
+        assert_eq!(backend.power_state(&id).unwrap(), VmPowerState::ShutOff);
+        assert_eq!(iso(), first);
+
+        backend
+            .detach_iso(&DetachIsoRequest {
+                vm_id: id.clone(),
+                target,
+            })
+            .unwrap();
+        assert_eq!(list(&home.path("")), CLOSED);
+        cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+    }
+
+    /// Windows with its installation media and the driver disc, both in a
+    /// closed home folder: created, changed in the settings, and with files
+    /// that got lost. Nothing is started.
+    #[test]
+    fn session_windows_gets_a_drive_for_its_drivers() {
+        use crate::file_access::tests::{account, list, Home};
+        use veyron_core::vm::config::{
+            DiskConfig, DiskFormat, FirmwareKind, StorageControllerKind,
+        };
+        use veyron_core::windows_media::samples;
+
+        let (Some(mut backend), Some(home)) = (live("qemu:///session"), Home::new()) else {
+            return;
+        };
+        backend.backend.access = home.access();
+        backend.backend.access.pretend = Some(account());
+        let disc = |name: &str, contents: &[u8]| {
+            let path = home.file(name);
+            std::fs::write(&path, contents).unwrap();
+            path
+        };
+        let windows = disc("Downloads/Windows 11.iso", &samples::windows());
+        let both = samples::drivers(&["viostor", "vioscsi"]);
+        let drivers = disc("nested/deep/virtio-win.iso", &both);
+        let renamed = disc("nested/my drivers.iso", &both);
+        let block_only = disc("Downloads/block.iso", &samples::drivers(&["viostor"]));
+        let nested = home.path("nested");
+        std::fs::set_permissions(&nested, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let open = |path: &std::path::Path| list(path).contains("--x,group");
+
+        let request = |number: u32, bus, driver_disc: Option<&String>| {
+            let process = std::process::id();
+            let id = VmId::new(format!("2a2a2a2a-2a2a-2a2a-{number:04x}-{process:012x}"));
+            let name = format!("veyron-phase-windows{number}-{process}");
+            let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(id, name));
+            request.confirmed = true;
+            request.disk.size_gib = 1;
+            request.config.firmware = FirmwareKind::Bios;
+            request.config.os_type = "windows 11".into();
+            request.config.disks = vec![DiskConfig {
+                path: String::new(),
+                format: DiskFormat::Qcow2,
+                controller: bus,
+                bootable: true,
+                readonly: false,
+            }];
+            request.iso_path = Some(windows.clone());
+            request.driver_iso_path = driver_disc.cloned();
+            request
+        };
+        let drives = |id: &VmId| {
+            backend
+                .vm_storage(id)
+                .unwrap()
+                .optical
+                .into_iter()
+                .map(|disk| (disk.target, disk.path))
+                .collect::<Vec<_>>()
+        };
+        let save = |id: &VmId, edit: &dyn Fn(&mut VmSettings)| {
+            let original = backend.get_settings(id).unwrap();
+            let mut edited = original.clone();
+            edit(&mut edited);
+            backend.update_settings(&VmSettingsUpdate {
+                original,
+                edited,
+                confirmed: true,
+            })
+        };
+
+        // Nothing is created that Setup could not install to.
+        for (number, bus, discs) in [
+            (1, StorageControllerKind::Virtio, None),
+            (2, StorageControllerKind::Scsi, Some(&block_only)),
+            (3, StorageControllerKind::Virtio, Some(&windows)),
+        ] {
+            let request = request(number, bus, discs);
+            assert!(backend.create_vm(&request).is_err());
+            let machines = backend.list_vms().unwrap();
+            assert!(machines.iter().all(|vm| vm.name != request.config.name));
+        }
+
+        for (number, bus) in [
+            (4, StorageControllerKind::Virtio),
+            (5, StorageControllerKind::Scsi),
+            (6, StorageControllerKind::Sata),
+        ] {
+            let request = request(number, bus, Some(&drivers));
+            let id = request.config.id.clone();
+            let outcome = backend.create_vm(&request).unwrap();
+            let _cleanup = CleanupOnPanic::new(&request.config.name, &outcome.disk_path);
+            assert!(open(&nested) && open(&home.path("")));
+            let settings = backend.get_settings(&id).unwrap();
+            assert_eq!(settings.storage.disks.len(), 1);
+            assert_eq!(settings.storage.disks[0].bus, bus);
+            assert_eq!(settings.storage.iso_path, windows);
+            assert_eq!(settings.storage.driver_iso_path, drivers);
+            let discs = drives(&id).into_iter().map(|(_, path)| path);
+            assert_eq!(
+                discs.collect::<Vec<_>>(),
+                [&windows, &drivers].map(Clone::clone)
+            );
+
+            // Replaced by one with any name, and detached and attached again.
+            save(&id, &|edited| {
+                edited.storage.driver_iso_path = renamed.clone()
+            })
+            .unwrap();
+            let changed = backend.get_settings(&id).unwrap().storage;
+            assert_eq!(changed.driver_iso_path, renamed);
+            assert_eq!(changed.iso_path, windows);
+            save(&id, &|edited| edited.storage.driver_iso_path.clear()).unwrap();
+            assert_eq!(drives(&id).len(), 1);
+            assert!(!open(&nested), "nobody needs this folder any more");
+            save(&id, &|edited| {
+                edited.storage.driver_iso_path = drivers.clone()
+            })
+            .unwrap();
+            // The installation media stays the first drive, also when it is
+            // attached after the drivers.
+            save(&id, &|edited| edited.storage.iso_path.clear()).unwrap();
+            assert_eq!(
+                backend.get_settings(&id).unwrap().storage.driver_iso_path,
+                drivers
+            );
+            save(&id, &|edited| edited.storage.iso_path = windows.clone()).unwrap();
+            let discs = drives(&id);
+            assert!(discs[0].0 < discs[1].0, "{discs:?}");
+            assert_eq!(discs[0].1, windows);
+            assert_eq!(discs[1].1, drivers);
+            assert!(save(&id, &|edited| {
+                edited.storage.driver_iso_path = "/nowhere/virtio-win.iso".into()
+            })
+            .is_err());
+
+            // Every other connection for the disk, beside the two drives.
+            for bus in [
+                StorageControllerKind::Sata,
+                StorageControllerKind::Virtio,
+                StorageControllerKind::Scsi,
+                StorageControllerKind::Virtio,
+            ] {
+                let now = backend.get_settings(&id).unwrap().storage.disks[0].bus;
+                if now == bus {
+                    continue;
+                }
+                save(&id, &|edited| edited.storage.disks[0].bus = bus).unwrap();
+                let storage = backend.get_settings(&id).unwrap().storage;
+                assert_eq!(storage.disks[0].bus, bus);
+                assert_eq!(storage.disks[0].path, outcome.disk_path);
+                assert_eq!(
+                    (storage.iso_path, storage.driver_iso_path),
+                    (windows.clone(), drivers.clone())
+                );
+                if bus == StorageControllerKind::Scsi {
+                    let xml = backend.read_domain_xml(&id).unwrap();
+                    assert!(xml.contains("model='virtio-scsi'"));
+                }
+            }
+
+            // The driver disc is not needed for a start, and a lost file does
+            // not keep other settings from being saved.
+            std::fs::rename(&drivers, home.path("nested/away")).unwrap();
+            backend.prepare_file_access(&id).unwrap();
+            save(&id, &|edited| edited.general.description = "changed".into()).unwrap();
+            assert_eq!(
+                backend.get_settings(&id).unwrap().storage.driver_iso_path,
+                drivers
+            );
+            std::fs::rename(home.path("nested/away"), &drivers).unwrap();
+            cleanup_created_vm("qemu:///session", &request.config.name, &outcome.disk_path);
+        }
+
+        // Without a driver disc, SATA works.
+        let request = request(7, StorageControllerKind::Sata, None);
+        let outcome = backend.create_vm(&request).unwrap();
+        let _cleanup = CleanupOnPanic::new(&request.config.name, &outcome.disk_path);
+        assert_eq!(drives(&request.config.id).len(), 1);
+        cleanup_created_vm("qemu:///session", &request.config.name, &outcome.disk_path);
+    }
+
     /// Uses a read-only connection, so that libvirt itself rules out a start.
     /// A start would take a GPU from the host if the check were broken.
     #[test]
@@ -3567,6 +4185,33 @@ mod tests {
                 crate::gpu_xml::role(&saved) == veyron_core::gpu::GpuRole::DynamicHandoff,
                 mode == AssignmentMode::Runtime
             );
+
+            // libvirt keeps a changed note, and every device as it was.
+            if mode == AssignmentMode::Permanent {
+                let adopt = GpuChange::Assign {
+                    vm_id: id.clone(),
+                    devices: gpu.clone(),
+                    mode: AssignmentMode::Runtime,
+                };
+                let preview = backend.preview_gpu_change(&adopt).unwrap();
+                assert!(!preview.added.contains("hostdev"));
+                assert!(!preview.removed.contains("hostdev"));
+                backend
+                    .apply_gpu_change(&adopt, preview.fingerprint)
+                    .unwrap();
+                let adopted = xml().unwrap();
+                assert_eq!(
+                    crate::gpu_xml::role(&adopted),
+                    veyron_core::gpu::GpuRole::DynamicHandoff
+                );
+                let without_note = |xml: &str| {
+                    let start = xml.find("<metadata>").unwrap();
+                    let end = xml.find("</metadata>").unwrap();
+                    format!("{}{}", &xml[..start], &xml[end..])
+                };
+                assert_eq!(without_note(&adopted), without_note(&saved));
+                assert!(backend.preview_gpu_change(&adopt).is_err());
+            }
 
             // Another machine sees the conflict.
             let known = backend.pci_assignments().unwrap();
@@ -3677,6 +4322,9 @@ mod tests {
 
     #[test]
     fn system_create_reports_storage_or_permission_errors_without_touching_existing_vms() {
+        if !system_changes_allowed() {
+            return;
+        }
         let Some(backend) = live("qemu:///system") else {
             return;
         };
@@ -3849,6 +4497,9 @@ mod tests {
 
     #[test]
     fn system_settings_load_does_not_change_existing_guests() {
+        if !system_changes_allowed() {
+            return;
+        }
         let Some(backend) = live("qemu:///system") else {
             return;
         };
@@ -3939,6 +4590,301 @@ mod tests {
         assert!(refused.is_err());
 
         cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+    }
+
+    /// The machine of a user in `/var/lib/libvirt/images`: its variables
+    /// belong to QEMU's account, and appeared after the pool was read. Uses a
+    /// libvirt daemon of its own, and starts no machine.
+    #[test]
+    fn session_keys_can_be_enrolled_where_only_libvirt_can_read() {
+        use crate::portability::tests::RootDaemon;
+        use crate::secure_boot::place;
+        use crate::varstore::tests::{check_with_virt_fw_vars, used_store};
+        use crate::varstore::VarStore;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+        use veyron_core::secure_boot::SecureBootKeys;
+        use veyron_core::vm::FirmwareKind;
+        if skip_integration()
+            || resolve_firmware(FirmwareKind::UefiSecureBoot).is_err()
+            || !host_hardware_capabilities().tpm_emulator_supported
+        {
+            return;
+        }
+        let dir = std::path::PathBuf::from(format!("/tmp/veyron-nvram-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some((daemon, conn)) = RootDaemon::start(&dir) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: no user namespace for a libvirtd of its own");
+            return;
+        };
+        let root = dir.join("pool");
+        let _pool = conn
+            .create_storage_pool_xml(
+                &format!(
+                    "<pool type='dir'><name>default</name><target><path>{}</path></target></pool>",
+                    root.display()
+                ),
+                0,
+            )
+            .expect("pool of root");
+        let uri = format!(
+            "qemu:///system?socket={}",
+            dir.join("sock/libvirt-sock").display()
+        );
+        let backend = LibvirtHypervisor::new();
+        backend.connect(&uri).expect("connect");
+        let files = || {
+            let mut names = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let read = |path: &str| {
+            crate::transfer::read_small(&conn, Path::new(path), 1 << 24, false).unwrap()
+        };
+        // The files of account 952 in the namespace of the daemon.
+        let assert_private = |path: &str| {
+            let facts = std::fs::metadata(path).unwrap();
+            assert_eq!(
+                (facts.uid(), facts.gid(), facts.mode() & 0o7777),
+                (100_952, 100_952, 0o600),
+                "{path}"
+            );
+            assert!(std::fs::read(path).is_err());
+        };
+        let create = |name: &str, firmware| {
+            let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+                veyron_core::vm::fresh_vm_id(),
+                name,
+            ));
+            request.confirmed = true;
+            request.disk.size_gib = 1;
+            request.config.firmware = firmware;
+            request.config.tpm = true;
+            request.config.networks.clear();
+            let id = backend.create_vm(&request).expect("create").summary.id;
+            let xml = backend.read_domain_xml(&id).unwrap();
+            let nvram = crate::firmware::existing_nvram_path(&xml).unwrap();
+            (id, nvram)
+        };
+        let save = |original: &VmSettings, edit: &dyn Fn(&mut VmSettings)| {
+            let mut edited = original.clone();
+            edit(&mut edited);
+            backend.update_settings(&VmSettingsUpdate {
+                original: original.clone(),
+                edited,
+                confirmed: true,
+            })
+        };
+        let enroll = |edited: &mut VmSettings| {
+            edited.system.firmware = FirmwareKind::UefiSecureBoot;
+            edited.system.enroll_secure_boot_keys = true;
+        };
+        // What libvirt does at the first start.
+        let first_start = |nvram: &str, contents: &[u8]| {
+            std::fs::write(dir.join("used.fd"), contents).unwrap();
+            let script = format!(
+                "cp \"$1/used.fd\" '{nvram}'; chown 952:952 '{nvram}'; chmod 600 '{nvram}'"
+            );
+            assert!(RootDaemon::as_root(&dir, &script)
+                .status()
+                .unwrap()
+                .success());
+        };
+
+        // A new machine with Secure Boot has its file from the beginning.
+        let (id, nvram) = create("new", FirmwareKind::UefiSecureBoot);
+        assert_private(&nvram);
+        check_with_virt_fw_vars(&read(&nvram));
+        let settings = backend.get_settings(&id).unwrap();
+        assert_eq!(settings.system.secure_boot_keys, SecureBootKeys::Enrolled);
+
+        // A used machine without keys.
+        let (id, nvram) = create("used", FirmwareKind::Uefi);
+        let used = used_store();
+        first_start(&nvram, &used);
+        assert_private(&nvram);
+        assert!(
+            conn.lookup_storage_vol_by_path(&nvram).is_err(),
+            "the pool must not know the file yet"
+        );
+        let before = files();
+        let pools = conn.list_all_storage_pools(0).unwrap().len();
+        let original = backend.get_settings(&id).unwrap();
+        assert_eq!(original.system.secure_boot_keys, SecureBootKeys::Missing);
+        let definition = backend.read_domain_xml(&id).unwrap();
+
+        // No permission: nothing is created or changed.
+        let reader = Connect::open_read_only(Some(&uri)).expect("read-only connection");
+        let keyed = VarStore::parse(used.clone())
+            .unwrap()
+            .with_microsoft_keys()
+            .unwrap();
+        let other = root.join("other_VARS.fd").display().to_string();
+        assert!(place(&reader, &definition, &other, &keyed).is_err());
+        assert_eq!(files(), before);
+
+        // Not saved in the end: the file is removed again.
+        let placed = place(&conn, &definition, &other, &keyed).expect("place");
+        assert_private(&other);
+        assert_eq!(read(&other), keyed);
+        assert!(place(&conn, &definition, &other, &keyed).is_err());
+        drop(placed);
+        assert!(place(&conn, &definition, &nvram, &keyed).is_err());
+        assert!(place(&conn, &definition, &other, &used).is_err(), "no keys");
+        assert_eq!(files(), before);
+        assert_eq!(read(&nvram), used);
+
+        // libvirt refuses the definition after the file was created.
+        let refused = save(&original, &|edited| {
+            enroll(edited);
+            edited.storage.disks[0].bus = veyron_core::vm::config::StorageControllerKind::Ide;
+        });
+        assert!(refused.is_err(), "Q35 has no IDE controller");
+        assert_eq!(files(), before);
+        assert_eq!(backend.read_domain_xml(&id).unwrap(), definition);
+
+        save(&original, &enroll).expect("enroll");
+        let changed = backend.get_settings(&id).unwrap();
+        assert_eq!(changed.system.firmware, FirmwareKind::UefiSecureBoot);
+        assert_eq!(changed.system.secure_boot_keys, SecureBootKeys::Enrolled);
+        assert!(changed.advanced.tpm.enabled);
+        let xml = backend.read_domain_xml(&id).unwrap();
+        let new = crate::firmware::existing_nvram_path(&xml).unwrap();
+        assert_ne!(new, nvram);
+        assert_private(&new);
+        let contents = read(&new);
+        check_with_virt_fw_vars(&contents);
+        let old = VarStore::parse(used.clone()).unwrap();
+        assert!(VarStore::parse(contents.clone()).unwrap().keeps(&old));
+        assert_eq!(read(&nvram), used, "the old file is not touched");
+        assert_eq!(files().len(), before.len() + 1);
+
+        // Off and on again uses the same file.
+        save(&changed, &|edited| {
+            edited.system.firmware = FirmwareKind::Uefi
+        })
+        .expect("off");
+        let off = backend.get_settings(&id).unwrap();
+        assert_eq!(off.system.secure_boot_keys, SecureBootKeys::Enrolled);
+        save(&off, &|edited| {
+            edited.system.firmware = FirmwareKind::UefiSecureBoot
+        })
+        .expect("on");
+        let xml = backend.read_domain_xml(&id).unwrap();
+        assert_eq!(
+            crate::firmware::existing_nvram_path(&xml),
+            Some(new.clone())
+        );
+        assert_eq!(read(&new), contents);
+        assert_eq!(files().len(), before.len() + 1);
+
+        // Variables that cannot be understood are left alone.
+        let (id, nvram) = create("damaged", FirmwareKind::Uefi);
+        first_start(&nvram, &vec![7; used.len()]);
+        let before = files();
+        let definition = backend.read_domain_xml(&id).unwrap();
+        let original = backend.get_settings(&id).unwrap();
+        assert_eq!(original.system.secure_boot_keys, SecureBootKeys::Unknown);
+        assert!(save(&original, &enroll).is_err());
+        assert_eq!(files(), before);
+        assert_eq!(backend.read_domain_xml(&id).unwrap(), definition);
+        assert_eq!(conn.list_all_storage_pools(0).unwrap().len(), pools);
+
+        drop(reader);
+        drop(backend);
+        drop((_pool, conn));
+        drop(daemon);
+        assert!(!dir.exists());
+    }
+
+    /// Defines machines and never starts them.
+    #[test]
+    fn libvirt_accepts_secure_boot_with_tpm_and_added_keys() {
+        use crate::secure_boot::file_has_keys;
+        use veyron_core::secure_boot::SecureBootKeys;
+        use veyron_core::vm::FirmwareKind;
+        let Some(backend) = live("qemu:///session") else {
+            return;
+        };
+        if resolve_firmware(FirmwareKind::UefiSecureBoot).is_err()
+            || !host_hardware_capabilities().tpm_emulator_supported
+        {
+            return;
+        }
+        for (number, firmware) in [FirmwareKind::UefiSecureBoot, FirmwareKind::Uefi]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("veyron-secureboot-{number}-{}", std::process::id());
+            let mut request = veyron_core::vm::VmCreateRequest::new(VmConfig::new(
+                veyron_core::vm::fresh_vm_id(),
+                name.clone(),
+            ));
+            request.confirmed = true;
+            request.disk.size_gib = 1;
+            request.config.os_type = "windows 11".into();
+            request.config.firmware = firmware;
+            request.config.tpm = true;
+            let outcome = backend.create_vm(&request).expect("create");
+            let _cleanup = CleanupOnPanic::new(&name, &outcome.disk_path);
+            let id = outcome.summary.id.clone();
+            let settings = backend.get_settings(&id).expect("settings");
+            assert_eq!(settings.system.firmware, firmware);
+            assert!(settings.advanced.tpm.enabled);
+            assert_eq!(settings.advanced.tpm.version, "2.0");
+            let xml = backend.read_domain_xml(&id).unwrap();
+            let nvram =
+                std::path::PathBuf::from(crate::firmware::existing_nvram_path(&xml).unwrap());
+            let mut last = settings;
+            if firmware == FirmwareKind::UefiSecureBoot {
+                assert_eq!(last.system.secure_boot_keys, SecureBootKeys::Enrolled);
+                assert!(xml.contains("<smm state='on'/>"));
+                let template = crate::portability::nvram_template(&xml).unwrap();
+                assert_eq!(file_has_keys(std::path::Path::new(&template)), Some(true));
+            } else {
+                // As if the machine had been used, on a system without keys.
+                let used = crate::varstore::tests::used_store();
+                std::fs::write(&nvram, &used).unwrap();
+                let original = backend.get_settings(&id).unwrap();
+                assert_eq!(original.system.secure_boot_keys, SecureBootKeys::Missing);
+                let mut edited = original.clone();
+                edited.system.firmware = FirmwareKind::UefiSecureBoot;
+                edited.system.enroll_secure_boot_keys = true;
+                let save = |original, edited| {
+                    backend.update_settings(&veyron_core::vm::VmSettingsUpdate {
+                        original,
+                        edited,
+                        confirmed: true,
+                    })
+                };
+                save(original, edited).expect("libvirt accepts the change");
+                last = backend.get_settings(&id).unwrap();
+                assert_eq!(last.system.firmware, FirmwareKind::UefiSecureBoot);
+                assert_eq!(last.system.secure_boot_keys, SecureBootKeys::Enrolled);
+                assert_eq!(std::fs::read(&nvram).unwrap(), used, "never written");
+                let _ = std::fs::remove_file(&nvram);
+            }
+            // Off again, also with the features that libvirt filled in.
+            let mut edited = last.clone();
+            edited.system.firmware = FirmwareKind::Uefi;
+            backend
+                .update_settings(&veyron_core::vm::VmSettingsUpdate {
+                    original: last,
+                    edited,
+                    confirmed: true,
+                })
+                .expect("switch off");
+            let xml = backend.read_domain_xml(&id).unwrap();
+            assert!(xml.contains("secure='no'"), "{xml}");
+            let off = backend.get_settings(&id).unwrap();
+            assert_eq!(off.system.secure_boot_keys, SecureBootKeys::Enrolled);
+            cleanup_created_vm("qemu:///session", &name, &outcome.disk_path);
+        }
     }
 
     #[test]
@@ -5097,14 +6043,9 @@ mod tests {
             );
         }
         let disk = std::path::Path::new(disk_path);
-        if let Ok(pool) = conn.lookup_storage_pool_by_name("veyron") {
-            let volume_name = disk
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or(name);
-            if let Ok(volume) = pool.lookup_storage_vol_by_name(volume_name) {
-                let _ = volume.delete(0);
-            }
+        // Whatever the pool is called, and also where root owns the file.
+        if let Ok(volume) = conn.lookup_storage_vol_by_path(disk_path) {
+            let _ = volume.delete(0);
         }
         // External snapshots put `<disk>.<snapshot>` next to the disk.
         if name.starts_with("veyron-phase") && disk_path.contains(name) {
@@ -5165,5 +6106,98 @@ mod tests {
             drop(change);
             result.expect("reads waited for the running change");
         });
+    }
+
+    /// A libvirt daemon of its own, so that the test can restart it.
+    struct Daemon {
+        dir: std::path::PathBuf,
+        process: std::process::Child,
+    }
+
+    impl Daemon {
+        fn start(dir: &std::path::Path) -> Option<Self> {
+            let config = dir.join("libvirtd.conf");
+            std::fs::write(
+                &config,
+                format!("unix_sock_dir = \"{}\"\n", dir.join("run").display()),
+            )
+            .ok()?;
+            let process = std::process::Command::new("libvirtd")
+                .arg("--config")
+                .arg(&config)
+                .env("XDG_RUNTIME_DIR", dir.join("run"))
+                .env("XDG_CONFIG_HOME", dir.join("config"))
+                .env("XDG_CACHE_HOME", dir.join("cache"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let daemon = Self {
+                dir: dir.into(),
+                process,
+            };
+            for _ in 0..200 {
+                if daemon.sockets().next().is_some() {
+                    return Some(daemon);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None
+        }
+
+        fn sockets(&self) -> impl Iterator<Item = std::path::PathBuf> {
+            [
+                self.dir.join("run/libvirt-sock"),
+                self.dir.join("run/libvirt/libvirt-sock"),
+            ]
+            .into_iter()
+            .filter(|path| std::os::unix::net::UnixStream::connect(path).is_ok())
+        }
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    #[test]
+    fn session_a_restarted_libvirt_is_connected_again() {
+        if skip_integration() {
+            return;
+        }
+        // Socket paths are limited to about 100 characters.
+        let dir = std::path::PathBuf::from(format!("/tmp/veyron-daemon-{}", std::process::id()));
+        for name in ["run", "config", "cache"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let Some(daemon) = Daemon::start(&dir) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: no libvirtd that can be started here");
+            return;
+        };
+        let socket = daemon.sockets().next().unwrap();
+        let uri = format!("qemu:///session?socket={}", socket.display());
+        let hypervisor = LibvirtHypervisor::new();
+        hypervisor.connect(&uri).expect("connect");
+        let first = hypervisor.list_vms().expect("list");
+        let old = hypervisor.lock().unwrap().conn.clone().unwrap();
+        assert!(works(&old));
+        drop(daemon);
+        assert!(!works(&old), "a stopped daemon must be noticed");
+        let gone = hypervisor.list_vms().expect_err("stopped");
+        assert!(matches!(gone, Error::ConnectionFailed(_)), "{gone:?}");
+
+        // The next operation works again without any action of the user.
+        let daemon = Daemon::start(&dir).expect("start again");
+        hypervisor.connect(&uri).expect("connect again");
+        assert_eq!(hypervisor.list_vms().expect("list again"), first);
+        drop(daemon);
+        let daemon = Daemon::start(&dir).expect("start a third time");
+        assert_eq!(hypervisor.list_vms().expect("without connecting"), first);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

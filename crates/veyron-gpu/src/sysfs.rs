@@ -671,7 +671,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU32, Ordering};
     use veyron_core::gpu::device::Vendor;
-    use veyron_core::gpu::passthrough::{check_gpu, first_blocker, PciAssignments};
+    use veyron_core::gpu::passthrough::{check_gpu, first_blocker, Departure, PciAssignments};
 
     /// An invented computer in a temporary folder.
     struct Host(PathBuf);
@@ -988,7 +988,12 @@ mod tests {
         );
         let found = host.inventory();
         assert_eq!(found.gpus[1].group_neighbours.len(), 1);
-        let checks = check_gpu(&found, &found.gpus[1], &PciAssignments::default());
+        let checks = check_gpu(
+            &found,
+            &found.gpus[1],
+            &PciAssignments::default(),
+            Departure::AtBoot,
+        );
         assert_eq!(first_blocker(&checks).unwrap().title, "IOMMU group");
     }
 
@@ -1073,14 +1078,20 @@ mod tests {
     }
 
     /// On real hardware, with the real DynamicGPU:
-    /// `VEYRON_REAL_DYNAMICGPU=<DynamicGPU folder> cargo test -p veyron-gpu
+    /// `VEYRON_REAL_DYNAMICGPU=<DynamicGPU folder or program> cargo test -p veyron-gpu
     /// -- --ignored real_dynamicgpu`.
     #[test]
     #[ignore = "needs the real DynamicGPU and an NVIDIA primary GPU on the nvidia driver"]
     fn real_dynamicgpu_programs_are_listed_on_their_gpu() {
         let folder =
             std::env::var_os("VEYRON_REAL_DYNAMICGPU").expect("set VEYRON_REAL_DYNAMICGPU");
-        let program = Path::new(&folder).join("target/release/dynamicgpu");
+        // A DynamicGPU folder, or the program itself, such as /usr/bin/dynamicgpu.
+        let place = Path::new(&folder);
+        let program = if place.is_file() {
+            place.to_path_buf()
+        } else {
+            place.join("target/release/dynamicgpu")
+        };
         // A shell that starts a child, as launchers do.
         let mut child = std::process::Command::new(program)
             .args(["run", "--", "sh", "-c", "sleep 30 & wait"])

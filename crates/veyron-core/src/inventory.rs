@@ -78,7 +78,7 @@ impl VmStateFilter {
         match self {
             Self::All => true,
             Self::Running => state == VmPowerState::Running,
-            Self::Paused => state == VmPowerState::Paused,
+            Self::Paused => matches!(state, VmPowerState::Paused | VmPowerState::Asleep),
             Self::ShutOff => matches!(state, VmPowerState::ShutOff | VmPowerState::Undefined),
             Self::Saved => state == VmPowerState::Saved,
             Self::Crashed => state == VmPowerState::Crashed,
@@ -139,7 +139,7 @@ fn compare_vms(left: &VmSummary, right: &VmSummary, sort: VmSortKey) -> std::cmp
 fn state_rank(state: VmPowerState) -> u8 {
     match state {
         VmPowerState::Running => 0,
-        VmPowerState::Paused => 1,
+        VmPowerState::Paused | VmPowerState::Asleep => 1,
         VmPowerState::Saved => 2,
         VmPowerState::Crashed => 3,
         VmPowerState::ShutOff => 4,
@@ -157,6 +157,7 @@ mod tests {
             id: VmId::new(id),
             name: name.into(),
             state,
+            reason: Default::default(),
         }
     }
 

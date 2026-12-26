@@ -11,7 +11,8 @@ use crate::gpu::journal::{
 use crate::gpu::passthrough::{self, Check, GpuTarget, PciAssignments, Support, VmPciAssignment};
 use crate::ids::{PciAddress, VmId};
 use crate::integration::{
-    DynamicGpuAvailability, PreflightResult, TransferDirection, TransferEnd, TransferRequest,
+    DynamicGpuAvailability, ObservedGpuOwner, PreflightResult, TransferDirection, TransferEnd,
+    TransferRequest,
 };
 use crate::runtime::AppRuntime;
 use crate::vm::VmPowerState;
@@ -62,6 +63,8 @@ pub enum OpenTransfer {
     Unreadable(String),
 }
 
+const FILES: &str = "Files of the machine";
+
 impl AppRuntime {
     fn journal(&self) -> Result<&TransferJournal> {
         self.transfer_journal().ok_or_else(|| {
@@ -72,7 +75,8 @@ impl AppRuntime {
         })
     }
 
-    /// Read the record. One that a restart made obsolete is deleted.
+    /// Read the record. It is only a note: one whose GPU the host verifiably
+    /// has again, after a restart or a return without Veyron, is deleted.
     pub fn open_transfer(&self) -> OpenTransfer {
         let Some(journal) = self.transfer_journal() else {
             return OpenTransfer::None;
@@ -87,7 +91,9 @@ impl AppRuntime {
             Err(error) => OpenTransfer::Unreadable(error.to_string()),
             Ok(Some(record)) => {
                 let restarted = !journal.boot().is_empty() && record.boot != journal.boot();
-                if restarted && self.forget_after_restart(journal, &record) {
+                if (restarted || self.verify_returned(&record).is_ok())
+                    && self.forget_returned(journal, &record)
+                {
                     OpenTransfer::None
                 } else if record.stage == TransferStage::WithGuest {
                     OpenTransfer::WithGuest(record)
@@ -99,7 +105,7 @@ impl AppRuntime {
     }
 
     /// Under the lock, so that a return that starts now keeps its record.
-    fn forget_after_restart(&self, journal: &TransferJournal, record: &TransferRecord) -> bool {
+    fn forget_returned(&self, journal: &TransferJournal, record: &TransferRecord) -> bool {
         let Ok(_lock) = journal.lock() else {
             return false;
         };
@@ -109,6 +115,39 @@ impl AppRuntime {
                 .inventory()
                 .is_ok_and(|inventory| has_recorded_drivers(&inventory, record))
             && journal.clear().is_ok()
+    }
+
+    /// Whether the GPU of the record is back without Veyron, for example with
+    /// `dynamicgpu` in a terminal. The drivers that the kernel has bound decide;
+    /// no machine may run with the GPU, and DynamicGPU has to agree. Whatever
+    /// cannot be read counts as not returned, and the reason is the error.
+    fn verify_returned(&self, record: &TransferRecord) -> std::result::Result<(), String> {
+        let text = |error: Error| error.to_string();
+        let devices = record.devices().map_err(text)?;
+        let inventory = self.gpu_manager().inventory().map_err(text)?;
+        if has_passthrough_driver(record) || !has_recorded_drivers(&inventory, record) {
+            return Err(format!(
+                "the drivers are not the ones from before the transfer: {}",
+                current_drivers(&inventory, &devices)
+            ));
+        }
+        if self.hypervisor_uri().unwrap_or_default() != record.connection {
+            return Err(format!("Veyron is not connected to {}", record.connection));
+        }
+        for check in [
+            self.check_dynamicgpu(&inventory, &devices),
+            self.check_powered_off(record, &devices).map_err(text)?,
+        ] {
+            if check.blocks {
+                return Err(check.detail);
+            }
+        }
+        let report = self.dynamic_gpu().ownership(&devices).map_err(text)?;
+        match report.unsettled {
+            Some(reason) => Err(reason),
+            None if report.owner == ObservedGpuOwner::Host => Ok(()),
+            None => Err(format!("DynamicGPU reports: {}", report.detail)),
+        }
     }
 
     /// Refuse anything that touches a GPU whose transfer is open.
@@ -199,7 +238,11 @@ impl AppRuntime {
             &target,
             &assignments,
         ));
-        checks.extend(passthrough::check_transfer_source(&inventory, gpu));
+        checks.push(self.check_file_access(id));
+        let releases = self.dynamic_gpu().releases(&gpu.passthrough_addresses());
+        checks.extend(passthrough::check_transfer_source(
+            &inventory, gpu, &releases,
+        ));
         let review = HandoffReview {
             direction: TransferDirection::ToGuest,
             vm_id: id.clone(),
@@ -211,6 +254,52 @@ impl AppRuntime {
             token: None,
         };
         Ok(self.with_preflight(review))
+    }
+
+    /// A machine that cannot open a file would only start to fail after the
+    /// GPU has moved.
+    fn check_file_access(&self, id: &VmId) -> Check {
+        let review = match self.vm_manager().review_file_access(id) {
+            Ok(review) => review,
+            Err(error) => {
+                return Check::blocking(FILES, Support::Unverified, error.to_string());
+            }
+        };
+        if !review.problems.is_empty() {
+            return Check::blocking(
+                FILES,
+                Support::NeedsConfiguration,
+                format!("{}.", review.problems.join(". ")),
+            );
+        }
+        if !review.grants.is_empty() {
+            return Check::new(
+                FILES,
+                Support::Supported,
+                format!(
+                    "Before the GPU moves, Veyron allows QEMU's account {} to: {}. {}No path is changed.",
+                    review.account,
+                    review.grants.join("; "),
+                    if review.administrator {
+                        "An administrator has to agree. "
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        if !review.unseen.is_empty() {
+            return Check::new(
+                FILES,
+                Support::Unverified,
+                format!("{}.", review.unseen.join(". ")),
+            );
+        }
+        Check::new(
+            FILES,
+            Support::Supported,
+            "QEMU can open the disks, ISO images, and other files of this machine.",
+        )
     }
 
     /// Check the return of the recorded GPU. Nothing is changed.
@@ -239,7 +328,25 @@ impl AppRuntime {
         }
         let devices = record.devices()?;
         let inventory = self.gpu_manager().inventory()?;
-        let mut checks = vec![self.check_dynamicgpu(&inventory, &devices)];
+        let checks = vec![
+            self.check_dynamicgpu(&inventory, &devices),
+            self.check_powered_off(record, &devices)?,
+        ];
+        let review = HandoffReview {
+            direction: TransferDirection::ToHost,
+            vm_id: VmId::new(record.vm_id.clone()),
+            vm_name: record.vm_name.clone(),
+            connection,
+            gpu: PciAddress::parse(&record.gpu)?,
+            devices,
+            checks,
+            token: None,
+        };
+        Ok(self.with_preflight(review))
+    }
+
+    /// Neither the machine of the record nor another one with its GPU may run.
+    fn check_powered_off(&self, record: &TransferRecord, devices: &[PciAddress]) -> Result<Check> {
         // The definition may be gone, but a running machine always shows up.
         let assignments = self.vm_manager().pci_assignments()?;
         let running: Vec<&str> = assignments
@@ -255,7 +362,7 @@ impl AppRuntime {
             })
             .map(|machine| machine.vm_name.as_str())
             .collect();
-        checks.push(if !running.is_empty() {
+        Ok(if !running.is_empty() {
             Check::blocking(
                 "Power state",
                 Support::NeedsConfiguration,
@@ -276,18 +383,7 @@ impl AppRuntime {
                     assignments.unchecked.join("; ")
                 ),
             )
-        });
-        let review = HandoffReview {
-            direction: TransferDirection::ToHost,
-            vm_id: VmId::new(record.vm_id.clone()),
-            vm_name: record.vm_name.clone(),
-            connection,
-            gpu: PciAddress::parse(&record.gpu)?,
-            devices,
-            checks,
-            token: None,
-        };
-        Ok(self.with_preflight(review))
+        })
     }
 
     pub(crate) fn check_dynamicgpu(
@@ -392,15 +488,28 @@ impl AppRuntime {
             return Err(outdated());
         }
         // The host may have changed while the review was open.
-        let review = self.review_start(&reviewed.vm_id, &open)?;
-        let Some(token) = review.token.clone() else {
-            return Err(review.blocker());
+        let confirmed = || {
+            let review = self.review_start(&reviewed.vm_id, &open)?;
+            let Some(token) = review.token.clone() else {
+                return Err(review.blocker());
+            };
+            if review.devices != reviewed.devices
+                || review.token != reviewed.token
+                || !reviewed.allowed()
+            {
+                return Err(outdated());
+            }
+            Ok((review, token))
         };
-        if review.devices != reviewed.devices
-            || review.token != reviewed.token
-            || !reviewed.allowed()
-        {
-            return Err(outdated());
+        let (mut review, mut token) = confirmed()?;
+        // The machine must be able to start before its GPU leaves the host.
+        let prepared = self
+            .vm_manager()
+            .prepare_file_access(&reviewed.vm_id)
+            .map_err(|error| Error::GpuTransfer(format!("{error}. The GPU was not moved")))?;
+        if prepared {
+            // An administrator may have been asked, which takes time.
+            (review, token) = confirmed()?;
         }
         let before = self.gpu_manager().inventory()?;
         let mut record = TransferRecord {
@@ -486,6 +595,14 @@ impl AppRuntime {
         let mut record = journal.load()?.ok_or_else(|| {
             Error::GpuTransfer("no GPU is waiting to be returned to the host".into())
         })?;
+        // Returned without Veyron meanwhile. Nothing may move it again.
+        if self.verify_returned(&record).is_ok() {
+            journal.clear()?;
+            return Ok(format!(
+                "GPU {} was already back with the host, so nothing was moved. Its host drivers are bound, and DynamicGPU agrees.",
+                record.gpu
+            ));
+        }
         self.give_back(&mut record, &lock, progress)
     }
 
@@ -597,7 +714,7 @@ impl AppRuntime {
     }
 }
 
-/// A definition that Veyron did not write and that lets libvirt manage the GPU.
+/// A definition that lets libvirt manage the GPU, which Veyron never writes.
 ///
 /// Once the GPU is on `vfio-pci`, libvirt leaves it there and the setting
 /// changes nothing. Intel is the exception: many Intel cards also match Intel's
@@ -615,7 +732,7 @@ fn check_managed_definition(gpu: &GpuDevice) -> Check {
     Check::new(
         "Definition",
         Support::Supported,
-        "It was not made by Veyron and lets libvirt manage the GPU. That changes nothing, because the GPU is transferred before the start.",
+        "It lets libvirt manage the GPU (managed='yes'). That changes nothing, because the GPU is transferred before the start.",
     )
 }
 
@@ -649,14 +766,7 @@ fn assigned_gpu<'a>(
     inventory
         .gpus
         .iter()
-        .find(|gpu| {
-            let functions = gpu.passthrough_addresses();
-            machine.devices.len() == functions.len()
-                && machine
-                    .devices
-                    .iter()
-                    .all(|device| functions.contains(&device.address))
-        })
+        .find(|gpu| machine.is_exactly(gpu))
         .ok_or_else(|| {
             Error::GpuRefused(
                 "the devices in the definition are not exactly one GPU of this computer; remove the GPU and assign it again".into(),
@@ -700,6 +810,14 @@ fn has_recorded_drivers(inventory: &GpuInventory, record: &TransferRecord) -> bo
         && drivers(inventory, &devices)
             .zip(&record.functions)
             .all(|((_, driver), known)| driver == Some(known.driver.as_str()))
+}
+
+/// A record like this could not tell a returned GPU from one that is away.
+fn has_passthrough_driver(record: &TransferRecord) -> bool {
+    record
+        .functions
+        .iter()
+        .any(|function| function.driver == crate::gpu::device::VFIO_DRIVER)
 }
 
 fn recorded_functions(
