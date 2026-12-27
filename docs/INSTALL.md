@@ -130,7 +130,7 @@ It lists the files it writes and asks for `yes`. A first setup includes them in 
 
 ### Moving a GPU
 
-Choose the GPU and the machine in the GPUs window; see [USER_GUIDE.md](USER_GUIDE.md#runtime-gpu-switching). DynamicGPU calls a computer *unverified* until its maintainers have tested that hardware. Switching works there too, but save your work first: if a driver hangs, only a restart helps. According to DynamicGPU's own records, the program has completed two round trips between Linux and the VM side on one laptop (Intel Arrow Lake with its integrated GPU, NVIDIA RTX 5060 Laptop GPU), without a machine running in between.
+Choose the GPU and the machine in the GPUs window; see [USER_GUIDE.md](USER_GUIDE.md#runtime-gpu-switching). DynamicGPU calls a computer *unverified* until its maintainers have tested that hardware. Switching works there too, but save your work first: if a driver hangs, only a restart helps. According to DynamicGPU's own records, version 0.1.0 has completed 16 round trips between Linux and the VM side on one laptop (Intel Arrow Lake with its integrated GPU, NVIDIA RTX 5060 Laptop GPU), 14 of them for a Windows 11 machine, which ran in 13.
 
 Veyron looks for DynamicGPU in `PATH`, at `/usr/bin/dynamicgpu`, in a `DynamicGPU` folder next to Veyron, in `~/DynamicGPU`, `~/Documents/DynamicGPU`, and `~/Projects/DynamicGPU`, and in `/opt/dynamicgpu`, `/usr/local/share/dynamicgpu`, `/usr/share/dynamicgpu`, and `/usr/lib/dynamicgpu`. The first program found is used, unless a later one can switch and it cannot. A folder chosen in **Preferences > GPU** is used alone. DynamicGPU builds from before the 0.1.0 release only answer questions in Veyron; they cannot switch.
 

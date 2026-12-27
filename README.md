@@ -19,7 +19,7 @@
 
 Veyron is a graphical application for creating and running virtual machines on Linux. It uses **libvirt** to manage **QEMU/KVM** machines and presents them in a familiar manager window, in the style of VirtualBox but implemented independently.
 
-Its particular focus is computers with two GPUs. Veyron can give a GPU to a virtual machine permanently, or, together with **[DynamicGPU](https://github.com/wessobesso/Dynamic_GPU)**, which comes with the Veyron package, move a GPU between Linux and a running virtual machine without restarting the computer, and start single programs, such as games and benchmarks, on that GPU while Linux has it. Every GPU change is reviewed before it happens, and counted as done only after its result has been verified.
+Its particular focus is computers with two GPUs. Veyron can give a GPU to a virtual machine permanently, or, together with **[DynamicGPU](https://github.com/wessobesso/Dynamic_GPU)**, which comes with the Veyron package, move a GPU between Linux and a running virtual machine without restarting the computer, and let programs such as games and benchmarks use that GPU while Linux has it. Every GPU change is reviewed before it happens, and counted as done only after its result has been verified.
 
 Veyron is a desktop application: it starts from the application menu and needs no terminal in normal use.
 
@@ -67,7 +67,8 @@ Veyron is a desktop application: it starts from the application menu and needs n
 - A GPUs window that shows every GPU with its driver, IOMMU group, the screens it drives, and the machines that use it, plus each check that allows or blocks passthrough, with the reason
 - **Permanent passthrough** of a whole GPU, with all its functions, to a powered-off machine, after a review of the exact change
 - **Runtime GPU switching** of an NVIDIA GPU through the included DynamicGPU (see [GPU management](#gpu-management))
-- **Run on GPU**: start one program on DynamicGPU's NVIDIA primary GPU with `dynamicgpu run`, while the desktop and everything else stay on the host GPU. Programs started that way, and whatever they start, are listed and keep the GPU from moving to a virtual machine until they exit
+- **Programs use the GPU by themselves**, if you switch it on: what you open from the menu, the task bar or a new terminal window uses the NVIDIA GPU while Linux has it, and the host GPU while a machine has it. The desktop always stays on the host GPU (see [Programs on the GPU](docs/USER_GUIDE.md#programs-on-the-gpu))
+- **Run on GPU**: start one program on DynamicGPU's NVIDIA primary GPU with `dynamicgpu run`, without changing how others start. Programs started that way, and whatever they start, are listed and keep the GPU from moving to a virtual machine until they exit
 - DynamicGPU's hardware detection shown in Veyron: the processor vendor, which GPU stays with Linux and which can move, whether those roles are confirmed, and the implementation DynamicGPU selected for the platform, the host GPU, and the switching
 - Vendor-aware safety checks for Intel, AMD, and NVIDIA GPUs, such as refusing a switch while a program has the GPU's device files open (`/dev/dri`, `/dev/nvidia*`, `/dev/kfd`), and refusing an Intel GPU definition that would let libvirt take the GPU back by itself
 
@@ -245,7 +246,7 @@ Veyron offers two ways to use a physical GPU in a virtual machine.
 
 DynamicGPU decides what is allowed. A computer it has not verified yet can switch, and the review then advises saving your work first. AMD and Intel GPUs are refused. DynamicGPU's older transfer scripts, made for one laptop, are used only if a DynamicGPU folder has them and no program can switch. A GPU always returns to Linux with the same method that moved it.
 
-**Programs on the GPU.** While Linux has the primary GPU, **Run on GPU** in the GPUs window starts one program on it with `dynamicgpu run`, as you, without a password. The desktop stays on the host GPU, and so do other programs, unless you let them [use the GPU by themselves](docs/USER_GUIDE.md#programs-on-the-gpu). The window shows why a start is refused, for example while a virtual machine has the GPU. Only NVIDIA primary GPUs are supported.
+**Programs on the GPU.** While Linux has the primary GPU, **Run on GPU** in the GPUs window starts one program on it with `dynamicgpu run`, as you, without a password. The desktop stays on the host GPU, and so do other programs, unless you let them [use the GPU by themselves](docs/USER_GUIDE.md#programs-on-the-gpu) with `sudo dynamicgpu setup install`. Such programs have to be closed before the GPU can move to a machine. The window shows why a start is refused, for example while a virtual machine has the GPU. Only NVIDIA primary GPUs are supported.
 
 ## Export and import
 
@@ -257,9 +258,9 @@ Not portable, and always said in the plan: the contents of a TPM, passwords, and
 
 Version 0.1.3 includes DynamicGPU 0.2.0, with which programs can use an NVIDIA GPU by themselves while Linux has it. Version 0.1.2 rebuilt export and import, extended the console and the support for Windows guests, and brought DynamicGPU into the package. Older versions are also on the [releases page](https://github.com/wessobesso/Veyron/releases).
 
-- **Veyron is young and has been used on one computer**: a laptop with an Intel Arrow Lake processor, its integrated GPU, and an NVIDIA RTX 5060 Laptop GPU. What was checked for 0.1.2, and what was not, is in the [changelog](CHANGELOG.md#verified).
-- **Runtime GPU switching** works on that laptop: Veyron 0.1.2 has moved the NVIDIA GPU to a Windows 11 guest and back 12 times with the `dynamicgpu` program. No other hardware has been tried. Recovery from failed switches has passed simulated tests only.
-- **Automatic use of the GPU by programs** (new in 0.1.3, off by default) was tested on the same laptop with OpenGL, EGL and Vulkan programs and Firefox, but not yet together with a real switch.
+- **Veyron is young and has been used on one computer**: a laptop with an Intel Arrow Lake processor, its integrated GPU, and an NVIDIA RTX 5060 Laptop GPU. What was checked for each version, and what was not, is in the [changelog](CHANGELOG.md).
+- **Runtime GPU switching** works on that laptop: Veyron 0.1.2 has started 13 moves of the NVIDIA GPU for a Windows 11 guest, and 12 returns, with the `dynamicgpu` program. All completed, and the guest ran after 12 of the moves. No other hardware has been tried. Recovery from failed switches has passed simulated tests only.
+- **Automatic use of the GPU by programs** (new in 0.1.3, off by default) was tested on the same laptop with OpenGL, EGL and Vulkan programs and Firefox, but only with temporary copies of the settings: not yet with the installed ones, nor together with a real switch. No GPU has been moved with DynamicGPU 0.2.0 yet.
 - **Mouse confinement** was tested with simulated input on KDE Plasma's Wayland compositor (KWin). X11 and other desktops have not been tried.
 - **Windows 11** runs as a guest, also with the GPU. A complete run of Windows Setup through the new preset, and a Windows guest with a GPU left alone for hours with guest sleep turned off, have not been tested.
 - **Export and import** have been tested with real libvirt and disposable machines on `qemu:///session`, including interruption at each stage. Restoring a GPU assignment has passed simulated tests only.

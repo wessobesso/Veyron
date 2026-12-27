@@ -403,7 +403,7 @@ Integration rules:
 - DynamicGPU's terminal interface is not used.
 - DynamicGPU is not linked into the Veyron binary.
 
-DynamicGPU today: a program that detects the hardware, selects the GPU roles and a platform, host GPU, and switching implementation, and moves NVIDIA GPUs. Its AMD and Intel switching modules are experimental, and Veyron does not use them. According to DynamicGPU's own records, the program has completed two round trips between Linux and the VM side on one laptop (Intel Arrow Lake with its integrated GPU, NVIDIA RTX 5060 Laptop GPU), without a machine running in between.
+DynamicGPU today: a program that detects the hardware, selects the GPU roles and a platform, host GPU, and switching implementation, and moves NVIDIA GPUs. Its AMD and Intel switching modules are experimental, and Veyron does not use them. According to DynamicGPU's own records, version 0.1.0 has completed 16 round trips between Linux and the VM side on one laptop (Intel Arrow Lake with its integrated GPU, NVIDIA RTX 5060 Laptop GPU), 14 of them for a Windows 11 machine, which ran in 13.
 
 ## Guest display and console plan
 

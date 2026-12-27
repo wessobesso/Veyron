@@ -208,7 +208,8 @@ While Linux has DynamicGPU's primary GPU, you can start a single program on it, 
 **By themselves.** After `sudo dynamicgpu setup install` (see [INSTALL.md](INSTALL.md#programs-on-the-nvidia-gpu-by-themselves)), programs opened from the menu, the task bar, or a new terminal window use the NVIDIA GPU while Linux has it, and the host GPU while a machine has it.
 
 - **Close them before Start with GPU….** Linux cannot give away a GPU that a program has open. More programs have it open now, for example browsers and games; the checks name them.
-- **A program keeps its GPU until you close it.** After the GPU has moved, open programs and terminal windows again.
+- **A program keeps its GPU until you close it.** After switching this on, and after the GPU has moved, close programs and terminal windows and open them again.
+- **Browsers and apps built on Chromium**, in their Wayland mode, draw on the desktop's GPU, but still keep the NVIDIA GPU open. Started with `--ozone-platform=x11` they use the NVIDIA GPU.
 - **These stay on the host GPU:** the desktop, programs started at login, Veyron, DynamicGPU, and Brave.
 
 To add an exception, use Brave on the NVIDIA GPU, or switch all of this off, see `/usr/share/doc/dynamicgpu/docs/OFFLOAD.md`.

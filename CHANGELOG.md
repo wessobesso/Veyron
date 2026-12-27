@@ -14,8 +14,9 @@ All notable changes to Veyron. Versions follow [Semantic Versioning](https://sem
 ### Verified
 
 - The tests of both projects, and installing, upgrading, and removing the package in an isolated Arch system without a GPU of its own.
-- The new settings on the reference laptop, from a temporary place: OpenGL, EGL and Vulkan programs and Firefox ran on the NVIDIA GPU, KWin and Plasma stayed on the Intel GPU.
-- Not tested: moving the GPU with this version, the settings as installed by the package, and games from Steam.
+- Temporary copies of the new settings on the reference laptop: OpenGL, EGL and Vulkan programs and Firefox ran on the NVIDIA GPU, KWin and Plasma stayed on the Intel GPU.
+- Installed over 0.1.2 on the reference laptop, and the new settings written and loaded there without a logout.
+- Not verified on real hardware: which GPU programs use with the installed settings, moving the GPU with this version, and games from Steam.
 
 ## 0.1.2 — export, import, and DynamicGPU in the package
 
@@ -119,7 +120,7 @@ Export and import were rebuilt, so that a machine really arrives on another comp
 - Guest sleep: a machine that puts itself to sleep, wakes, and is stopped by QEMU ran against real libvirt. Not done: Windows 11 with a passed-through GPU left alone for hours after guest sleep was turned off.
 - Automated: 627 tests. Export and import ran against real libvirt with disposable machines on `qemu:///session`: complete round trips with UEFI, Secure Boot, and TPM, damaged and incomplete packages, cancellation and resumption, name, UUID, and MAC conflicts, folders without write permission, and a restarted libvirt daemon. A private libvirt daemon in a user namespace stands in for `qemu:///system`, with a storage pool and a disk that belong to root.
 - Secure Boot: definitions with Secure Boot, TPM 2.0, and added keys were accepted by libvirt, and the variable files were read by `virt-fw-vars` of virt-firmware with the same keys that it enrolls itself. A libvirt daemon of its own, with a pool of root and variables of another account, stands in for `qemu:///system`: enrollment, repeated changes, missing permission, a refused definition, and damaged variables. Not done: starting a machine or Windows 11 Setup with them.
-- GPU switching with DynamicGPU 0.1.0, started from Veyron: 13 moves to a Windows 11 guest and 12 returns on the reference laptop, all completed.
+- GPU switching with DynamicGPU 0.1.0, started from Veyron: 13 moves for a Windows 11 guest and 12 returns on the reference laptop, all completed. The guest ran after 12 of the moves; after one it stopped within a second.
 - Failure recovery, and the restoration of a GPU at import: simulated hardware and a simulated `dynamicgpu` only.
 - On the reference laptop, reading only: the installed DynamicGPU 0.1.0 is recognized, and the import plan of a real 46 GB Windows 11 package from Veyron 0.1.1 was computed through a read-only connection. That package was not imported again.
 - The package was built with `build-local.sh`, with the tests of Veyron and DynamicGPU, and with pacman, its install scripts, and its hook installed, upgraded from 0.1.1, exchanged with the separate `dynamicgpu` package, and removed in a separate root. It was also installed over 0.1.1 on the reference laptop.
