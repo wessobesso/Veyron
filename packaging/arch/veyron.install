@@ -24,6 +24,17 @@ MSG
 }
 
 post_upgrade() {
+  # Veyron 0.1.3 brings the first DynamicGPU with automatic offloading. Nothing
+  # is switched on here: that is the user's decision.
+  if [ "$(vercmp "$2" 0.1.3)" -lt 0 ]; then
+    cat <<'MSG'
+==> New in DynamicGPU: programs you open can use an NVIDIA primary GPU by
+==> themselves while Linux has it. This is off until you switch it on:
+==>   sudo dynamicgpu setup install
+==> Such programs have to be closed before the GPU can move to a machine. See
+==> /usr/share/doc/dynamicgpu/docs/OFFLOAD.md
+MSG
+  fi
   # Veyron 0.1.2 is the first package that contains DynamicGPU.
   if [ "$(vercmp "$2" 0.1.2)" -lt 0 ]; then
     _dynamicgpu_first_steps

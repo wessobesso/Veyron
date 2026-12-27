@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
   <img alt="Platform: Arch Linux" src="https://img.shields.io/badge/platform-Arch%20Linux-1793d1">
-  <img alt="Version 0.1.2" src="https://img.shields.io/badge/version-0.1.2-informational">
+  <img alt="Version 0.1.3" src="https://img.shields.io/badge/version-0.1.3-informational">
 </p>
 
 ---
@@ -123,7 +123,7 @@ Arch Linux, or an Arch-based distribution that uses Arch's packages, on x86_64 w
 
 **Installed with the package**
 
-`libvirt`, `qemu-system-x86`, `qemu-img`, `edk2-ovmf`, the libraries of the window toolkit, and **DynamicGPU 0.1.0**, built from its release and installed as `/usr/bin/dynamicgpu`. DynamicGPU is an independent MIT-licensed project that detects the GPUs, keeps the GPU roles, checks the computer, moves an NVIDIA GPU between Linux and a virtual machine, and starts programs on it.
+`libvirt`, `qemu-system-x86`, `qemu-img`, `edk2-ovmf`, the libraries of the window toolkit, and **DynamicGPU 0.2.0**, built from its release and installed as `/usr/bin/dynamicgpu`. DynamicGPU is an independent MIT-licensed project that detects the GPUs, keeps the GPU roles, checks the computer, moves an NVIDIA GPU between Linux and a virtual machine, and starts programs on it.
 
 **Optional**
 
@@ -156,12 +156,12 @@ Arch Linux, or an Arch-based distribution that uses Arch's packages, on x86_64 w
 
 ### From the GitHub release
 
-No package of 0.1.2 has been published yet; until then, [build it from source](#build-the-package-yourself). The [releases page](https://github.com/wessobesso/Veyron/releases) has the older 0.1.1, which does not contain DynamicGPU and lacks everything the [changelog](CHANGELOG.md) lists for 0.1.2.
+Packages are on the [releases page](https://github.com/wessobesso/Veyron/releases). If it does not have the version you want, [build it from source](#build-the-package-yourself). Packages of 0.1.2 contain DynamicGPU 0.1.0, which does not let programs use the GPU by themselves.
 
-To install a published package, download its `veyron-<version>-x86_64.pkg.tar.zst` and pass the file to pacman, which also installs the dependencies. For 0.1.1:
+Download `veyron-<version>-x86_64.pkg.tar.zst` and pass the file to pacman, which also installs the dependencies:
 
 ```bash
-sudo pacman -U ./veyron-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./veyron-0.1.3-1-x86_64.pkg.tar.zst
 ```
 
 Packages from 0.1.2 on contain DynamicGPU. Such a package replaces a separately installed `dynamicgpu` package, because both install `/usr/bin/dynamicgpu`. pacman asks before it removes the separate one; answer `y`. DynamicGPU's GPU roles and records in `/var/lib/dynamicgpu` are kept.
@@ -173,7 +173,7 @@ sudo pacman -S --needed base-devel git rust desktop-file-utils appstream
 git clone https://github.com/wessobesso/Veyron.git
 cd Veyron
 packaging/arch/build-local.sh
-sudo pacman -U target/arch/veyron-0.1.2-1-x86_64.pkg.tar.zst
+sudo pacman -U target/arch/veyron-0.1.3-1-x86_64.pkg.tar.zst
 ```
 
 `build-local.sh` builds the package from your checkout with the project's PKGBUILD, downloads the pinned DynamicGPU release and checks its checksum, and runs the tests of both; no virtual machine is created or started. If your Rust comes from `rustup` rather than pacman, run `packaging/arch/build-local.sh target/arch --nodeps`.
@@ -245,7 +245,7 @@ Veyron offers two ways to use a physical GPU in a virtual machine.
 
 DynamicGPU decides what is allowed. A computer it has not verified yet can switch, and the review then advises saving your work first. AMD and Intel GPUs are refused. DynamicGPU's older transfer scripts, made for one laptop, are used only if a DynamicGPU folder has them and no program can switch. A GPU always returns to Linux with the same method that moved it.
 
-**Programs on the GPU.** While Linux has the primary GPU, **Run on GPU** in the GPUs window starts one program on it with `dynamicgpu run`, as you, without a password. The desktop and every other program stay on the host GPU. The window shows why a start is refused, for example while a virtual machine has the GPU. Only NVIDIA primary GPUs are supported.
+**Programs on the GPU.** While Linux has the primary GPU, **Run on GPU** in the GPUs window starts one program on it with `dynamicgpu run`, as you, without a password. The desktop stays on the host GPU, and so do other programs, unless you let them [use the GPU by themselves](docs/USER_GUIDE.md#programs-on-the-gpu). The window shows why a start is refused, for example while a virtual machine has the GPU. Only NVIDIA primary GPUs are supported.
 
 ## Export and import
 
@@ -255,10 +255,11 @@ Not portable, and always said in the plan: the contents of a TPM, passwords, and
 
 ## Project status
 
-Version 0.1.2 rebuilds export and import, extends the console and the support for Windows guests, and includes DynamicGPU 0.1.0. It is not released yet. Version 0.1.1 added programs on the primary GPU, and 0.1.0 was the first release; both are on the [releases page](https://github.com/wessobesso/Veyron/releases).
+Version 0.1.3 includes DynamicGPU 0.2.0, with which programs can use an NVIDIA GPU by themselves while Linux has it. Version 0.1.2 rebuilt export and import, extended the console and the support for Windows guests, and brought DynamicGPU into the package. Older versions are also on the [releases page](https://github.com/wessobesso/Veyron/releases).
 
 - **Veyron is young and has been used on one computer**: a laptop with an Intel Arrow Lake processor, its integrated GPU, and an NVIDIA RTX 5060 Laptop GPU. What was checked for 0.1.2, and what was not, is in the [changelog](CHANGELOG.md#verified).
 - **Runtime GPU switching** works on that laptop: Veyron 0.1.2 has moved the NVIDIA GPU to a Windows 11 guest and back 12 times with the `dynamicgpu` program. No other hardware has been tried. Recovery from failed switches has passed simulated tests only.
+- **Automatic use of the GPU by programs** (new in 0.1.3, off by default) was tested on the same laptop with OpenGL, EGL and Vulkan programs and Firefox, but not yet together with a real switch.
 - **Mouse confinement** was tested with simulated input on KDE Plasma's Wayland compositor (KWin). X11 and other desktops have not been tried.
 - **Windows 11** runs as a guest, also with the GPU. A complete run of Windows Setup through the new preset, and a Windows guest with a GPU left alone for hours with guest sleep turned off, have not been tested.
 - **Export and import** have been tested with real libvirt and disposable machines on `qemu:///session`, including interruption at each stage. Restoring a GPU assignment has passed simulated tests only.

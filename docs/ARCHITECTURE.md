@@ -486,4 +486,4 @@ Veyron is distributed as an Arch Linux package (`packaging/arch/PKGBUILD`), publ
 2. **Console and guest integration** — connect clipboard sharing to the console window, and test it and resizing with Wayland guests. `veyron-virt` contains guest agent commands that change a guest; they stay unused until they have a reviewed workflow.
 3. **General usability** — address concrete gaps in VM workflows and operation feedback; retain unavailable states for unverified functionality.
 4. **GPU management** — a guest start with a permanently assigned physical GPU still has to be tested on suitable hardware.
-5. **DynamicGPU integration** — Veyron switches with DynamicGPU 0.1.0's program. Round trips with a Windows 11 guest were verified on one computer; other hardware, and recovery from a failed switch, still have to be tried on real hardware.
+5. **DynamicGPU integration** — Veyron switches with DynamicGPU's program (0.1.0 or newer). Round trips with a Windows 11 guest were verified on one computer; other hardware, and recovery from a failed switch, still have to be tried on real hardware.

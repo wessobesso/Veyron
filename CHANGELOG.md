@@ -2,6 +2,21 @@
 
 All notable changes to Veyron. Versions follow [Semantic Versioning](https://semver.org/); the version is set once, in `Cargo.toml`, and the release files are checked against it by the tests.
 
+## 0.1.3 — programs use the GPU by themselves
+
+- The package contains **DynamicGPU 0.2.0**. Its setup can let the programs you open use an NVIDIA primary GPU while Linux has it, and the host GPU while a machine has it. The desktop always stays on the host GPU.
+- Neither installing nor upgrading switches this on. `sudo dynamicgpu setup install` does, after showing what it writes. See [Programs on the GPU](docs/USER_GUIDE.md#programs-on-the-gpu).
+- Programs started at login, DynamicGPU, Veyron and Brave stay on the host GPU.
+- More programs may have the GPU open, and all of them have to be closed before **Start with GPU…**. The checks name them, as before.
+- Removing the package also removes these settings, except files you have edited or added.
+- The package is built from source tarballs attached to the releases of both projects. They are reproducible, so the PKGBUILD pins both checksums, also Veyron's own.
+
+### Verified
+
+- The tests of both projects, and installing, upgrading, and removing the package in an isolated Arch system without a GPU of its own.
+- The new settings on the reference laptop, from a temporary place: OpenGL, EGL and Vulkan programs and Firefox ran on the NVIDIA GPU, KWin and Plasma stayed on the Intel GPU.
+- Not tested: moving the GPU with this version, the settings as installed by the package, and games from Steam.
+
 ## 0.1.2 — export, import, and DynamicGPU in the package
 
 Export and import were rebuilt, so that a machine really arrives on another computer. The package now contains DynamicGPU 0.1.0, which can move an NVIDIA GPU by itself.

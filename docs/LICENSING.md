@@ -76,7 +76,7 @@ DynamicGPU is a separate project and repository under the MIT license. It is not
 
 Rules:
 
-- Do not copy DynamicGPU source, scripts, or assets into Veyron’s repository. The PKGBUILD downloads a tagged DynamicGPU release and pins its checksum.
+- Do not copy DynamicGPU source, scripts, or assets into Veyron’s repository. The PKGBUILD downloads the source of a DynamicGPU release and pins its checksum.
 - Do not add `dynamicgpu-*` crates as Veyron dependencies, and do not link DynamicGPU code into the Veyron binary.
 - Run DynamicGPU only as a separate program, as described in [DYNAMICGPU_INTEGRATION.md](DYNAMICGPU_INTEGRATION.md).
 - Package DynamicGPU only as its tagged release builds it, at `/usr/bin/dynamicgpu`, as DynamicGPU’s own package does; never its transfer scripts.

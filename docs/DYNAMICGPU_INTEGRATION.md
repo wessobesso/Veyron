@@ -2,7 +2,7 @@
 
 This document describes how Veyron uses DynamicGPU to move a GPU between the host and a virtual machine, and to start single programs on that GPU while Linux has it.
 
-**Status.** Veyron 0.1.2 uses the `dynamicgpu` program of DynamicGPU 0.1.0, which moves NVIDIA GPUs. It has been used on one laptop (Intel Arrow Lake with its integrated GPU, NVIDIA RTX 5060 Laptop GPU). Between 2026-12-24 and 2026-12-26, Veyron 0.1.2 started 13 moves of this GPU to a Windows 11 guest with this program on it, and 12 of the 13 returns; all completed. After one return, `nvidia-powerd.service` had to be started by hand. DynamicGPU's older transfer scripts moved the same GPU repeatedly, with a Windows 11 guest using it in between, and on 2026-12-20 Veyron 0.1.0 completed a real round trip with them (see [A round trip started from Veyron](#a-round-trip-started-from-veyron)). DynamicGPU's modules for AMD and Intel GPUs are experimental, and Veyron does not offer them.
+**Status.** Veyron 0.1.3 contains DynamicGPU 0.2.0, whose `dynamicgpu` program moves NVIDIA GPUs with the same steps as that of 0.1.0. No real switch had been made with 0.2.0 when Veyron 0.1.3 was prepared. DynamicGPU 0.1.0 has been used on one laptop (Intel Arrow Lake with its integrated GPU, NVIDIA RTX 5060 Laptop GPU). Between 2026-12-24 and 2026-12-26, Veyron 0.1.2 started 13 moves of this GPU to a Windows 11 guest with it, and 12 of the 13 returns; all completed. After one return, `nvidia-powerd.service` had to be started by hand. DynamicGPU's older transfer scripts moved the same GPU repeatedly, with a Windows 11 guest using it in between, and on 2026-12-20 Veyron 0.1.0 completed a real round trip with them (see [A round trip started from Veyron](#a-round-trip-started-from-veyron)). DynamicGPU's modules for AMD and Intel GPUs are experimental, and Veyron does not offer them.
 
 Since Veyron 0.1.1, **Run on GPU** starts a program on an NVIDIA primary GPU through `dynamicgpu run` while the desktop stays on the host GPU, and such programs keep the GPU from moving to a virtual machine. On 2026-12-21 Veyron's own launch code started `vulkaninfo` and `glxinfo` on the NVIDIA GPU of the same computer with the real DynamicGPU, and its tracking found a started program and its child there (see [Programs on the primary GPU](#programs-on-the-primary-gpu)). A real transfer refused because of such a program has not been tried.
 
@@ -39,7 +39,7 @@ Builds from before the 0.1.0 release name themselves `(normal build)` or `(hardw
 
 ## Distribution
 
-Since Veyron 0.1.2, the `veyron` Arch package contains **DynamicGPU 0.1.0**. The PKGBUILD downloads DynamicGPU's tagged release from its own repository (`https://github.com/wessobesso/Dynamic_GPU`, tag `v0.1.0`, checksum pinned), builds it as DynamicGPU's own package does (`cargo build --release --package dynamicgpu-cli`), runs DynamicGPU's own tests, and installs it to the same places:
+Since Veyron 0.1.2, the `veyron` Arch package contains DynamicGPU; since 0.1.3 it is **DynamicGPU 0.2.0**. The PKGBUILD downloads the source tarball attached to DynamicGPU's release (`https://github.com/wessobesso/Dynamic_GPU`, release `v0.2.0`, checksum pinned), builds it as DynamicGPU's own package does (`cargo build --release --package dynamicgpu-cli`), runs DynamicGPU's own tests, and installs it to the same places:
 
 | Path | What |
 |---|---|
@@ -49,11 +49,13 @@ Since Veyron 0.1.2, the `veyron` Arch package contains **DynamicGPU 0.1.0**. The
 | `/usr/share/doc/dynamicgpu/` | Its README, changelog, and user documentation |
 | `/usr/share/licenses/veyron/DynamicGPU-LICENSE` | Its MIT license |
 
-The package `provides=dynamicgpu=0.1.0` and `conflicts=dynamicgpu`, so there is never a second `/usr/bin/dynamicgpu`: DynamicGPU's own package, built from its repository, remains an alternative that pacman swaps in or out, and both use the same state in `/var/lib/dynamicgpu`. DynamicGPU's menu, `setup`, its libvirt check (`/etc/libvirt/hooks/qemu.d/50-dynamicgpu`, which calls `/usr/bin/dynamicgpu`), and `dynamicgpu run` therefore work unchanged.
+The package `provides=dynamicgpu=0.2.0` and `conflicts=dynamicgpu`, so there is never a second `/usr/bin/dynamicgpu`: DynamicGPU's own package, built from its repository, remains an alternative that pacman swaps in or out, and both use the same state in `/var/lib/dynamicgpu`. DynamicGPU's menu, `setup`, its libvirt check (`/etc/libvirt/hooks/qemu.d/50-dynamicgpu`, which calls `/usr/bin/dynamicgpu`), and `dynamicgpu run` therefore work unchanged.
 
 DynamicGPU's old transfer scripts are not packaged, because they contain one laptop's PCI addresses. Veyron still finds them in a DynamicGPU checkout (see [Interface](#interface)).
 
 **Settings of DynamicGPU's setup.** An upgrade keeps them. Removing the package runs `dynamicgpu setup remove`, as DynamicGPU's own package does, which deletes only files DynamicGPU wrote and nobody has edited. Replacing the separate `dynamicgpu` package with Veyron's removes them as well, so DynamicGPU has to be opened once afterwards; the GPU roles are kept.
+
+**Automatic offloading.** DynamicGPU 0.2.0 can let every program opened from the desktop use the primary GPU while Linux has it, through a systemd settings file for `app-*.service` units, a udev rule, and files in `/etc/dynamicgpu`. The package only brings the program; `dynamicgpu setup install` writes the files after a `yes`, and `setup remove`, which the removal of the package runs, deletes them. DynamicGPU keeps Veyron itself on the host GPU, because Veyron would otherwise have the GPU open and block its own transfers. Programs that use the GPU this way carry no `DYNAMICGPU_OFFLOAD` mark; Veyron's and DynamicGPU's checks find them by the device files they have open.
 
 **The check in libvirt.** One of these settings is a libvirt hook (`/etc/libvirt/hooks/qemu.d/50-dynamicgpu`). It refuses the start of any machine whose GPU has not moved, whichever program starts it. Veyron makes the same check before its own starts, and the System Check shows whether the hook is there.
 
@@ -451,7 +453,7 @@ Veyron's lock protects against other windows and other Veyron processes of the s
 | Vendor detection, two AMD GPUs, `/dev/kfd`, the Intel `managed='yes'` refusal | Automated tests with simulated `sys` and `proc` trees and a simulated hypervisor |
 | Transfer, refused start, failed transfer, and return in the window | Simulated scripts and hardware, with a disposable machine |
 | Start and stop of a machine after a transfer, a cancelled return | Automated tests with a simulated hypervisor |
-| The 0.1.2 package | See *Verified* in the [changelog](../CHANGELOG.md#verified) |
+| The 0.1.2 and 0.1.3 packages | See *Verified* in the [changelog](../CHANGELOG.md#verified) |
 | **Run on GPU** through Veyron's launch code with an earlier DynamicGPU build on the tested computer, Linux owning the GPU: `vulkaninfo --summary` lists the NVIDIA GPU first, `glxinfo -B` reports the NVIDIA renderer, the program carries `DYNAMICGPU_OFFLOAD`, and its exit code arrives (2026-12-21) | Real hardware, without a switch: `VEYRON_REAL_DYNAMICGPU=<DynamicGPU folder> cargo test -p veyron-ipc -- --ignored real_dynamicgpu` |
 | Veyron's inventory lists a shell started with the real `dynamicgpu run` and its child on the NVIDIA GPU, nothing on the Intel GPU, every NVIDIA device file present, and nothing once they have ended (2026-12-21) | Real hardware: the same with `-p veyron-gpu` |
 | The checks before a start (roles, host GPU, vendor, VM side, open transfer, `vfio-pci`, wrong driver, missing device files, unconfirmed roles, a test copy with real hardware), an empty command, and that a start and a transfer exclude each other, also when a program starts after the review | Automated tests with simulated hardware and a fake DynamicGPU (`veyron-core`) |

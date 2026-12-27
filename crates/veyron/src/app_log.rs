@@ -162,6 +162,17 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// The source release leaves the PKGBUILD out, because the PKGBUILD contains
+    /// its checksum. A checkout must have it.
+    fn pkgbuild(root: &Path) -> Option<String> {
+        let text = fs::read_to_string(root.join("packaging/arch/PKGBUILD")).ok();
+        assert!(
+            text.is_some() || !root.join(".git").exists(),
+            "no PKGBUILD in this checkout"
+        );
+        text
+    }
+
     /// The desktop entry, metainfo, icon, and PKGBUILD must agree with the
     /// code, or the menu, the window icon, or the release notes go wrong.
     #[test]
@@ -187,10 +198,12 @@ mod tests {
             env!("CARGO_PKG_VERSION"),
             "newest release in the metainfo"
         );
-        let pkgbuild = read("packaging/arch/PKGBUILD");
+        assert!(read("CHANGELOG.md").contains(&format!("## {}", env!("CARGO_PKG_VERSION"))));
+        let Some(pkgbuild) = pkgbuild(&root) else {
+            return;
+        };
         assert!(pkgbuild.contains(&format!("\npkgver={}\n", env!("CARGO_PKG_VERSION"))));
         assert!(pkgbuild.contains(&format!("local id={APP_ID}\n")));
-        assert!(read("CHANGELOG.md").contains(&format!("## {}", env!("CARGO_PKG_VERSION"))));
     }
 
     /// The package contains DynamicGPU's release where DynamicGPU's own
@@ -200,7 +213,9 @@ mod tests {
     fn the_package_contains_dynamicgpu() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
-        let pkgbuild = read("packaging/arch/PKGBUILD");
+        let Some(pkgbuild) = pkgbuild(&root) else {
+            return;
+        };
         let value = |name: &str| {
             pkgbuild
                 .lines()
@@ -214,7 +229,7 @@ mod tests {
             "provides=(\"dynamicgpu=$_dynamicgpu_version\")",
             "conflicts=('dynamicgpu')",
             "install -Dm644 LICENSE \"$pkgdir/usr/share/licenses/$pkgname/DynamicGPU-LICENSE\"",
-            "https://codeload.github.com/wessobesso/Dynamic_GPU/tar.gz/refs/tags/v$_dynamicgpu_tag",
+            "https://github.com/wessobesso/Dynamic_GPU/releases/download/v$_dynamicgpu_tag/dynamicgpu-$_dynamicgpu_tag.tar.gz",
             "license=('GPL-3.0-or-later' 'MIT' 'BSD-2-Clause-Patent')",
             "$pkgdir/usr/share/licenses/$pkgname/secure-boot-certificates-LICENSE",
         ] {
@@ -226,10 +241,13 @@ mod tests {
         // Built as released, and never with the one-laptop scripts.
         assert!(!pkgbuild.contains("--features"));
         assert!(!pkgbuild.contains("reports/r0/_run"));
-        // DynamicGPU's checksum is pinned; only Veyron's own may be SKIP.
+        // Both sources are pinned, with real checksums.
         let sums = pkgbuild.split("sha256sums=(").nth(1).unwrap();
-        let second = sums.split('\'').nth(3).unwrap();
-        assert_eq!(second.len(), 64, "DynamicGPU's checksum: {second}");
+        for n in [1, 3] {
+            let sum = sums.split('\'').nth(n).unwrap();
+            let hex = sum.len() == 64 && sum.chars().all(|c| c.is_ascii_hexdigit());
+            assert!(hex && sum.chars().any(|c| c != '0'), "checksum: {sum}");
+        }
         // The documentation names the DynamicGPU release that is packaged.
         for document in [
             "README.md",

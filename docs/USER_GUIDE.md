@@ -203,7 +203,17 @@ While a GPU's state is not verified, Veyron refuses every other use of it. Veyro
 
 ### Programs on the GPU
 
-While Linux has DynamicGPU's primary GPU, you can start a single program on it, such as a game or a benchmark, without moving anything. The desktop and every other program stay on the host GPU.
+While Linux has DynamicGPU's primary GPU, you can start a single program on it, such as a game or a benchmark, without moving anything. The desktop and every other program stay on the host GPU, unless you switch on the automatic way:
+
+**By themselves.** After `sudo dynamicgpu setup install` (see [INSTALL.md](INSTALL.md#programs-on-the-nvidia-gpu-by-themselves)), programs opened from the menu, the task bar, or a new terminal window use the NVIDIA GPU while Linux has it, and the host GPU while a machine has it.
+
+- **Close them before Start with GPU….** Linux cannot give away a GPU that a program has open. More programs have it open now, for example browsers and games; the checks name them.
+- **A program keeps its GPU until you close it.** After the GPU has moved, open programs and terminal windows again.
+- **These stay on the host GPU:** the desktop, programs started at login, Veyron, DynamicGPU, and Brave.
+
+To add an exception, use Brave on the NVIDIA GPU, or switch all of this off, see `/usr/share/doc/dynamicgpu/docs/OFFLOAD.md`.
+
+**One program, from Veyron:**
 
 1. In **GPUs**, select the primary GPU. **Programs on this GPU** shows the checks: confirmed roles, an NVIDIA GPU, a DynamicGPU that has `dynamicgpu run`, Linux owning the whole GPU on the `nvidia` driver, and its device files.
 2. Type the program and its arguments into **Run on this GPU**, for example `vkcube`, `~/GravityMark/GravityMark.x64 -vk`, or `sh -c 'vkcube --c 300'`, and choose **Run on GPU**. No password is needed. Quotes work like in a terminal; variables, pipes, and redirections need `sh -c '…'`.

@@ -57,6 +57,15 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.3" date="2026-12-27">
+      <description>
+        <p>Programs can use the NVIDIA GPU by themselves.</p>
+        <ul>
+          <li>The package contains DynamicGPU 0.2.0. Once you switch it on, programs you open use an NVIDIA primary GPU while Linux has it, and the other GPU while a virtual machine has it</li>
+          <li>The desktop, programs started at login, Veyron, DynamicGPU and Brave stay on the host GPU</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-12-24">
       <description>
         <p>Export and import were rebuilt, and DynamicGPU comes with Veyron.</p>
